@@ -1,4 +1,4 @@
-"""Offline Seedance 2.6 bound Shot routing, Prompt manifest and preflight parity.
+"""Offline Generator bound Shot routing, Prompt manifest and preflight parity.
 
 The five-shot graph has synthetic ImageAsset/VideoPicker snapshots and WAVs
 under HMB_RUN_TEMP. No Agent, uploads, server requests or renders are run.
@@ -25,10 +25,11 @@ SHOT = fixture.SHOTS[INDEX]
 ORIGIN = {"channel_uuid": fixture.CHANNEL, "shot_uuid": SHOT["shot_uuid"], "name": SHOT["name"],
           "number": SHOT["number"], "source_node_instance_id": "55555555-5555-4555-8555-555555555555"}
 MODEL = "doubao-seedance-2-6-261215"
+MODEL_25 = "doubao-seedance-2-5-260628"
 TEXT, FRAME, REFERENCE = "Text Only", "First/Last Frame", "Reference to Video"
 EDIT, EXTEND = "Video Editing", "Video Extension"
-SHOT_TASKS = [FRAME, REFERENCE]
-ONLY_TASKS = [TEXT, *SHOT_TASKS, EDIT, EXTEND]
+SEEDANCE_TASKS = [TEXT, FRAME, REFERENCE, EDIT, EXTEND]
+KLING_TASKS = [TEXT, FRAME, REFERENCE, EDIT]
 
 
 def audio_snapshot(folder):
@@ -111,30 +112,25 @@ class Seedance26ShotTests(unittest.TestCase):
             edges.append(SimpleNamespace(source_node_name=self.sound.name, source_parameter_name="SHOT_SOUND_OUT",
                                          target_parameter_name=hmb.SHOT_SOUND_INPUT_PARAMETER))
 
-    def preflight(self, *, blocked=False):
+    def preflight(self):
         before = deepcopy(self.node.values)
         with patch.object(self.node, "_validate_parameters", wraps=self.node._validate_parameters) as validator:
             report = self.node._hmb_render_preflight_report()
         self.assertEqual(len(report["rows"]), 5, report)
         row = report["rows"][INDEX]
         self.assertEqual(row["shot_uuid"], SHOT["shot_uuid"])
-        self.assertEqual(row["model"], "Seedance 2.6")
+        self.assertEqual(row["model"], self.node.values["model_id"])
         self.assertEqual(row["task"], self.node.values["task"])
         self.assertEqual(self.node.values, before)
         self.node._get_parameters.assert_not_called()
         self.node._process_generation.assert_not_called()
         self.node._prepare_media_reference.assert_not_called()
-        if blocked:
-            self.assertFalse(report["ok"])
-            self.assertEqual(row["status"], "error", row)
-            self.assertIn("shot_task", {issue["code"] for issue in row["issues"]})
-            return row, None
         validator.assert_called_once()
         return row, validator.call_args.args[0]
 
-    def resolve(self):
+    def resolve(self, model=MODEL):
         # Authored Only slots must not bleed into a bound execution copy.
-        params = dict(self.node.values, model_id=MODEL, generate_audio=True, watermark=False,
+        params = dict(self.node.values, model_id=model, generate_audio=True, watermark=False,
                       _hmb_generation_origin=deepcopy(ORIGIN), _hmb_production_shot_code=SHOT["name"],
                       poll_interval_seconds=5, generation_timeout_seconds=600,
                       execution_expires_after=172800, priority=0, first_frame="manual-first",
@@ -167,9 +163,12 @@ class Seedance26ShotTests(unittest.TestCase):
 
     def test_exact_shot_media_and_preflight(self):
         for task, count, video, audio, duration in (
+            (TEXT, 0, False, False, 5), (TEXT, 2, True, True, -1),
             (FRAME, 1, True, True, 5), (FRAME, 2, True, True, -1),
             (REFERENCE, 1, False, False, -1), (REFERENCE, 0, True, False, 5),
             (REFERENCE, 0, False, True, -1), (REFERENCE, 2, True, True, 5),
+            (EDIT, 0, True, False, -1), (EDIT, 2, True, True, -1),
+            (EXTEND, 0, True, False, 5), (EXTEND, 2, True, True, -1),
         ):
             with self.subTest(task=task, images=count, video=video, audio=audio, duration=duration):
                 self.configure(task, count, video, audio, duration)
@@ -177,7 +176,7 @@ class Seedance26ShotTests(unittest.TestCase):
                 self.assertNotEqual(row["status"], "error", row)
                 result = self.resolve()
                 images = self.check_manifest(result, count)
-                multimodal = task == REFERENCE
+                multimodal = task in (REFERENCE, EDIT, EXTEND)
                 visual = images if multimodal else []
                 videos = ["https://media.invalid/2-0.mp4"] if multimodal and video else []
                 tracks = [self.audio["tracks"][0]["path"]] if multimodal and audio else []
@@ -208,26 +207,82 @@ class Seedance26ShotTests(unittest.TestCase):
                     self.assertEqual(header, "data:audio/wav;base64")
                     self.assertEqual(base64.b64decode(data, validate=True), Path(tracks[0]).read_bytes())
 
-    def test_saved_only_tasks_require_explicit_shot_selection(self):
-        for task, video, duration in ((TEXT, True, -1), (TEXT, False, 5),
-                                      (EDIT, True, -1), (EXTEND, True, 5), (EXTEND, True, -1),
-                                      (EDIT, False, -1), (EXTEND, False, -1)):
-            with self.subTest(task=task, video=video, duration=duration):
-                self.configure(task, int(not video), video=video, duration=duration)
-                before = deepcopy(self.node.values)
-                row, _ = self.preflight(blocked=True)
-                self.assertIn(task, row["issues"][-1]["message"])
-                with self.assertRaisesRegex(ValueError, "Only"):
-                    self.resolve()
-                self.assertEqual(self.node.values, before)
-                self.node._prepare_media_reference.assert_not_called()
-                self.node._process_generation.assert_not_called()
-                self.node.values["task"] = REFERENCE
-                row, _ = self.preflight()
+    def test_seedance_25_keeps_bound_task_through_broker_serialization(self):
+        # Older saves may have a fixed ratio and duration even for editing.
+        self.node.values.update(model_id="Seedance 2.5", resolution="1080p", ratio="16:9")
+        for task in SEEDANCE_TASKS:
+            with self.subTest(task=task):
+                duration = -1 if task == EDIT else 5
+                self.configure(task, 2, video=True, audio=True, duration=5)
+                row, check = self.preflight()
                 self.assertNotEqual(row["status"], "error", row)
-                self.assertEqual(self.resolve()["task"], REFERENCE)
+                result = self.resolve(MODEL_25)
+                for name in ("task", "first_frame", "last_frame", "reference_images",
+                             "video_references", "reference_audio", "duration", "ratio"):
+                    self.assertEqual(check[name], result[name], name)
+                self.assertEqual(result["input_mode"], hmb.TASK_INPUT_MODES[task])
+                body = hmb.prepare_seedance_request(result)
+                self.assertEqual(body["model"], MODEL_25)
+                self.assertEqual(body["hmb_generation_task"], task)
+                self.assertEqual(body["hmb_shot"], ORIGIN)
+                self.assertEqual(body["duration_seconds"], duration)
+                self.assertEqual(body["aspect_ratio"], "adaptive" if task in (FRAME, EDIT, EXTEND) else "16:9")
+                self.assertEqual(body["input_mode"], hmb.TASK_INPUT_MODES[task])
+                if task == TEXT:
+                    self.assertFalse({"first_frame", "last_frame", "image_urls", "video_urls", "audio_urls"} & body.keys())
+                elif task == FRAME:
+                    self.assertEqual(body["first_frame"], ["https://media.invalid/2-1.png"])
+                    self.assertEqual(body["last_frame"], ["https://media.invalid/2-0.png"])
+                    self.assertFalse({"image_urls", "video_urls", "audio_urls"} & body.keys())
+                else:
+                    self.assertEqual(body["video_urls"], ["https://media.invalid/2-0.mp4"])
+                    self.assertEqual(body["image_urls"], ["https://media.invalid/2-1.png", "https://media.invalid/2-0.png"])
+                    self.assertEqual(len(body["audio_urls"]), 1)
 
-    def test_saved_only_tasks_do_not_block_existing_id_lookup(self):
+    def test_bound_kling_projects_only_the_supported_task_media(self):
+        self.node.values.update(model_id="Kling 4.0", resolution="1080p", ratio="16:9")
+        for task in KLING_TASKS:
+            with self.subTest(task=task):
+                self.configure(task, 2, video=True, duration=5)
+                result = self.resolve(hmb.KLING_4_MODEL_ID)
+                self.assertEqual(result["task"], task)
+                body = hmb.prepare_kling_request(result, private_destination=False)
+                self.assertEqual(body["first_frame_image"], "https://media.invalid/2-1.png" if task == FRAME else None)
+                self.assertEqual(body["end_frame_image"], "https://media.invalid/2-0.png" if task == FRAME else None)
+                refs = task in (REFERENCE, EDIT)
+                self.assertEqual(body["reference_video"], "https://media.invalid/2-0.mp4" if refs else None)
+                self.assertEqual(len(body["reference_images"]), 2 if refs else 0)
+                self.assertEqual(body["video_refer_type"], "base" if task == EDIT else "feature")
+
+    def test_bound_kling_rejects_missing_frames_and_unsupported_extension(self):
+        self.node.values.update(model_id="Kling 4.0", resolution="1080p", ratio="16:9")
+        for task, count, message in ((FRAME, 0, "First/Last Frame"), (FRAME, 3, "First/Last Frame"),
+                                     (EXTEND, 1, "does not support")):
+            with self.subTest(task=task, count=count):
+                self.configure(task, count, video=True, duration=5)
+                row = self.node._hmb_render_preflight_report()["rows"][INDEX]
+                self.assertEqual(row["status"], "error", row)
+                with self.assertRaisesRegex(ValueError, message):
+                    self.resolve(hmb.KLING_4_MODEL_ID)
+
+    def test_unused_picker_selection_does_not_block_text_or_frame_task(self):
+        for task in (TEXT, FRAME, REFERENCE):
+            with self.subTest(task=task):
+                self.configure(task, 1, video=True, duration=5)
+                self.edges[self.node.name].pop()  # the selected clip has no Picker input wire
+                row, check = self.preflight()
+                issues = {issue["code"] for issue in row["issues"]}
+                if task == REFERENCE:
+                    self.assertEqual(row["status"], "error", row)
+                    self.assertIn("picker_edge_missing", issues)
+                    continue
+                self.assertNotEqual(row["status"], "error", row)
+                self.assertNotIn("picker_edge_missing", issues)
+                for values in (check, self.resolve()):
+                    self.assertEqual(values["task"], task)
+                    self.assertEqual(values["video_references"], [])
+
+    def test_saved_tasks_do_not_block_existing_id_lookup(self):
         for task in (TEXT, EDIT, EXTEND):
             with self.subTest(task=task):
                 self.configure(task, 0)
@@ -265,8 +320,8 @@ class Seedance26ShotTests(unittest.TestCase):
                 node._reconcile_shared_shot_routing.assert_not_called()
 
     def test_saved_tasks_survive_replay_and_independent_only_shot_pages(self):
-        # Model the host Options converter so replaying a saved task outside
-        # the narrowed dropdown cannot silently select its first item.
+        # Model the host Options converter to catch a silent fallback to the
+        # first option when a task arrives before its saved model.
         base_set = hmb.SuccessFailureNode.set_parameter_value
 
         def set_with_options(node, name, value, **kwargs):
@@ -278,10 +333,16 @@ class Seedance26ShotTests(unittest.TestCase):
 
         self.enterContext(patch.object(hmb.SuccessFailureNode, "set_parameter_value", set_with_options))
         self.enterContext(patch.object(hmb._shot_routing, "schedule_post_hydration_reconcile", return_value=False))
-        for saved_task, only_task in ((TEXT, EXTEND), (EDIT, TEXT), (EDIT, EXTEND), (EXTEND, EDIT)):
+        for model, saved_task, only_task in (
+            (MODEL, TEXT, EXTEND), (MODEL, EDIT, TEXT), (MODEL, EXTEND, EDIT),
+            (MODEL_25, EDIT, EXTEND), (MODEL_25, EXTEND, TEXT), (MODEL_25, TEXT, EDIT),
+            (hmb.KLING_4_MODEL_ID, EDIT, TEXT), (hmb.KLING_4_MODEL_ID, TEXT, EDIT),
+        ):
             for model_first in (True, False):
-                with self.subTest(saved_task=saved_task, model_first=model_first):
-                    node = hmb.HMBSeedanceGeneration(name="Offline 2.6 generator")
+                with self.subTest(model=model, saved_task=saved_task, model_first=model_first):
+                    choices = KLING_TASKS if model == hmb.KLING_4_MODEL_ID else SEEDANCE_TASKS
+                    node = hmb.HMBSeedanceGeneration(name="Offline generator")
+                    self.assertEqual(node.get_parameter_value("task"), REFERENCE)
                     node._hmb_shot_catalog_snapshot = self.source._hmb_shot_routing_catalog()
                     node._hmb_available_seedance_shot_catalog = deepcopy
                     node._capture_imageasset_project_selection = self.node._capture_imageasset_project_selection
@@ -295,34 +356,35 @@ class Seedance26ShotTests(unittest.TestCase):
                         node._apply_seedance_shot_selection(shot, fallback_to_available=False)
                         self.assertEqual(node._hmb_seedance_execution_mode(), "shot" if shot else "only")
 
-                    def check(task, choices):
+                    def check(task):
                         self.assertEqual(node.get_parameter_value("task"), task)
                         options = node.get_parameter_by_name("task").ui_options
                         self.assertFalse(options["hide"])
                         self.assertEqual(options["simple_dropdown"], choices)
-                        self.assertEqual(options["display_name"], "Task · 재선택" if task not in choices else "Task")
+                        self.assertEqual(options["display_name"], "Task")
 
                     select("")
-                    node.set_parameter_value("model_id", MODEL, initial_setup=True)
+                    node.set_parameter_value("model_id", model, initial_setup=True)
                     node.set_parameter_value("task", only_task)
-                    check(only_task, ONLY_TASKS)
+                    check(only_task)
                     select(SHOT["shot_uuid"])
-                    fields = [("model_id", MODEL), ("task", saved_task)]
+                    self.assertEqual(node.get_parameter_value("task"), REFERENCE)
+                    fields = [("model_id", model), ("task", saved_task)]
                     for name, value in (fields if model_first else reversed(fields)):
                         node.set_parameter_value(name, value, initial_setup=True)
                     node._update_parameter_visibility(preserve_saved_auto=True)
-                    check(saved_task, SHOT_TASKS)
+                    check(saved_task)
                     select("")
-                    check(only_task, ONLY_TASKS)
+                    check(only_task)
                     select(SHOT["shot_uuid"])
-                    check(saved_task, SHOT_TASKS)
+                    check(saved_task)
                     node.set_parameter_value("task", REFERENCE)
-                    check(REFERENCE, SHOT_TASKS)
+                    check(REFERENCE)
                     select("")
-                    check(only_task, ONLY_TASKS)
+                    check(only_task)
 
     def test_invalid_shot_inputs_fail_preflight_and_execution(self):
-        for task, count in ((FRAME, 0), (FRAME, 3), (REFERENCE, 0)):
+        for task, count in ((FRAME, 0), (FRAME, 3), (REFERENCE, 0), (EDIT, 1), (EXTEND, 1)):
             with self.subTest(task=task, count=count):
                 self.configure(task, count)
                 row, _ = self.preflight()

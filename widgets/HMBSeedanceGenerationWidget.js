@@ -556,13 +556,12 @@ function generatorDisplayPage(row, shot) {
   const kling = raw.model_id === "Kling 4.0";
   const draft = raw.model_id === "Seedance 2.5" && raw.mode === "Draft";
   for (const name of GENERATOR_DISPLAY_FIELDS) {
-    if (name.startsWith("kling_") !== kling && !["model_id","resolution","ratio","duration"].includes(name)) continue;
+    if (name.startsWith("kling_") !== kling && !["model_id","task","resolution","ratio","duration"].includes(name)) continue;
     if ((name === "kling_dynamic_range" || (name === "return_last_frame" && raw.model_id === "Seedance 2.5"))
         && !["1080p","4k"].includes(raw.resolution)) continue;
     if (draft && (name === "resolution" || name === "return_last_frame" ||
         name === "output_format" && raw.local_video_upload_service !== "BytePlus Use Token")) continue;
-    if ((name === "mode" && raw.model_id !== "Seedance 2.5") ||
-        (name === "task" && raw.model_id !== "Seedance 2.6")) continue;
+    if (name === "mode" && raw.model_id !== "Seedance 2.5") continue;
     const value = raw[name];
     if (typeof value === "boolean" || Number.isFinite(value) ||
         (typeof value === "string" && value.length <= 1024 && !/[\x00-\x1f\x7f]/.test(value))) page[name] = value;
@@ -1457,6 +1456,10 @@ function hmbSeedanceSyncModelResetPrompt(container, state, props) {
   try { dialog.showModal(); cancel.focus(); } catch { prompt.dispose(); }
 }
 
+const GENERATOR_TASK_ROW = '[data-stack-row]:has(> [data-parameter-name="task"])';
+const GENERATOR_MODE_ROW = '[data-stack-row]:has(> [data-parameter-name="mode"])';
+const GENERATOR_AUDIO_ROW = '[data-stack-row]:is([data-hmb-kling-audio-compact],:has(> [data-parameter-name="kling_audio_source"]))';
+const GENERATOR_EXTRA_ROW = `:is(${GENERATOR_MODE_ROW},${GENERATOR_AUDIO_ROW})`;
 const HMB_GENERATOR_STYLE = `
   .hmb-seedance-shot :is(.hmb-seedance-shot__select,.hmb-seedance-shot__mode,[data-gallery-jump])[hidden]{display:none!important}
   .hmb-seedance-shot[data-generator-binding="true"] [data-hmb-native-actions] button:has(svg:is(.lucide-square-play,.lucide-play-square,.lucide-fast-forward)){display:none!important}
@@ -1492,13 +1495,25 @@ const HMB_GENERATOR_STYLE = `
   ${GENERATOR_DISPLAY_FIELDS.map(key=>'[data-hmb-project~="'+key+'"] [data-stack-row] [data-parameter-name="'+key+'"]').join(",")}{visibility:visible}
   [data-hmb-generator-stack] > .hmb-generator-rows[data-generator-tail]{order:1;width:100%;max-width:100%;margin-inline:auto}
   [data-hmb-generator-stack] > [aria-hidden=true].grow.shrink-0.basis-0{order:2}
-  /* The same slot holds Mode (2.5), Task (2.6) or the Kling audio tabs.
-     A native patch can mount the replacement before removing its predecessor. */
-  [data-hmb-generator-stack=switching][data-hmb-hold-settings] > [data-stack-row]:is([data-hmb-kling-audio-compact],:has(> :is([data-parameter-name="mode"],[data-parameter-name="task"],[data-parameter-name="kling_audio_source"]))){
+  /* Task is common to all models. Only 2.5 Mode and Kling audio alternate.
+     The SDK can mount them in either order or briefly leave both absent. */
+  [data-hmb-generator-stack=switching][data-hmb-hold-settings] > ${GENERATOR_EXTRA_ROW}{
     height:var(--hmb-hold-mode)!important;min-height:var(--hmb-hold-mode)!important;max-height:var(--hmb-hold-mode)!important;flex-basis:var(--hmb-hold-mode)!important
   }
-  [data-hmb-generator-stack=switching]:is([data-hmb-hold-settings],[data-hmb-project]) > [data-stack-row]:has(> :is([data-parameter-name="mode"],[data-parameter-name="task"],[data-parameter-name="kling_audio_source"])) ~ [data-stack-row]:has(> :is([data-parameter-name="mode"],[data-parameter-name="task"],[data-parameter-name="kling_audio_source"])){
+  [data-hmb-generator-stack=switching][data-hmb-hold-settings=""] > ${GENERATOR_EXTRA_ROW} ~ ${GENERATOR_EXTRA_ROW},
+  [data-hmb-generator-stack=switching][data-hmb-hold-settings="task"] > ${GENERATOR_EXTRA_ROW},
+  [data-hmb-generator-stack=switching][data-hmb-hold-settings="mode"] > ${GENERATOR_AUDIO_ROW},
+  [data-hmb-generator-stack=switching][data-hmb-hold-settings="audio"] > ${GENERATOR_MODE_ROW}{
     display:none!important
+  }
+  [data-hmb-generator-stack=switching][data-hmb-hold-settings] > ${GENERATOR_TASK_ROW}{
+    height:var(--hmb-hold-task)!important
+  }
+  [data-hmb-generator-stack=switching][data-hmb-hold-settings="mode"]:not(:has(> [data-stack-row] > [data-parameter-name="mode"])) > ${GENERATOR_TASK_ROW}{
+    margin-top:calc(var(--hmb-hold-mode) + var(--hmb-hold-gap))!important
+  }
+  [data-hmb-generator-stack=switching][data-hmb-hold-settings="audio"]:not(:has(> [data-hmb-kling-audio-compact],> [data-stack-row] > [data-parameter-name="kling_audio_source"])) > ${GENERATOR_TASK_ROW}{
+    margin-bottom:calc(var(--hmb-hold-mode) + 2 * var(--hmb-hold-gap))!important
   }
   /* Draft omits resolution. Keep the settings box steady across the same
      transition even when the SDK has already removed the resolution row. */
@@ -5604,7 +5619,7 @@ function hmbGeneratorRows(container, select, selectShot) {
   // their own manager status and the worker's independent input check.
   const draftLocked = row => row.shot_uuid === state.shot.shot_uuid && state.draft.run_locked === true;
   const prepared = row => Boolean(stack && !measuring && row?.display_page && typeof props().onLiveChange === "function");
-  let projection = null, pageHeight = 0;
+  let projection = null, pageSize = null;
   const clearLive = () => {
     const old = projection;
     projection = null;
@@ -5647,20 +5662,26 @@ function hmbGeneratorRows(container, select, selectShot) {
     for (const gallery of stack.querySelectorAll(".hmb-video-gallery")) gallery.__hmbGalleryTarget?.(target);
   };
   const readSettings = () => {
-    const modeRow = stack.querySelector(':scope > [data-stack-row]:is([data-hmb-kling-audio-compact],:has(> :is([data-parameter-name="mode"],[data-parameter-name="task"],[data-parameter-name="kling_audio_source"])))');
+    const modeRow = stack.querySelector(`:scope > ${GENERATOR_EXTRA_ROW}`);
+    const taskRow = stack.querySelector(`:scope > ${GENERATOR_TASK_ROW}`);
     const settings = stack.querySelector(':scope > div.flex-shrink-0:has(> [data-stack-row] :is([data-parameter-name="resolution"],[data-parameter-name="ratio"],[data-parameter-name="duration"]))');
     const player = stack.querySelector(':scope > [data-stack-row]:has(> [data-parameter-name="HMB_SEEDANCE_GALLERY"])');
     const file = stack.querySelector(':scope > [data-stack-row]:has(> :is([data-parameter-name="kling_output_file"],[data-parameter-name="output_file"]))');
-    const mh = modeRow?.offsetHeight, sh = settings?.offsetHeight, ph = player?.offsetHeight, fh = file?.offsetHeight;
-    if (!mh || !sh || !ph || !fh) return;
-    return {mh,sh,ph,fh};
+    const mh = modeRow?.offsetHeight || 0, th = taskRow?.offsetHeight || 0;
+    const sh = settings?.offsetHeight, ph = player?.offsetHeight, fh = file?.offsetHeight;
+    if ((!mh && !th) || !sh || !ph || !fh) return;
+    const gap = parseFloat((taskRow || modeRow).style.marginBottom) || 0;
+    const variant = !modeRow ? "task" : modeRow.matches(GENERATOR_AUDIO_ROW) ? "audio" : "mode";
+    return {mh,th,gap,sh,ph,fh,variant};
   };
-  const sizeSettings = ({mh,sh,ph,fh}) => {
+  const sizeSettings = ({mh,th,gap,sh,ph,fh,variant}) => {
     stack.style.setProperty("--hmb-hold-mode", mh + "px");
+    stack.style.setProperty("--hmb-hold-task", (th || 41) + "px");
+    stack.style.setProperty("--hmb-hold-gap", gap + "px");
     stack.style.setProperty("--hmb-hold-settings", sh + "px");
     stack.style.setProperty("--hmb-hold-player", ph + "px");
     stack.style.setProperty("--hmb-hold-file", fh + "px");
-    stack.setAttribute("data-hmb-hold-settings", "");
+    stack.setAttribute("data-hmb-hold-settings", th ? variant : "");
   };
   const holdSettings = () => {
     if (!stack || measuring || stack.hasAttribute("data-hmb-hold-settings")) return;
@@ -5671,26 +5692,30 @@ function hmbGeneratorRows(container, select, selectShot) {
   // gallery. Reserve both halves together, including during queued clicks.
   // Ignore folded, custom and unmeasured layouts.
   const rememberSize = () => {
-    pageHeight = 0;
+    pageSize = null;
     const size = readSettings();
     if (!size) return;
-    const {mh,sh,ph,fh} = size;
-    if ((mh === 34 || mh === 41) && fh === 41 && sh >= 171 && (sh - 36) % 45 === 0)
-      pageHeight = mh + sh + ph;
+    const {mh,th,gap,sh,ph,fh} = size;
+    if ((!mh || mh === 34 || mh === 41) && fh === 41 && sh >= 171 && (sh - 36) % 45 === 0)
+      pageSize = {th,gap,height:sh + ph + (mh ? mh + gap : 0)};
   };
   const reservePage = values => {
-    if (!pageHeight) return;
-    const mh = values.model_id === "Kling 4.0" ? 34 : 41;
+    if (!pageSize) return;
+    const {th,gap,height} = pageSize;
+    const variant = values.model_id === "Kling 4.0" ? "audio" : values.model_id === "Seedance 2.6" ? "task" : "mode";
+    const mh = variant === "audio" ? 34 : variant === "mode" ? 41 : 0;
     const count = ["resolution","ratio","duration","generate_audio","return_last_frame",
       "output_format","local_video_upload_service","kling_dynamic_range"].filter(name=>Object.hasOwn(values,name)).length;
-    const sh = 36 + count * 45, ph = pageHeight - mh - sh;
+    const sh = 36 + count * 45, ph = height - (mh ? mh + gap : 0) - sh;
     if (count < 3 || ph < 100) return releaseSettings();
-    sizeSettings({mh,sh,ph,fh:41});
+    sizeSettings({mh,th,gap,sh,ph,fh:41,variant});
   };
   const releaseSettings = () => {
     if (!stack?.hasAttribute("data-hmb-hold-settings")) return;
     stack.removeAttribute("data-hmb-hold-settings");
     stack.style.removeProperty("--hmb-hold-mode");
+    stack.style.removeProperty("--hmb-hold-task");
+    stack.style.removeProperty("--hmb-hold-gap");
     stack.style.removeProperty("--hmb-hold-settings");
     stack.style.removeProperty("--hmb-hold-player");
     stack.style.removeProperty("--hmb-hold-file");

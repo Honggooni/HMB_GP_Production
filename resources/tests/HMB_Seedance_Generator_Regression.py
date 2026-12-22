@@ -40,7 +40,6 @@ from griptape_nodes.retained_mode.events.parameter_events import (
 from griptape_nodes.retained_mode.events.node_events import (
     CreateNodeRequest,
     DeleteNodeRequest,
-    DeleteNodeResultSuccess,
     ResetNodeToDefaultsRequest,
 )
 from griptape_nodes.retained_mode.events.workflow_events import (
@@ -75,6 +74,14 @@ def accept_structural_regression_mp4(path: Path, _verifier=None) -> None:
     content = Path(path).read_bytes()
     assert content in {VALID_MP4_BYTES, VALID_MOV_BYTES}
     assert target._is_structurally_valid_mp4(content)
+
+
+def export_structural_regression_mov(source: Path, destination: Path) -> Path:
+    """Exercise atomic publication with synthetic containers, without invoking FFmpeg."""
+    accept_structural_regression_mp4(source)
+    assert destination.suffix.lower() == ".mov"
+    destination.write_bytes(VALID_MOV_BYTES)
+    return destination
 
 
 def load_target():
@@ -126,7 +133,7 @@ class FakeDestination:
     def __init__(self) -> None:
         self._temporary = tempfile.TemporaryDirectory()
         self.location = str(
-            Path(self._temporary.name) / "volcengine-regression.mp4"
+            Path(self._temporary.name) / "volcengine-regression.mov"
         )
         self.resolved = False
         self.written: bytes | None = None
@@ -136,7 +143,7 @@ class FakeDestination:
         return self.location
 
     async def awrite_bytes(self, content: bytes):
-        raise AssertionError("Completed MP4 bypassed atomic sibling publication")
+        raise AssertionError("Completed video bypassed atomic sibling publication")
 
 
 class FakeOutputFile:
@@ -615,16 +622,18 @@ def assert_constructor_and_public_contract() -> None:
     assert audio_child.output_type == "AudioArtifact"
     audio_parameter.clear_list()
     assert node.get_parameter_value("auto_publish_local_videos") is True
-    assert (
-        node.get_parameter_value("local_video_upload_service")
-        == target.LOCAL_VIDEO_UPLOAD_GRIPTAPE
-    )
+    assert node.get_parameter_value("local_video_upload_service") == target.LOCAL_VIDEO_UPLOAD_TOS
+    assert node.get_parameter_by_name("local_video_upload_service").ui_options["simple_dropdown"] == [
+        "Griptape Cloud", "Volcengine TOS", "BytePlus Use Token",
+    ]
     assert node.get_parameter_value("tos_region") == "cn-beijing"
     assert node.get_parameter_value("tos_endpoint") == "tos-cn-beijing.volces.com"
     assert node.get_parameter_value("tos_url_validity_seconds") == 86400
     assert node.get_parameter_by_name("tos_region").hide is True
     # A newly created node follows the user-facing Seedance 2.5 preset.
-    # Explicit 2.0/2.0 Fast selection below must retain the legacy contract.
+    assert node.get_parameter_value("mode") == "Draft"
+    assert node.get_parameter_value("draft_action") == target.DRAFT_ACTION_PREVIEW
+    assert node.get_parameter_value("task") == target.TASK_REFERENCE_TO_VIDEO
     assert node.get_parameter_value("model_id") == target.MODEL_NAME_SEEDANCE_2_5
     assert node.get_parameter_value("resolution") == "480p"
     assert node.get_parameter_value("ratio") == "16:9"
@@ -633,6 +642,8 @@ def assert_constructor_and_public_contract() -> None:
     assert node.get_parameter_value("output_format") == "mov"
     assert str(node.get_parameter_value("output_file")).lower().endswith(".mov")
     fresh_params = node._get_parameters()
+    assert fresh_params["task"] == target.TASK_REFERENCE_TO_VIDEO
+    assert fresh_params["local_video_upload_service"] == target.LOCAL_VIDEO_UPLOAD_TOS
     fresh_params.update(
         {
             "prompt": "fresh default options",
@@ -641,6 +652,8 @@ def assert_constructor_and_public_contract() -> None:
         }
     )
     fresh_payload = node._build_broker_payload(fresh_params)
+    assert fresh_payload["draft"] is True
+    assert fresh_payload["return_last_frame"] is False
     assert fresh_payload["model"] == target.SEEDANCE_2_5_MODEL_ID
     assert fresh_payload["quality"] == "480p"
     assert fresh_payload["resolution"] == "480p"
@@ -662,52 +675,34 @@ def assert_constructor_and_public_contract() -> None:
         target.TASK_STORAGE_CHOICES
     )
     assert node.get_parameter_by_name("input_mode").hide is True
-    node.set_parameter_value("model_id", target.MODEL_NAME_SEEDANCE_2_0)
-    assert task_parameter.hide is True
-    assert task_parameter.hide_property is True
-    assert task_parameter.ui_options["display_name"] == ""
-    assert node.get_parameter_value("task") == target.TASK_REFERENCE_TO_VIDEO
-    assert task_parameter.ui_options["simple_dropdown"] == list(
-        target.TASK_STORAGE_CHOICES[:3]
-    )
+    # Both retired models hydrate into the current Task UI. The legacy input
+    # mirror is retained for serialization, not exposed as a second selector.
     input_mode_parameter = node.get_parameter_by_name("input_mode")
-    assert input_mode_parameter is not None
-    assert (
-        node.get_parameter_value("input_mode")
-        == target.INPUT_MODE_MULTIMODAL_REFERENCES
-    )
-    assert input_mode_parameter.hide is False
-    assert input_mode_parameter.hide_property is False
-    assert input_mode_parameter.hide_label is False
-    assert input_mode_parameter.ui_options["display_name"] == "Input Mode"
-    assert input_mode_parameter.ui_options.get("hide_handles", False) is True
+    assert input_mode_parameter.hide_property and input_mode_parameter.hide_label
+    assert input_mode_parameter.ui_options["display_name"] == ""
+    assert input_mode_parameter.ui_options["hide_handles"]
     assert input_mode_parameter.ui_options["simple_dropdown"] == [
         target.INPUT_MODE_TEXT_ONLY,
         target.INPUT_MODE_FIRST_LAST_FRAME,
         target.INPUT_MODE_MULTIMODAL_REFERENCES,
     ]
-    # 2.0 authors the stock Input Mode while the hidden task mirror keeps
-    # validation and a later 2.5 switch semantically lossless.
-    node.set_parameter_value("input_mode", target.INPUT_MODE_TEXT_ONLY)
-    assert node.get_parameter_value("task") == target.TASK_TEXT_ONLY
-    assert image_parameter.hide is True
-    assert video_list_parameter.hide is True
-    assert audio_parameter.hide is True
-    node.set_parameter_value(
-        "input_mode", target.INPUT_MODE_MULTIMODAL_REFERENCES
-    )
-    assert node.get_parameter_value("task") == target.TASK_REFERENCE_TO_VIDEO
-    assert image_parameter.hide is False
-    assert video_list_parameter.hide is False
-    assert audio_parameter.hide is False
+    for model in (target.MODEL_NAME_SEEDANCE_2_0, target.MODEL_NAME_SEEDANCE_2_0_FAST):
+        node.set_parameter_value("model_id", model, initial_setup=True)
+        node._update_parameter_visibility()
+        assert node.get_parameter_value("model_id") == target.MODEL_NAME_SEEDANCE_2_5
+        assert node._get_parameters()["model_id"] == target.SEEDANCE_2_5_MODEL_ID
+        assert node.get_parameter_value("mode") == "Normal"
+        assert not task_parameter.hide and not task_parameter.hide_property
+        assert input_mode_parameter.hide
+        assert task_parameter.ui_options["simple_dropdown"] == list(target.TASK_STORAGE_CHOICES)
+        assert node.get_parameter_value("task") == target.TASK_REFERENCE_TO_VIDEO
+    node.set_parameter_value("task", target.TASK_TEXT_ONLY)
+    assert node.get_parameter_value("input_mode") == target.INPUT_MODE_TEXT_ONLY
+    assert image_parameter.hide and video_list_parameter.hide and audio_parameter.hide
+    node.set_parameter_value("task", target.TASK_REFERENCE_TO_VIDEO)
+    assert node.get_parameter_value("input_mode") == target.INPUT_MODE_MULTIMODAL_REFERENCES
+    assert not image_parameter.hide and not video_list_parameter.hide and not audio_parameter.hide
     assert node.get_parameter_value("generate_audio") is False
-    assert node.get_parameter_value("resolution") == "1080p"
-    assert node.get_parameter_by_name("resolution").ui_options["simple_dropdown"] == [
-        "4k",
-        "1080p",
-        "720p",
-        "480p",
-    ]
     # Ratio and duration are authored independently of a model switch when
     # they remain valid for the selected task.
     assert node.get_parameter_value("ratio") == "16:9"
@@ -715,10 +710,6 @@ def assert_constructor_and_public_contract() -> None:
         target.RATIOS
     )
     assert node.get_parameter_value("duration") == 4
-    assert node.get_parameter_by_name("duration").ui_options["simple_dropdown"] == [
-        -1,
-        *range(4, 16),
-    ]
     assert node.get_parameter_value("resume_generation_id") == ""
     assert node.get_parameter_value("watermark") is False
     assert node.get_parameter_value("return_last_frame") is False
@@ -726,13 +717,6 @@ def assert_constructor_and_public_contract() -> None:
     assert node.get_parameter_value("priority") == 0
     assert node.get_parameter_value("poll_interval_seconds") == 30
     assert node.get_parameter_value("generation_timeout_seconds") == 3600
-    node.set_parameter_value("model_id", target.MODEL_NAME_SEEDANCE_2_0_FAST)
-    assert node._get_parameters()["model_id"] == target.SEEDANCE_2_0_FAST_MODEL_ID
-    assert node.get_parameter_value("resolution") == "720p"
-    assert node.get_parameter_by_name("resolution").ui_options["simple_dropdown"] == [
-        "720p",
-        "480p",
-    ]
     node.set_parameter_value("model_id", target.MODEL_NAME_SEEDANCE_2_5)
     assert node._get_parameters()["model_id"] == target.SEEDANCE_2_5_MODEL_ID
     assert task_parameter.hide is False
@@ -780,13 +764,9 @@ def assert_constructor_and_public_contract() -> None:
         == target.INPUT_MODE_MULTIMODAL_REFERENCES
     )
     node.set_parameter_value("model_id", target.MODEL_NAME_SEEDANCE_2_0)
-    assert node.get_parameter_value("task") == target.TASK_REFERENCE_TO_VIDEO
-    assert task_parameter.hide is True
-    assert input_mode_parameter.hide is False
-    assert input_mode_parameter.ui_options["display_name"] == "Input Mode"
-    assert task_parameter.ui_options["simple_dropdown"] == list(
-        target.TASK_STORAGE_CHOICES[:3]
-    )
+    assert node.get_parameter_value("task") == target.TASK_VIDEO_EDITING
+    assert not task_parameter.hide and input_mode_parameter.hide
+    node.set_parameter_value("task", target.TASK_REFERENCE_TO_VIDEO)
     saved_audio_node = target.HMBSeedanceGeneration(
         name="Saved Generate Audio Regression"
     )
@@ -798,12 +778,14 @@ def assert_constructor_and_public_contract() -> None:
     assert node._get_parameters()["local_video_upload_service"] == target.LOCAL_VIDEO_UPLOAD_TOS
     assert node.get_parameter_by_name("auto_publish_local_videos").hide is True
     assert node.get_parameter_by_name("local_video_upload_service").hide is False
-    for tos_option in ("tos_region", "tos_endpoint", "tos_url_validity_seconds"):
-        assert node.get_parameter_by_name(tos_option).hide is False
+    for tos_option in ("tos_region", "tos_endpoint"):
+        assert node.get_parameter_by_name(tos_option).hide is True
+    assert node.get_parameter_by_name("tos_url_validity_seconds").hide is False
     node.set_parameter_value("local_video_upload_service", "Griptape Cloud (Existing)", initial_setup=True)
     node._update_parameter_visibility()
     assert node.get_parameter_value("local_video_upload_service") == target.LOCAL_VIDEO_UPLOAD_GRIPTAPE
     assert node.get_parameter_by_name("tos_region").hide is True
+    assert node.get_parameter_by_name("tos_url_validity_seconds").hide is True
 
     video_parameter = node.get_parameter_by_name("video_url")
     assert video_parameter.allowed_modes == {target.ParameterMode.PROPERTY}
@@ -861,9 +843,10 @@ def assert_constructor_and_public_contract() -> None:
 
     root_children = list(node.root_ui_element.children)
     root_names = [element.name for element in root_children]
-    assert root_names[-3:] == [
+    assert root_names[-4:] == [
         "Status",
         "AI Broker",
+        target.KLING_4_CHECKPOINT,
         target.SEEDANCE_RECOVERY_PARAMETER,
     ]
     assert [
@@ -876,7 +859,8 @@ def assert_constructor_and_public_contract() -> None:
     assert recovery_parameter.serializable is True
     assert recovery_parameter.hide is True
     assert recovery_parameter.hide_property is True
-    broker_group = root_children[-2]
+    assert root_children[-2].hide and root_children[-2].serializable
+    broker_group = root_children[-3]
     assert type(broker_group).__name__ == "ParameterGroup"
     assert broker_group.ui_options == {"collapsed": True}
     assert [child.name for child in broker_group.children] == [
@@ -884,6 +868,7 @@ def assert_constructor_and_public_contract() -> None:
         "broker_account",
         "broker_connect_refresh",
         "broker_notice",
+        "Volcengine Advanced",
     ]
     assert not any(
         text in child.name.lower()
@@ -935,7 +920,7 @@ def assert_constructor_and_public_contract() -> None:
 
 
 def assert_priority_model_visibility_and_saved_value_contract() -> None:
-    """Unsupported models hide priority without losing a saved full-2.0 value."""
+    """Keep a retired model's stored priority out of new submissions."""
 
     for hydration_order in (
         (("model_id", target.MODEL_NAME_SEEDANCE_2_0), ("priority", 7)),
@@ -944,23 +929,43 @@ def assert_priority_model_visibility_and_saved_value_contract() -> None:
         node = target.HMBSeedanceGeneration(name="Priority Model Hydration Regression")
         for name, value in hydration_order:
             node.set_parameter_value(name, value, initial_setup=True, emit_change=False)
-        for model, effective_priority, visible in (
-            (target.MODEL_NAME_SEEDANCE_2_0, 7, True),
-            (target.MODEL_NAME_SEEDANCE_2_0_FAST, 0, False),
-            (target.MODEL_NAME_SEEDANCE_2_5, 0, False),
-            (target.MODEL_NAME_SEEDANCE_2_0, 7, True),
+        for model in (
+            target.MODEL_NAME_SEEDANCE_2_0, target.MODEL_NAME_SEEDANCE_2_0_FAST,
+            target.MODEL_NAME_SEEDANCE_2_5, target.MODEL_NAME_SEEDANCE_2_6,
         ):
             node.set_parameter_value("model_id", model)
             node._update_parameter_visibility()
             assert node.get_parameter_value("priority") == 7
-            assert node._get_parameters()["priority"] == effective_priority
+            assert node._get_parameters()["priority"] == 0
             parameter = node.get_parameter_by_name("priority")
-            assert parameter.hide is (not visible)
+            assert parameter.hide is True
             assert parameter.serializable is True
 
 
+def hydrate_task_test_shot(node, number: int = 0) -> None:
+    """Replay a stored identity together with the matching publisher catalog."""
+    channel = "00000000-0000-4000-8000-000000000001"
+    shot = "00000000-0000-4000-8000-000000000002"
+    if number:
+        node._hmb_shot_catalog_snapshot = {
+            "schema": "hmb-shot-routing-catalog", "version": 1,
+            "publisher_instance_uuid": "11111111-1111-4111-8111-111111111111",
+            "channel_uuid": channel, "generation": 1, "metadata_sha256": "a" * 64,
+            "shots": [{"shot_uuid": shot, "number": number, "name": f"Shot {number}", "revision": 1}],
+        }
+    with mock.patch.object(target._shot_routing, "schedule_post_hydration_reconcile", return_value=False):
+        for name, value in (
+            (target.SHOT_CHANNEL_UUID_PARAMETER, channel if number else ""),
+            (target.SHOT_UUID_PARAMETER, shot if number else ""),
+            (target.SHOT_NUMBER_PARAMETER, number),
+            (target.SHOT_NAME_PARAMETER, f"Shot {number}" if number else ""),
+        ):
+            node.set_parameter_value(name, value, initial_setup=True)
+    assert node._hmb_shot_channel_subscription()["enabled"] is bool(number)
+
+
 def assert_only_first_last_frame_ratio_ui_contract() -> None:
-    """2.5 frame generation follows source dimensions; Shot keeps its ratio."""
+    """2.5 frame generation follows source dimensions in both modes."""
 
     node = target.HMBSeedanceGeneration(name="Only First Last Ratio Regression")
     node.set_parameter_value("ratio", "16:9")
@@ -969,35 +974,21 @@ def assert_only_first_last_frame_ratio_ui_contract() -> None:
     assert node.get_parameter_value("ratio") == "adaptive"
     assert ratio.ui_options["simple_dropdown"] == ["adaptive"]
 
-    with mock.patch.object(target._shot_routing, "schedule_post_hydration_reconcile", return_value=False):
-        for name, value in (
-            (target.SHOT_CHANNEL_UUID_PARAMETER, "00000000-0000-4000-8000-000000000021"),
-            (target.SHOT_UUID_PARAMETER, "00000000-0000-4000-8000-000000000022"),
-            (target.SHOT_NUMBER_PARAMETER, 1),
-            (target.SHOT_NAME_PARAMETER, "Frame Ratio Shot"),
-        ):
-            node.set_parameter_value(name, value, initial_setup=True)
+    hydrate_task_test_shot(node, 1)
     node.set_parameter_value(target.TASK_PARAMETER, target.TASK_REFERENCE_TO_VIDEO)
     node.set_parameter_value("ratio", "9:16")
     node.set_parameter_value(target.TASK_PARAMETER, target.TASK_FIRST_LAST_FRAME)
     node._update_parameter_visibility()
-    assert node.get_parameter_value("ratio") == "9:16"
-    assert ratio.ui_options["simple_dropdown"] == list(target.RATIOS)
-    assert node.get_parameter_by_name(target.TASK_PARAMETER).hide is True
+    assert node.get_parameter_value("ratio") == "adaptive"
+    assert ratio.ui_options["simple_dropdown"] == ["adaptive"]
+    assert node.get_parameter_by_name(target.TASK_PARAMETER).hide is False
 
-    with mock.patch.object(target._shot_routing, "schedule_post_hydration_reconcile", return_value=False):
-        for name, value in (
-            (target.SHOT_CHANNEL_UUID_PARAMETER, ""),
-            (target.SHOT_UUID_PARAMETER, ""),
-            (target.SHOT_NUMBER_PARAMETER, 0),
-            (target.SHOT_NAME_PARAMETER, ""),
-        ):
-            node.set_parameter_value(name, value, initial_setup=True)
+    hydrate_task_test_shot(node)
     node._update_parameter_visibility()
     assert node.get_parameter_value("ratio") == "adaptive"
     assert ratio.ui_options["simple_dropdown"] == ["adaptive"]
 
-    node.set_parameter_value("model_id", target.MODEL_NAME_SEEDANCE_2_0)
+    node.set_parameter_value(target.TASK_PARAMETER, target.TASK_REFERENCE_TO_VIDEO)
     node.set_parameter_value("ratio", "16:9")
     assert node.get_parameter_value("ratio") == "16:9"
     assert ratio.ui_options["simple_dropdown"] == list(target.RATIOS)
@@ -1007,8 +998,8 @@ def assert_draft_hides_inapplicable_output_controls_without_losing_authorship() 
     """Draft's fixed outputs must not look like editable ordinary-render fields."""
 
     node = target.HMBSeedanceGeneration(name="Draft Output Controls Regression")
-    node.set_parameter_value("draft_action", target.DRAFT_ACTION_OFF)
-    node.set_parameter_value("resolution", "480p")
+    node.set_parameter_value("mode", "Normal")
+    node.set_parameter_value("resolution", "1080p")
     node.set_parameter_value("output_format", "mp4")
     node.set_parameter_value("return_last_frame", True)
 
@@ -1019,35 +1010,53 @@ def assert_draft_hides_inapplicable_output_controls_without_losing_authorship() 
         assert node.get_parameter_value("return_last_frame") is True
 
     check_visibility(True)
+    node.set_parameter_value("mode", "Draft")
+    assert node.get_parameter_value("draft_action") == target.DRAFT_ACTION_PREVIEW
+    assert node.get_parameter_value("resolution") == "480p"
+    assert node.get_parameter_by_name("draft_action").hide
+    assert not node.get_parameter_by_name("mode").hide
+    assert node.get_parameter_by_name("mode").ui_options["simple_dropdown"] == ["Normal", "Draft"]
+    assert node.get_parameter_by_name(target.VIDEO_REFERENCES_PARAMETER).get_badge().variant == "cloud-upload"
+    check_visibility(False)
+    assert node._get_parameters()["return_last_frame"] is False
+
+    # Final is a dedicated Shot action, never a third item in the Mode menu.
+    # Supply an exact same-shot publisher without accessing a live workflow.
+    hydrate_task_test_shot(node, 1)
+    catalog = node._hmb_shot_catalog_snapshot
+    publisher = catalog["publisher_instance_uuid"]
+    asset = SimpleNamespace(
+        _hmb_shot_channel_subscription=lambda: dict(
+            participant_kind="image_asset", enabled=True, channel_uuid=catalog["channel_uuid"]),
+        _hmb_shot_routing_catalog=lambda: catalog,
+    )
+    project = {"project_id": "superwings12", "project_name": "슈퍼윙즈12"}
     incomplete = {"draft_job_id": "job-" + "a" * 32}
-    node.set_parameter_value("only_project", "슈퍼윙즈12")
-    source = {**incomplete, "project_id": "superwings12", "project_name": "슈퍼윙즈12",
-              "broker_server_url": "https://broker.example.test", "completed": True}
-    with mock.patch.object(node, "_hmb_generation_project", side_effect=node._selected_only_project), \
+    source = {**incomplete, **project, "broker_server_url": "https://broker.example.test",
+              "generation_origin": node._capture_generated_video_origin(), "owner_id": node._draft_owner_id(),
+              "source_bindings": {"image_asset": publisher}, "created_at_ms": int(time.time() * 1000),
+              "completed": True}
+
+    def incoming(parameter, port, *, required=False):
+        return asset if parameter == target.SHOT_ASSET_INPUT_PARAMETER else None
+
+    with mock.patch.object(node, "_hmb_generation_project", return_value=project), \
+         mock.patch.object(node, "_exact_incoming_source", side_effect=incoming), \
+         mock.patch.object(node, "_selected_broker_server_url", return_value=source["broker_server_url"]), \
          mock.patch.object(node, "_draft_final_server_snapshot", return_value={"state": "available", "eligible": True}), \
          mock.patch.object(node, "_draft_source_record", return_value=incomplete) as draft_record:
-        node._update_parameter_visibility()
         assert not node._draft_ui_state()["final_available"]
-        assert node.get_parameter_by_name("draft_action").hide
-        assert not node.get_parameter_by_name("mode").hide
-        assert node.get_parameter_by_name("mode").ui_options["simple_dropdown"] == ["Normal", "Draft", "Final"]
-        assert node.get_parameter_by_name(target.VIDEO_REFERENCES_PARAMETER).get_badge().variant == "cloud-upload"
         draft_record.return_value = source
         node._update_parameter_visibility()
-        assert node._draft_ui_state()["final_available"]
-        for mode, action in (("Draft", target.DRAFT_ACTION_PREVIEW), ("Final", target.DRAFT_ACTION_FINAL)):
-            node.set_parameter_value("mode", mode)
-            assert node.get_parameter_value("draft_action") == action
-            node._update_parameter_visibility()
-            check_visibility(False)
-            params = node._get_parameters()
-            assert params["output_format"] == "mov"
-            assert params["return_last_frame"] is False
-            node.set_parameter_value("draft_action", target.DRAFT_ACTION_OFF)
-            node._update_parameter_visibility()
-            check_visibility(True)
-        # A header-button Final leaves the authored dropdown Off. Its pending
-        # dispatch still fixes the output contract until that one request ends.
+        state = node._draft_ui_state()
+        assert state["final_visible"] and state["final_available"], state["reason"]
+        assert not node.get_parameter_by_name(target.DRAFT_FINAL_RETURN_LAST_FRAME_PARAMETER).hide
+        assert node.get_parameter_by_name("mode").ui_options["simple_dropdown"] == ["Normal", "Draft"]
+        check_visibility(False)
+        node.set_parameter_value("mode", "Normal")
+        node.set_parameter_value("resolution", "1080p")
+        check_visibility(True)
+        # A pending Final temporarily takes precedence over Normal controls.
         node._hmb_draft_finalize_pending = True
         try:
             node._update_parameter_visibility()
@@ -1060,7 +1069,7 @@ def assert_draft_hides_inapplicable_output_controls_without_losing_authorship() 
 
 
 def assert_seedance_25_output_format_and_last_frame_ui_contract() -> None:
-    """Freeze the stock 2.5 surface without leaking it into either 2.0 model."""
+    """Check 2.5 output settings, retired model migration and wire rejection."""
 
     assert list(target.OUTPUT_FORMAT_CHOICES) == ["mp4", "mov"]
     assert target.DEFAULT_OUTPUT_FORMAT == "mp4"
@@ -1110,29 +1119,23 @@ def assert_seedance_25_output_format_and_last_frame_ui_contract() -> None:
     assert node.parameter_output_values["video_url"] is prior_video
     assert node.parameter_output_values["last_frame_url"] is prior_frame
 
-    # The fresh node starts with 2.5/MOV; an explicit legacy model switch still
-    # hides the 2.5-only controls and restores the MP4-only output contract.
+    # At 480p/720p a previous last frame is still visible, but new 2.5
+    # frame requests are available only at 1080p and 4k.
     assert node.get_parameter_value("model_id") == target.MODEL_NAME_SEEDANCE_2_5
     assert output_format.hide is False
-    assert return_last_frame.hide is False
-    node.set_parameter_value("model_id", target.MODEL_NAME_SEEDANCE_2_0)
-    assert output_format.hide is True
-    assert return_last_frame.hide is True
-    assert last_frame_output.hide is True
-    assert last_frame_file.hide is True
-    assert node.get_parameter_value("output_format") == "mp4"
-    assert str(node.get_parameter_value("output_file")).lower().endswith(".mp4")
+    for resolution in ("480p", "720p", "4k", "1080p"):
+        node.set_parameter_value("resolution", resolution)
+        node._update_parameter_visibility()
+        assert return_last_frame.hide is (resolution in {"480p", "720p"})
+        assert last_frame_output.hide is False
+        assert last_frame_file.hide is True
 
-    node.set_parameter_value("model_id", target.MODEL_NAME_SEEDANCE_2_5)
     node.set_parameter_value(target.TASK_PARAMETER, target.TASK_TEXT_ONLY)
-    assert output_format.hide is False
-    assert return_last_frame.hide is False
+    node.set_parameter_value("output_format", "mp4")
     assert node.get_parameter_value("output_format") == "mp4"
     assert str(node.get_parameter_value("output_file")).lower().endswith(".mp4")
 
-    # Serialized output controls are independent fields. Both replay orders
-    # must retain the 2.5 MOV/frame choices, while a stale 2.0 replay must
-    # deterministically return to the stock MP4/no-frame contract.
+    # Both replay orders must preserve authored MOV and frame settings.
     for hydration_order in (
         (
             ("model_id", target.MODEL_NAME_SEEDANCE_2_5),
@@ -1185,8 +1188,10 @@ def assert_seedance_25_output_format_and_last_frame_ui_contract() -> None:
                 emit_change=False,
             )
         hydrated._synchronize_model_output_contract()
-        assert hydrated.get_parameter_value("output_format") == "mp4"
-        assert hydrated.get_parameter_value("return_last_frame") is False
+        assert hydrated.get_parameter_value("model_id") == target.MODEL_NAME_SEEDANCE_2_5
+        assert hydrated.get_parameter_value("output_format") == "mov"
+        assert hydrated.get_parameter_value("return_last_frame") is True
+        assert hydrated._get_parameters()["return_last_frame"] is False  # 480p
 
     node.set_parameter_value("output_format", "mov")
     assert node.get_parameter_value("output_format") == "mov"
@@ -1201,31 +1206,16 @@ def assert_seedance_25_output_format_and_last_frame_ui_contract() -> None:
     assert payload["output_format"] == "mov"
     assert payload["return_last_frame"] is True
 
-    # Browser or saved-workflow values may outlive a model switch. They must
-    # never make either 2.0 request differ from the stock 2.0 contract.
-    for legacy_name, legacy_id in (
-        (target.MODEL_NAME_SEEDANCE_2_0, target.SEEDANCE_2_0_MODEL_ID),
-        (target.MODEL_NAME_SEEDANCE_2_0_FAST, target.SEEDANCE_2_0_FAST_MODEL_ID),
-    ):
-        node.set_parameter_value("model_id", legacy_name)
-        assert output_format.hide is True
-        assert return_last_frame.hide is True
-        legacy = node._get_parameters()
-        legacy.update(
-            {
-                "model_id": legacy_id,
-                "prompt": "legacy request with stale 2.5-only values",
-                "output_format": "mov",
-                "return_last_frame": True,
-            }
-        )
-        legacy_payload = node._build_broker_payload(legacy)
-        assert "output_format" not in legacy_payload
-        assert "return_last_frame" not in legacy_payload
+    # Saved 2.0 values migrate in the UI. A caller bypassing migration must
+    # be refused at both payload construction and the final transport boundary.
+    for legacy_id in (target.SEEDANCE_2_0_MODEL_ID, target.SEEDANCE_2_0_FAST_MODEL_ID):
+        try:
+            node._build_broker_payload(dict(params, model_id=legacy_id))
+        except ValueError as exc:
+            assert "Unsupported Volcengine Seedance model" in str(exc)
+        else:
+            raise AssertionError("A retired model was accepted for a new render")
 
-    # The bridge is the last client-side trust boundary. Even if a caller
-    # bypasses the node and supplies stale fields directly, its final POST body
-    # must contain zero 2.5-only fields for both 2.0 variants.
     posted: list[dict] = []
     bridge = target._HMBAIBrokerBridge(opener=object())
     # This fixture verifies native wire formats, not maintenance admission.
@@ -1265,18 +1255,17 @@ def assert_seedance_25_output_format_and_last_frame_ui_contract() -> None:
         target.SEEDANCE_2_0_MODEL_ID,
         target.SEEDANCE_2_0_FAST_MODEL_ID,
     ):
-        bridge.generate_seedance(
-            {
-                "provider": "volcengine_ark",
-                "model": model_id,
-                "prompt": "stale format fields",
-                "output_format": "mov",
-                "return_last_frame": True,
-            },
-            timeout=1,
-        )
-        assert "output_format" not in posted[-1]
-        assert "return_last_frame" not in posted[-1]
+        try:
+            bridge.generate_seedance(
+                {"provider": "volcengine_ark", "model": model_id, "prompt": "stale format fields",
+                 "output_format": "mov", "return_last_frame": True},
+                timeout=1,
+            )
+        except target._BrokerProtocolError as exc:
+            assert "not supported" in str(exc)
+        else:
+            raise AssertionError("Retired model reached the Broker")
+        assert not posted
 
     bridge.generate_seedance(
         {
@@ -1449,47 +1438,17 @@ def assert_only_shot_task_and_reference_state_contract() -> None:
 
     # Hidden Shot identity values are hydrated independently of the custom
     # widget. Entering Shot must hide, never clear, the authored Only values.
-    with mock.patch.object(
-        target._shot_routing,
-        "schedule_post_hydration_reconcile",
-        return_value=False,
-    ):
-        for name, value in (
-            (
-                target.SHOT_CHANNEL_UUID_PARAMETER,
-                "00000000-0000-4000-8000-000000000001",
-            ),
-            (
-                target.SHOT_UUID_PARAMETER,
-                "00000000-0000-4000-8000-000000000002",
-            ),
-            (target.SHOT_NUMBER_PARAMETER, 2),
-            (target.SHOT_NAME_PARAMETER, "Shot 2"),
-        ):
-            node.set_parameter_value(name, value, initial_setup=True)
-    assert node._hmb_shot_channel_subscription()["enabled"] is True
+    hydrate_task_test_shot(node, 2)
     node._update_parameter_visibility()
     assert_manual_reference_visibility(False)
     assert_public_video_output_visibility()
-    assert node.get_parameter_by_name(target.TASK_PARAMETER).hide is True
+    assert node.get_parameter_by_name(target.TASK_PARAMETER).hide is False
     assert node.get_parameter_value("task") == target.TASK_VIDEO_EDITING
     assert node.get_parameter_value("reference_images") == manual_images
     assert node.get_parameter_value(target.VIDEO_REFERENCES_PARAMETER) == manual_videos
     assert node._get_list_input("reference_audio") == manual_audio
 
-    with mock.patch.object(
-        target._shot_routing,
-        "schedule_post_hydration_reconcile",
-        return_value=False,
-    ):
-        for name, value in (
-            (target.SHOT_CHANNEL_UUID_PARAMETER, ""),
-            (target.SHOT_UUID_PARAMETER, ""),
-            (target.SHOT_NUMBER_PARAMETER, 0),
-            (target.SHOT_NAME_PARAMETER, ""),
-        ):
-            node.set_parameter_value(name, value, initial_setup=True)
-    assert node._hmb_shot_channel_subscription()["enabled"] is False
+    hydrate_task_test_shot(node)
     node._update_parameter_visibility()
     assert_manual_reference_visibility(True)
     assert_public_video_output_visibility()
@@ -1551,7 +1510,7 @@ def assert_only_shot_task_and_reference_state_contract() -> None:
 
 
 def assert_only_extension_ratio_and_shot_transition_contract() -> None:
-    """Only Extension repairs fixed ratios without changing Shot authorship."""
+    """Extension uses the same adaptive ratio in Only and Binding."""
 
     node = target.HMBSeedanceGeneration(name="Only Extension Ratio Regression")
     node.set_parameter_value("model_id", target.MODEL_NAME_SEEDANCE_2_5)
@@ -1584,46 +1543,22 @@ def assert_only_extension_ratio_and_shot_transition_contract() -> None:
         raise AssertionError("Only Video Extension accepted a fixed request ratio")
 
     # Hydrate an actual Shot identity without touching shared routing state.
-    with mock.patch.object(
-        target._shot_routing,
-        "schedule_post_hydration_reconcile",
-        return_value=False,
-    ):
-        for name, value in (
-            (target.SHOT_CHANNEL_UUID_PARAMETER, "00000000-0000-4000-8000-000000000011"),
-            (target.SHOT_UUID_PARAMETER, "00000000-0000-4000-8000-000000000012"),
-            (target.SHOT_NUMBER_PARAMETER, 3),
-            (target.SHOT_NAME_PARAMETER, "Shot 3"),
-        ):
-            node.set_parameter_value(name, value, initial_setup=True)
-    assert node._hmb_shot_channel_subscription()["enabled"] is True
+    hydrate_task_test_shot(node, 3)
     node._update_parameter_visibility()
     assert node.get_parameter_value("task") == target.TASK_VIDEO_EXTENSION
-    assert ratio_parameter.ui_options["simple_dropdown"] == list(target.RATIOS)
+    assert ratio_parameter.ui_options["simple_dropdown"] == ["adaptive"]
 
     node.set_parameter_value("task", target.TASK_REFERENCE_TO_VIDEO)
     node.set_parameter_value("ratio", "9:16")
     node.set_parameter_value("task", target.TASK_VIDEO_EXTENSION)
     node._update_parameter_visibility()
-    assert node.get_parameter_value("ratio") == "9:16"
+    assert node.get_parameter_value("ratio") == "adaptive"
     assert node.get_parameter_value("task") == target.TASK_VIDEO_EXTENSION
-    assert ratio_parameter.ui_options["simple_dropdown"] == list(target.RATIOS)
-    assert node._get_parameters()["ratio"] == "9:16"
+    assert ratio_parameter.ui_options["simple_dropdown"] == ["adaptive"]
+    assert node._get_parameters()["ratio"] == "adaptive"
     assert node.get_parameter_value(target.VIDEO_REFERENCES_PARAMETER) == manual_videos
 
-    with mock.patch.object(
-        target._shot_routing,
-        "schedule_post_hydration_reconcile",
-        return_value=False,
-    ):
-        for name, value in (
-            (target.SHOT_CHANNEL_UUID_PARAMETER, ""),
-            (target.SHOT_UUID_PARAMETER, ""),
-            (target.SHOT_NUMBER_PARAMETER, 0),
-            (target.SHOT_NAME_PARAMETER, ""),
-        ):
-            node.set_parameter_value(name, value, initial_setup=True)
-    assert node._hmb_shot_channel_subscription()["enabled"] is False
+    hydrate_task_test_shot(node)
     node._update_parameter_visibility()
     assert node.get_parameter_value("task") == target.TASK_VIDEO_EXTENSION
     assert node.get_parameter_value("ratio") == "adaptive"
@@ -1859,6 +1794,29 @@ def disconnect_host_node(name):
         assert result.succeeded(), str(result.result_details)
 
 
+async def assert_connected_delete_refused(name):
+    import _hmb_deletion_guard as guard
+
+    refused = await GriptapeNodes.ahandle_request(DeleteNodeRequest(node_name=name))
+    assert refused.failed() and "HMB_LIBRARY_CONFIRM_REQUIRED" in str(refused.result_details), refused
+    plan = GriptapeNodes.handle_request(guard.HMBCheckNodeDeletionRequest(node_names=[name]))
+    assert plan.succeeded() and not plan.can_delete and plan.blocked.get(name), plan
+    assert not plan.check_token
+
+
+async def delete_confirmed_detached_node(name):
+    import _hmb_deletion_guard as guard
+
+    plan = GriptapeNodes.handle_request(guard.HMBCheckNodeDeletionRequest(
+        node_names=[name], confirm_libraries=True))
+    assert plan.can_delete and plan.check_token, plan
+    [selected] = plan.confirmation["nodes"]
+    assert selected["name"] == name and not selected["connections"], selected
+    deleted = await GriptapeNodes.ahandle_request(guard.HMBDeleteCheckedNodeRequest(
+        node_name=name, check_token=plan.check_token, confirmed=True))
+    assert deleted.succeeded() and deleted.node_name == name, deleted
+
+
 def disconnect_host_wires(flow):
     for name in tuple(flow.nodes):
         listed = GriptapeNodes.handle_request(ListConnectionsForNodeRequest(node_name=name, broadcast_result=False))
@@ -1902,7 +1860,7 @@ def assert_image_asset_single_wire_host_contract(engine) -> None:
             image_asset_target.MEDIA_OUTPUT_PARAMETER
         ] == values
 
-    def connect(source: object, destination: object) -> None:
+    def connect(source: object, destination: object, *, expect_overflow: bool = False) -> None:
         result = GriptapeNodes.handle_request(
             CreateConnectionRequest(
                 source_node_name=source.name,
@@ -1911,6 +1869,10 @@ def assert_image_asset_single_wire_host_contract(engine) -> None:
                 target_parameter_name="reference_images",
             )
         )
+        if expect_overflow:
+            assert result.failed() and "holds at most 30 items" in str(result.result_details), result
+            assert "bring it to 31" in str(result.result_details), result
+            return
         assert isinstance(result, CreateConnectionResultSuccess), (
             type(result).__name__,
             getattr(result, "result_details", ""),
@@ -1982,36 +1944,37 @@ def assert_image_asset_single_wire_host_contract(engine) -> None:
 
             overflow_source = create_host_node("HMBImageAssetLibrary", f"ImageAssetOverflow_{stamp}")
             overflow_destination = create_host_node("HMBSeedanceGeneration", f"SeedanceOverflow_{stamp}")
-            # The fresh-node default is 2.5; keep the legacy nine-image
-            # boundary explicit and cover the new model on the same wire.
+            # A saved 2.0 selection is migrated to 2.5. Check its current
+            # limit and recovery with the same pair of ImageAsset and Generator nodes.
             overflow_destination.set_parameter_value(
                 "model_id", target.MODEL_NAME_SEEDANCE_2_0
             )
+            assert overflow_destination._get_parameters()["model_id"] == target.SEEDANCE_2_5_MODEL_ID
             overflow = [
                 f"https://example.test/overflow-{index}.png"
-                for index in range(10)
+                for index in range(31)
             ]
             publish_selected(overflow_source, overflow)
-            overflow_destination.set_parameter_value("prompt", "reject ten images")
+            overflow_destination.set_parameter_value("prompt", "reject thirty-one images")
+            # The SDK refuses oversized lists before the Generator reads them.
+            connect(overflow_source, overflow_destination, expect_overflow=True)
+            assert not overflow_destination.get_parameter_value("reference_images")
+            assert overflow_source.parameter_output_values[image_asset_target.MEDIA_OUTPUT_PARAMETER] == overflow
+            reduced = overflow_source._current_state()
+            for asset in reduced["assets"]:
+                if asset["path"] == overflow[-1]:
+                    asset.update(selected=False, selection_order=0)
+            changed = GriptapeNodes.handle_request(SetParameterValueRequest(
+                node_name=overflow_source.name, parameter_name=image_asset_target.WIDGET_STATE_PARAMETER,
+                value=json.dumps(reduced), data_type="str"))
+            assert isinstance(changed, SetParameterValueResultSuccess), changed
             connect(overflow_source, overflow_destination)
-            try:
-                overflow_destination._validate_parameters(
-                    overflow_destination._get_parameters()
-                )
-            except ValueError as exc:
-                assert "at most 9 reference images" in str(exc)
-            else:
-                raise AssertionError("Connected ten-image batch was accepted")
-
-            overflow_destination.set_parameter_value(
-                "model_id", target.MODEL_NAME_SEEDANCE_2_5
-            )
             overflow_destination._validate_parameters(
                 overflow_destination._get_parameters()
             )
             assert overflow_destination._build_broker_payload(
                 overflow_destination._get_parameters()
-            )["image_urls"] == overflow
+            )["image_urls"] == overflow[:-1]
     finally:
         disconnect_host_wires(flow)
         asyncio.run(close_workflow())
@@ -2152,14 +2115,10 @@ def assert_seedance_delete_recreate_shot1_publication_contract(engine) -> None:
                 assert old_subscription["shot_name"] == "Shot 1"
 
                 old_name = old.name
-                refused = await GriptapeNodes.ahandle_request(DeleteNodeRequest(node_name=old_name))
-                assert refused.failed() and "HMB_DELETE_CONNECTED" in str(refused.result_details), refused
+                await assert_connected_delete_refused(old_name)
                 assert old._hmb_shot_channel_subscription() == old_subscription
                 disconnect_host_node(old_name)
-                deleted = await GriptapeNodes.ahandle_request(
-                    DeleteNodeRequest(node_name=old_name)
-                )
-                assert isinstance(deleted, DeleteNodeResultSuccess)
+                await delete_confirmed_detached_node(old_name)
                 assert old._hmb_node_deleted is True
 
                 published: list[str] = []
@@ -2451,22 +2410,13 @@ def assert_seedance_dangling_list_delete_live_host_contract(engine) -> None:
         ]
         assert len(stale_edges) == 1
 
-        refused = asyncio.run(GriptapeNodes.ahandle_request(DeleteNodeRequest(node_name=destination.name)))
-        assert refused.failed() and "HMB_DELETE_CONNECTED" in str(refused.result_details), refused
+        asyncio.run(assert_connected_delete_refused(destination.name))
         assert flow.nodes[destination.name] is destination
         disconnected = GriptapeNodes.handle_request(DeleteConnectionRequest(source_node_name=source.name,
             source_parameter_name="VIDEO_OUT", target_node_name=destination.name,
             target_parameter_name=child_name, broadcast_result=False))
         assert disconnected.succeeded(), str(disconnected.result_details)
-        deleted = asyncio.run(
-            GriptapeNodes.ahandle_request(
-                DeleteNodeRequest(node_name=destination.name)
-            )
-        )
-        assert isinstance(deleted, DeleteNodeResultSuccess), (
-            type(deleted).__name__,
-            getattr(deleted, "result_details", ""),
-        )
+        asyncio.run(delete_confirmed_detached_node(destination.name))
         listed_source = GriptapeNodes.handle_request(
             ListConnectionsForNodeRequest(node_name=source.name)
         )
@@ -2492,16 +2442,15 @@ def assert_seedance_dangling_list_delete_live_host_contract(engine) -> None:
 
 def assert_payload_and_media_contract() -> None:
     node = target.HMBSeedanceGeneration(name="Payload Regression")
-    # This suite exercises the established 2.0 payload/limits; 2.5 has a
-    # separate contract below and must not redefine these legacy fixtures.
-    node.set_parameter_value("model_id", target.MODEL_NAME_SEEDANCE_2_0)
+    # Exercise the default model's full-resolution request, outside Draft.
+    node.set_parameter_value("draft_action", target.DRAFT_ACTION_OFF)
     with tempfile.TemporaryDirectory() as temporary:
         temporary_path = Path(temporary)
         image_path = temporary_path / "reference.png"
         audio_path = temporary_path / "reference.wav"
         video_path = temporary_path / "reference.mp4"
         image_stream = io.BytesIO()
-        with Image.new("RGB", (32, 16), (24, 105, 188)) as image:
+        with Image.new("RGB", (640, 360), (24, 105, 188)) as image:
             image.save(image_stream, format="PNG")
         image_bytes = image_stream.getvalue()
         audio_bytes = b"RIFFaudio-regression"
@@ -2512,7 +2461,6 @@ def assert_payload_and_media_contract() -> None:
         params = node._get_parameters()
         params.update(
             {
-                "model_id": target.SEEDANCE_2_0_MODEL_ID,
                 "input_mode": target.INPUT_MODE_MULTIMODAL_REFERENCES,
                 "prompt": "A precise regression shot",
                 "reference_images": [str(image_path), "https://cdn.example/ref.jpg"],
@@ -2528,17 +2476,15 @@ def assert_payload_and_media_contract() -> None:
         )
         payload = node._build_broker_payload(params)
 
-        assert payload["model"] == "doubao-seedance-2-0-260128"
+        assert payload["model"] == target.SEEDANCE_2_5_MODEL_ID
         assert payload["quality"] == "1080p"
-        # The 2.0 Broker adapter retains its established pixel-shaped
-        # compatibility field; the 2.5 enum contract is asserted below.
-        assert payload["resolution"] == "1280x720"
+        assert payload["resolution"] == "1080p"
         assert payload["aspect_ratio"] == "16:9"
         assert payload["duration_seconds"] == 8
         assert payload["generate_audio"] is True
         assert payload["watermark"] is False
-        assert "output_format" not in payload
-        assert "return_last_frame" not in payload
+        assert payload["output_format"] == "mov"
+        assert payload["return_last_frame"] is True
         assert payload["prompt"] == "A precise regression shot"
         assert payload["video_urls"] == ["asset://video-asset-1"]
         encoded_image = payload["image_urls"][0]
@@ -2618,18 +2564,16 @@ def assert_payload_and_media_contract() -> None:
     overflow_video_node = target.HMBSeedanceGeneration(
         name="Picker Video Overflow Regression"
     )
-    overflow_video_node.set_parameter_value("model_id", target.MODEL_NAME_SEEDANCE_2_0)
-    overflow_video_node.set_parameter_value("prompt", "reject four videos")
-    overflow_video_node.set_parameter_value(
-        "VIDEO_REFERENCES",
-        [f"https://cdn.example/video-{index}.mp4" for index in range(1, 5)],
-    )
+    overflow_video_node.set_parameter_value("prompt", "reject eleven videos")
+    eleven = [f"https://cdn.example/video-{index}.mp4" for index in range(1, 12)]
+    overflow_video_node.set_parameter_value("VIDEO_REFERENCES", eleven[:10])
     try:
-        overflow_video_node._validate_parameters(overflow_video_node._get_parameters())
+        overflow_video_node.set_parameter_value("VIDEO_REFERENCES", eleven)
     except ValueError as exc:
-        assert "at most 3 reference videos" in str(exc)
+        assert "holds at most 10 items" in str(exc), exc
     else:
-        raise AssertionError("A four-video Picker batch was accepted")
+        raise AssertionError("An eleven-video Picker batch was accepted")
+    assert overflow_video_node._get_parameters()["video_references"] == eleven[:10]
 
     scalar_node = target.HMBSeedanceGeneration(name="Scalar Video Regression")
     scalar_node.set_parameter_value("prompt", "ordered scalar videos")
@@ -2769,116 +2713,80 @@ def assert_payload_and_media_contract() -> None:
         "https://cdn.example/connected-list.png"
     ]
 
-    assert target.MODEL_ID_ALIASES["dreamina-seedance-2-0-260128"] == (
-        target.SEEDANCE_2_0_MODEL_ID
-    )
-    params = node._get_parameters()
-    params.update(
-        {
-            "model_id": target.SEEDANCE_2_0_FAST_MODEL_ID,
-            "resolution": "1080p",
-            "prompt": "fast",
-        }
-    )
-    try:
-        node._validate_parameters(params)
-    except ValueError as exc:
-        assert "does not support 1080p" in str(exc)
-    else:
-        raise AssertionError("Fast model accepted 1080p")
+    # 2.0 and Fast are restore aliases only. Explicit retired IDs cannot
+    # reach a new request, including at resolutions they once supported.
+    for retired in (target.SEEDANCE_2_0_MODEL_ID, target.SEEDANCE_2_0_FAST_MODEL_ID,
+                    "dreamina-seedance-2-0-260128", "dreamina-seedance-2-0-fast-260128"):
+        assert target.MODEL_ID_ALIASES[retired] == target.SEEDANCE_2_5_MODEL_ID
+        for quality in ("720p", "1080p", "4k"):
+            case = dict(node._get_parameters(), model_id=retired, resolution=quality, prompt="retired")
+            try:
+                node._build_broker_payload(case)
+            except ValueError as exc:
+                assert "Unsupported Volcengine Seedance model" in str(exc), exc
+            else:
+                raise AssertionError(f"Retired model accepted: {retired} / {quality}")
 
-    params = node._get_parameters()
-    params.update(
-        {
-            "model_id": target.SEEDANCE_2_0_MODEL_ID,
-            "resolution": "4k",
-            "prompt": "standard 4k",
-        }
-    )
-    standard_4k_payload = node._build_broker_payload(params)
-    assert standard_4k_payload["model"] == target.SEEDANCE_2_0_MODEL_ID
-    assert standard_4k_payload["quality"] == "4k"
-
-    for restricted_model in (target.SEEDANCE_2_0_FAST_MODEL_ID,):
-        params = node._get_parameters()
-        params.update(
-            {
-                "model_id": restricted_model,
-                "resolution": "4k",
-                "prompt": "restricted 4k",
-            }
-        )
-        try:
-            node._validate_parameters(params)
-        except ValueError as exc:
-            assert "does not support 4k" in str(exc)
-        else:
-            raise AssertionError(f"Restricted model accepted 4k: {restricted_model}")
-
-    params = node._get_parameters()
-    params.update(
-        {
-            "model_id": target.SEEDANCE_2_0_FAST_MODEL_ID,
-            "resolution": "720p",
-            "priority": 0,
-            "prompt": "fast priority omission",
-        }
-    )
-    fast_payload = node._build_broker_payload(params)
-    assert "priority" not in fast_payload
+    for model in (target.SEEDANCE_2_5_MODEL_ID, target.SEEDANCE_2_6_MODEL_ID):
+        case = dict(node._get_parameters(), model_id=model, resolution="4k", prompt="standard 4k", priority=0)
+        payload = node._build_broker_payload(case)
+        assert payload["model"] == model
+        assert payload["quality"] == payload["resolution"] == "4k"
+        assert "priority" not in payload
 
     params = node._get_parameters()
     params.update(
         {
             "prompt": "too many videos",
-            "video_references": [f"https://cdn.example/{index}.mp4" for index in range(4)],
+            "video_references": [f"https://cdn.example/{index}.mp4" for index in range(11)],
         }
     )
     try:
         node._validate_parameters(params)
     except ValueError as exc:
-        assert "at most 3 reference videos" in str(exc)
+        assert "at most 10 reference videos" in str(exc)
         assert "No references were discarded" in str(exc)
     else:
-        raise AssertionError("Four reference videos were accepted")
+        raise AssertionError("Eleven reference videos were accepted")
 
     params = node._get_parameters()
     params.update(
         {
             "prompt": "too many images",
             "reference_images": [
-                f"https://cdn.example/{index}.png" for index in range(10)
+                f"https://cdn.example/{index}.png" for index in range(31)
             ],
         }
     )
     try:
         node._validate_parameters(params)
     except ValueError as exc:
-        assert "at most 9 reference images" in str(exc)
+        assert "at most 30 reference images" in str(exc)
     else:
-        raise AssertionError("Ten reference images were accepted")
+        raise AssertionError("31 reference images were accepted")
 
     params = node._get_parameters()
     params.update(
         {
             "prompt": "too many audio references",
             "reference_audio": [
-                f"https://cdn.example/{index}.mp3" for index in range(4)
+                f"https://cdn.example/{index}.mp3" for index in range(11)
             ],
         }
     )
     try:
         node._validate_parameters(params)
     except ValueError as exc:
-        assert "at most 3 reference audio" in str(exc)
+        assert "at most 10 reference audio" in str(exc)
     else:
-        raise AssertionError("Four reference audio files were accepted")
+        raise AssertionError("Eleven reference audio files were accepted")
 
     params = node._get_parameters()
     params.update(
         {
             "task": target.TASK_FIRST_LAST_FRAME,
             "input_mode": target.INPUT_MODE_FIRST_LAST_FRAME,
+            "ratio": "adaptive",
             "prompt": "",
             "first_frame": None,
             "last_frame": "https://cdn.example/last.png",
@@ -3063,17 +2971,21 @@ def assert_seedance_25_model_contract() -> None:
         else:
             raise AssertionError(f"Seedance 2.5 accepted overflow: {field_name}")
 
-    for model_id in (target.SEEDANCE_2_0_MODEL_ID, target.SEEDANCE_2_0_FAST_MODEL_ID,
-                     target.SEEDANCE_2_5_MODEL_ID):
+    for model_id in (target.SEEDANCE_2_5_MODEL_ID, target.SEEDANCE_2_6_MODEL_ID):
         audio_only = dict(params)
         audio_only.update(model_id=model_id, duration=4, reference_images=[],
                           video_references=[], reference_audio=["https://cdn.example/audio-only.wav"])
-        try:
-            node._validate_parameters(audio_only)
-        except ValueError as exc:
-            assert "Reference audio requires" in str(exc)
+        if model_id == target.SEEDANCE_2_6_MODEL_ID:
+            body = node._build_broker_payload(audio_only)
+            assert body["audio_urls"] == audio_only["reference_audio"]
+            assert "image_urls" not in body and "video_urls" not in body
         else:
-            raise AssertionError(f"{model_id} accepted audio without a visual reference")
+            try:
+                node._validate_parameters(audio_only)
+            except ValueError as exc:
+                assert "Reference audio requires" in str(exc), exc
+            else:
+                raise AssertionError(f"{model_id} accepted audio without a visual reference")
         for visual_field in ("reference_images", "video_references"):
             audio_visual = dict(audio_only)
             audio_visual[visual_field] = ["https://cdn.example/audio-visual-reference"]
@@ -3196,10 +3108,11 @@ def assert_broker_generation_contract() -> None:
     assert len(bridge.generate_payloads) == 1
     payload = bridge.generate_payloads[0]
     assert payload["provider"] == "volcengine_ark"
-    assert payload["model"] == target.SEEDANCE_2_0_MODEL_ID
+    assert payload["model"] == target.SEEDANCE_2_5_MODEL_ID
     assert payload["prompt"] == "Broker-only Seedance regression"
     assert payload["duration_seconds"] == 5
-    assert payload["quality"] == "1080p"
+    assert payload["quality"] == payload["resolution"] == "480p"
+    assert payload["output_format"] == "mp4"
     assert payload["aspect_ratio"] == "adaptive"
     assert not any(
         sensitive in key.lower()
@@ -3217,6 +3130,7 @@ def assert_broker_generation_contract() -> None:
     assert node.get_parameter_value("broker_account") == "Broker Artist"
     assert node.downloads == ["https://cdn.example/broker-result.mp4"]
     assert node.parameter_output_values["VIDEO_OUT"].value == node.destination.location
+    assert Path(node.destination.location).read_bytes() == VALID_MOV_BYTES
 
     public_state = json.dumps(
         {
@@ -3908,6 +3822,12 @@ def write_reference_video(path: Path) -> bytes:
 
 
 def assert_local_video_temporary_publication() -> None:
+    # Exercise the explicit Griptape Cloud route independently of the TOS default.
+    def cloud_node(bridge: FakeBrokerBridge) -> BrokerScriptedNode:
+        cloud = BrokerScriptedNode(bridge)
+        cloud.set_parameter_value("local_video_upload_service", target.LOCAL_VIDEO_UPLOAD_GRIPTAPE)
+        return cloud
+
     with tempfile.TemporaryDirectory() as temporary:
         local_video = Path(temporary) / "picker-reference.mp4"
         local_bytes = write_reference_video(local_video)
@@ -3921,7 +3841,7 @@ def assert_local_video_temporary_publication() -> None:
                 }
             ]
         )
-        node = BrokerScriptedNode(bridge)
+        node = cloud_node(bridge)
         node.set_parameter_value(
             target.TASK_PARAMETER,
             target.TASK_REFERENCE_TO_VIDEO,
@@ -3950,6 +3870,7 @@ def assert_local_video_temporary_publication() -> None:
         public_node = target.HMBSeedanceGeneration(
             name="Public Video Staged in Cloud Regression"
         )
+        public_node.set_parameter_value("local_video_upload_service", target.LOCAL_VIDEO_UPLOAD_GRIPTAPE)
         public_node.set_parameter_value(
             "reference_video_1",
             target.VideoUrlArtifact("https://cdn.example/already-public.mp4"),
@@ -3968,7 +3889,7 @@ def assert_local_video_temporary_publication() -> None:
         assert public_driver.deletes == [public_driver.uploads[0]["path"]]
 
         missing_bridge = FakeBrokerBridge([])
-        missing_node = BrokerScriptedNode(missing_bridge)
+        missing_node = cloud_node(missing_bridge)
         missing_node.set_parameter_value(
             target.TASK_PARAMETER,
             target.TASK_REFERENCE_TO_VIDEO,
@@ -3997,6 +3918,7 @@ def assert_local_video_temporary_publication() -> None:
         disabled_node = target.HMBSeedanceGeneration(
             name="Disabled Local Publication Regression"
         )
+        disabled_node.set_parameter_value("local_video_upload_service", target.LOCAL_VIDEO_UPLOAD_GRIPTAPE)
         disabled_node.set_parameter_value("reference_video_1", original_artifact)
         disabled_node.set_parameter_value("auto_publish_local_videos", False)
         assert disabled_node.get_parameter_value("auto_publish_local_videos") is True
@@ -4009,7 +3931,7 @@ def assert_local_video_temporary_publication() -> None:
 
         failing_driver = FakeCloudDriver()
         failing_bridge = FakeBrokerBridge([])
-        failing_node = BrokerScriptedNode(failing_bridge)
+        failing_node = cloud_node(failing_bridge)
         failing_node.set_parameter_value(
             target.TASK_PARAMETER,
             target.TASK_REFERENCE_TO_VIDEO,
@@ -4073,7 +3995,7 @@ def assert_local_video_temporary_publication() -> None:
 
         unknown_driver = FakeCloudDriver()
         unknown_bridge = FakeBrokerBridge([])
-        unknown_node = BrokerScriptedNode(unknown_bridge)
+        unknown_node = cloud_node(unknown_bridge)
         unknown_node.set_parameter_value(
             target.TASK_PARAMETER,
             target.TASK_REFERENCE_TO_VIDEO,
@@ -4145,7 +4067,7 @@ def assert_local_video_temporary_publication() -> None:
 
         blocking_driver = FakeCloudDriver()
         blocking_bridge = BlockingSubmissionBridge()
-        blocking_node = BrokerScriptedNode(blocking_bridge)
+        blocking_node = cloud_node(blocking_bridge)
         blocking_node.set_parameter_value(
             target.TASK_PARAMETER,
             target.TASK_REFERENCE_TO_VIDEO,
@@ -4194,20 +4116,12 @@ def assert_local_video_temporary_publication() -> None:
         assert target._reference_leases.pending_metadata(blocking_node._hmb_reference_upload_lease_id)["unresolved"] is True
 
 
-def assert_legacy_tos_setting_uses_cloud_and_old_leases_can_be_cleaned() -> None:
+def assert_tos_requires_proof_and_old_leases_can_be_cleaned() -> None:
     with tempfile.TemporaryDirectory() as temporary:
         local_video = Path(temporary) / "team-reference.mp4"
         write_reference_video(local_video)
         tos_client = mock.Mock()
-        bridge = FakeBrokerBridge(
-            [
-                {
-                    "job_id": "broker-job-1",
-                    "status": "completed",
-                    "output": "https://cdn.example/result.mp4",
-                }
-            ]
-        )
+        bridge = FakeBrokerBridge([])
         node = BrokerScriptedNode(bridge)
         node.set_parameter_value(
             target.TASK_PARAMETER,
@@ -4217,22 +4131,26 @@ def assert_legacy_tos_setting_uses_cloud_and_old_leases_can_be_cleaned() -> None
         node.set_parameter_value(
             "reference_video_1", target.VideoUrlArtifact(str(local_video))
         )
-        node.set_parameter_value(
-            "local_video_upload_service", target.LOCAL_VIDEO_UPLOAD_TOS
-        )
         assert node.get_parameter_value("local_video_upload_service") == target.LOCAL_VIDEO_UPLOAD_TOS
-        driver = FakeCloudDriver()
-        node._create_gt_cloud_storage_driver = lambda: driver
+        # Without verified TOS capability, fail before staging or billing. Never
+        # switch the user's selected route to Cloud to work around the failure.
+        bridge.server_url = node._selected_broker_server_url()
+        bridge._request_json = mock.Mock(return_value={
+            "_http_status": 200, "provider_submitted": False, "files": [],
+        })
         with mock.patch.object(
-            target, "_negotiate_cloud_reference_proof", new=mock.AsyncMock(return_value=False),
-        ), mock.patch.object(node, "_create_tos_storage_context", side_effect=AssertionError("Unexpected TOS setup")) as create_tos:
+            node, "_create_gt_cloud_storage_driver", side_effect=AssertionError("Unexpected Cloud fallback"),
+        ) as create_cloud, mock.patch.object(
+            node, "_create_tos_storage_context", side_effect=AssertionError("Unexpected TOS setup"),
+        ) as create_tos:
             asyncio.run(node.aprocess())
+        bridge._request_json.assert_called_once_with(
+            "POST", target.CLOUD_REFERENCE_PREFLIGHT_PATH, payload={}, timeout=10.0,
+        )
+        create_cloud.assert_not_called()
         create_tos.assert_not_called()
-        assert [upload["file_content"] for upload in driver.uploads] == [local_video.read_bytes()]
-        assert driver.deletes == [driver.uploads[0]["path"]]
-        post_payload = bridge.generate_payloads[0]
-        assert post_payload["video_urls"] == ["https://storage.example/reference.mp4?signature=temporary-secret"]
-        assert "temporary-secret" not in json.dumps(node.parameter_output_values, default=str)
+        assert not bridge.generate_payloads and not bridge.refresh_ids
+        assert "TOS 참조 파일 검증" in node.parameter_output_values["result_details"]
 
         old_key = "hmb-seedance-temp/old.mp4"
         node._temporary_tos_video_uploads.append((tos_client, "team-bucket", old_key))
@@ -4943,21 +4861,25 @@ def assert_atomic_final_output_publication() -> None:
 
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary)
-        requested_path = root / "project-parameter.mp4"
+        # A current Seedance normal run publishes MOV. Exercise the real
+        # ProjectFileParameter collision policy at the final delivery path.
+        requested_path = root / "project-parameter.mov"
         requested_path.write_bytes(old_bytes)
         bridge = FakeBrokerBridge(
             [
                 {
                     "status": "completed",
                     "job_id": "broker-job-1",
-                    "output": "https://cdn.example/atomic-project-result.mp4",
+                    "output": "https://cdn.example/atomic-project-result.mov",
                 }
             ]
         )
         project_node = RuntimeRegisteredSeedance(
             name="Atomic ProjectFileParameter Regression"
         )
-        project_node.set_parameter_value("model_id", target.MODEL_NAME_SEEDANCE_2_0)
+        project_node.set_parameter_value("model_id", target.MODEL_NAME_SEEDANCE_2_5)
+        project_node.set_parameter_value("draft_action", target.DRAFT_ACTION_OFF)
+        project_node.set_parameter_value("output_format", "mov")
         project_node._broker_bridge_instance = bridge
         project_node.set_parameter_value(
             target.TASK_PARAMETER,
@@ -4967,7 +4889,7 @@ def assert_atomic_final_output_publication() -> None:
         project_node.set_parameter_value("output_file", str(requested_path))
 
         async def project_download(_url: str) -> bytes:
-            return video_bytes
+            return VALID_MOV_BYTES
 
         async def no_wait(_seconds: float) -> None:
             return None
@@ -4977,9 +4899,9 @@ def assert_atomic_final_output_publication() -> None:
         project_node._monotonic = lambda: 0.0
         asyncio.run(project_node._process_generation())
 
-        indexed_project_path = root / "project-parameter_1.mp4"
+        indexed_project_path = root / "project-parameter_1.mov"
         assert requested_path.read_bytes() == old_bytes
-        assert indexed_project_path.read_bytes() == video_bytes
+        assert indexed_project_path.read_bytes() == VALID_MOV_BYTES
         assert (
             Path(project_node.parameter_output_values["VIDEO_OUT"].value)
             == indexed_project_path
@@ -4990,10 +4912,9 @@ def assert_atomic_final_output_publication() -> None:
             project_node.parameter_output_values["VIDEO_OUT"].name)
         assert indexed_project_path.is_absolute()
         assert indexed_project_path.is_file()
-        assert indexed_project_path.suffix == ".mp4"
-        assert indexed_project_path.read_bytes() == video_bytes
+        assert indexed_project_path.suffix == ".mov"
         assert len(bridge.generate_payloads) == 1
-        assert not list(root.glob(".*.partial.mp4"))
+        assert not list(root.glob(".*.partial.*"))
         assert not list(root.glob(".*.output-probe"))
 
 
@@ -5127,9 +5048,10 @@ if "--gallery-only" in sys.argv[1:]:
     raise SystemExit(0)
 
 if "--cloud-media-only" in sys.argv[1:]:
-    with mock.patch.object(target, "_validate_decodable_mp4_file", side_effect=accept_structural_regression_mp4):
+    with mock.patch.object(target, "_validate_decodable_mp4_file", side_effect=accept_structural_regression_mp4), \
+         mock.patch("_hmb_video_delivery.export_delivery_mov", side_effect=export_structural_regression_mov):
         assert_local_video_temporary_publication()
-        assert_legacy_tos_setting_uses_cloud_and_old_leases_can_be_cleaned()
+        assert_tos_requires_proof_and_old_leases_can_be_cleaned()
     print("HMB Seedance Cloud staging and recovery regression: PASS")
     raise SystemExit(0)
 
@@ -5161,13 +5083,13 @@ with mock.patch.object(
     target,
     "_validate_decodable_mp4_file",
     side_effect=accept_structural_regression_mp4,
-):
+), mock.patch("_hmb_video_delivery.export_delivery_mov", side_effect=export_structural_regression_mov):
     assert_broker_generation_contract()
     assert_generation_preview_status_contract()
     assert_refresh_during_submission_contract()
     assert_broker_account_and_button_contract()
     assert_local_video_temporary_publication()
-    assert_legacy_tos_setting_uses_cloud_and_old_leases_can_be_cleaned()
+    assert_tos_requires_proof_and_old_leases_can_be_cleaned()
     assert_broker_result_download_contract()
     assert_last_frame_download_security_contract()
     assert_mov_and_last_frame_pair_refresh_contract()

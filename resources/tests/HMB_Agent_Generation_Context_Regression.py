@@ -53,12 +53,14 @@ def make_generator(name="Render A", **overrides):
 
 
 # The defaults and per-model normalization reflect the effective Shot request,
-# including task-specific values retained from Only mode.
+# including task-specific values authored on each bound Shot.
 cases = [
     ({}, (8, "explicit", "16:9", "1080p")),
     ({"duration": -1}, (None, "provider_smart", "16:9", "1080p")),
     ({generator.TASK_PARAMETER: generator.TASK_VIDEO_EDITING, "duration": 8}, (None, "provider_smart", "adaptive", "1080p")),
-    ({generator.TASK_PARAMETER: generator.TASK_VIDEO_EXTENSION, "duration": -1}, (None, "provider_smart", "16:9", "1080p")),
+    ({generator.TASK_PARAMETER: generator.TASK_VIDEO_EXTENSION, "duration": -1}, (None, "provider_smart", "adaptive", "1080p")),
+    ({generator.TASK_PARAMETER: generator.TASK_TEXT_ONLY}, (8, "explicit", "16:9", "1080p")),
+    ({generator.TASK_PARAMETER: generator.TASK_FIRST_LAST_FRAME}, (8, "explicit", "adaptive", "1080p")),
     ({"model_id": generator.MODEL_NAME_SEEDANCE_2_0, "duration": -1}, (5, "explicit", "16:9", "1080p")),
     ({"model_id": generator.MODEL_NAME_SEEDANCE_2_0_FAST, "resolution": "1080p"}, (8, "explicit", "16:9", "1080p")),
     ({"duration": True, "ratio": "invalid", "resolution": "invalid"}, (5, "explicit", "adaptive", "480p")),
@@ -71,7 +73,7 @@ for overrides, expected in cases:
     before = copy.deepcopy(node.values)
     result = node._hmb_agent_generation_settings()
     assert tuple(result[key] for key in ("duration_seconds", "duration_mode", "aspect_ratio", "resolution")) == expected
-    assert result["task"] == generator.TASK_REFERENCE_TO_VIDEO
+    assert result["task"] == node.values[generator.TASK_PARAMETER]
     assert node.values == before
 only = make_generator()
 only._hmb_shot_channel_subscription = lambda: subscription(enabled=False)
@@ -124,6 +126,7 @@ for model, task, duration, ratio, resolution in itertools.product(
     )
     generator.HMBSeedanceGeneration._synchronize_model_resolution(native)
     effective_duration = native.values["duration"]
+    assert observed["task"] == native.values[generator.TASK_PARAMETER]
     assert observed["duration_seconds"] == (effective_duration if effective_duration > 0 else None)
     assert observed["resolution"] == native.values["resolution"]
     assert observed["aspect_ratio"] == native.values["ratio"]

@@ -198,7 +198,7 @@ class GeneratorSoundBoundary(unittest.TestCase):
         for mode in ("bound", "only"):
             subscription = self.node._hmb_shot_channel_subscription() if mode == "bound" else {"enabled": False}
             with self.subTest(mode=mode), patch.object(self.node, "_hmb_shot_channel_subscription", return_value=subscription), \
-                    patch.object(fixture.target, "_generation_reference_path", return_value=self.path):
+                    patch.object(self.node, "_resolve_generation_reference", return_value=self.path):
                 resolved = self.resolve()
                 self.assertEqual(resolved["reference_audio"], [])
                 self.assertEqual(self.node._kling_output_sound_tracks(resolved)[0]["media_signature"], sound.media_signature(self.path))

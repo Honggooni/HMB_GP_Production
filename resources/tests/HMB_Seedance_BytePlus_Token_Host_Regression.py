@@ -98,6 +98,7 @@ async def exercise(engine):
             specific_library_name="HMB_GP_Production", initial_setup=True, create_error_proxy_on_failure=False))
         owner = engine.node_manager.get_node_by_name(created.node_name)
         route = "local_video_upload_service"
+        assert owner.get_parameter_value("task") == hmb.TASK_REFERENCE_TO_VIDEO
         assert owner.get_parameter_value(route) == "Volcengine TOS"
         assert tuple(owner.get_parameter_by_name(route).ui_options["simple_dropdown"]) == (
             "Griptape Cloud", "Volcengine TOS", BYTEPLUS_USE_TOKEN,
@@ -255,12 +256,47 @@ async def exercise(engine):
         assert owner._hmb_seedance_execution_mode() == "shot"
         # A fresh bound page must not consume the Only page's personal
         # submission, checkpoint or upload settings. Configure its own Final.
+        assert owner.get_parameter_value("task") == hmb.TASK_REFERENCE_TO_VIDEO
         assert owner.get_parameter_value(route) == "Volcengine TOS"
         assert not owner.get_parameter_value(CHECKPOINT).get("generation_id")
         assert not owner.get_parameter_value(DRAFT_INPUT)
         owner.set_parameter_value(route, BYTEPLUS_USE_TOKEN)
         owner.set_parameter_value("return_last_frame", True)
         set_test_shot_code(owner, hmb)
+        # Before a connected Agent has run, the Standard node must accept
+        # the task verb for validation only, even with stale previous text.
+        submitted = client.post.await_count
+        for task, duration, verb, operation in (
+            (hmb.TASK_VIDEO_EDITING, -1, "Edit", "edit"),
+            (hmb.TASK_VIDEO_EXTENSION, 4, "Extend", "extend"),
+        ):
+            bound = {
+                **params, "_hmb_generation_mode": "shot", "task": task, "duration": duration,
+                "input_mode": hmb.TASK_INPUT_MODES[task], "ratio": "adaptive",
+                "reference_images": [], "reference_audio": [], "video_references": values["reference_videos"],
+            }
+            with patch.object(owner, "_get_parameters", return_value=bound), \
+                    patch.object(owner, "_resolve_exact_shot_generation_inputs", side_effect=lambda p: p), \
+                    patch.object(owner, "_has_incoming_parameter_connection", side_effect=lambda key: key == "prompt"), \
+                    patch.object(owner, "_manual_agent_prompt_source", return_value=object()) as agent:
+                for previous in ("", "An earlier scene."):
+                    bound["prompt"] = previous
+                    checked = owner._validate_local_render_preflight()
+                    assert checked["prompt"] == f"{verb} the source video."
+                    assert bound["prompt"] == previous
+                agent.return_value = None
+                assert owner._get_parameters_for_start_validation()["prompt"] == previous
+                agent.return_value = object()
+                bound[route] = "Volcengine TOS"
+                assert owner._get_parameters_for_start_validation()["prompt"] == previous
+            bound.update(prompt=f"{verb} @video1 in the garden.", local_video_upload_service=BYTEPLUS_USE_TOKEN)
+            actual = stock_node(owner, owner._managed_stock_values(bound))
+            actual._validate_parameters(actual._get_parameters())
+            wire = await actual._build_payload()
+            assert wire["omni_reference_task_type"] == operation
+            assert bound["prompt"] in wire["content"][0]["text"]
+            assert checked["prompt"] not in wire["content"][0]["text"]
+        assert client.post.await_count == submitted
         owner.set_parameter_value("draft_action", hmb.DRAFT_ACTION_FINAL, initial_setup=True)
         assert owner.get_parameter_value("mode") == "Draft"
         assert owner.get_parameter_by_name("mode").ui_options["simple_dropdown"] == ["Normal", "Draft"]

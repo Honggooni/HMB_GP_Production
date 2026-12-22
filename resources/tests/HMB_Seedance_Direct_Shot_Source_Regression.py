@@ -272,7 +272,7 @@ resolved = node._resolve_exact_shot_generation_inputs(
     }
 )
 assert resolved["prompt"] == "manual Agent text"
-assert resolved["task"] == TASK_REFERENCE_TO_VIDEO
+assert resolved["task"] == TASK_VIDEO_EDITING
 assert resolved["_hmb_generation_mode"] == "shot"
 assert resolved["duration"] == -1
 assert resolved["first_frame"] is None
@@ -285,12 +285,12 @@ assert resolved["input_mode"] == target.INPUT_MODE_MULTIMODAL_REFERENCES
 assert resolved["_hmb_finish_look_out"] == ""
 
 
-def valid_params(*, prompt: str = "") -> dict[str, Any]:
+def valid_params(*, prompt: str = "", task: str = TASK_REFERENCE_TO_VIDEO) -> dict[str, Any]:
     return {
         "resume_generation_id": "",
         "model_id": target.SEEDANCE_2_5_MODEL_ID,
-        "task": TASK_TEXT_ONLY,
-        "input_mode": target.INPUT_MODE_TEXT_ONLY,
+        "task": task,
+        "input_mode": target.TASK_INPUT_MODES[task],
         "prompt": prompt,
         "first_frame": None,
         "last_frame": None,
@@ -1194,7 +1194,7 @@ for field, values in (
         description=f"2.5 {field} overflow",
     )
 
-seedance_2_5_duration_overflow = valid_params(prompt="2.5 duration bound")
+seedance_2_5_duration_overflow = valid_params(prompt="2.5 duration bound", task=TASK_TEXT_ONLY)
 seedance_2_5_duration_overflow["duration"] = 31
 assert_invalid_seedance_params(seedance_2_5_duration_overflow, description="2.5 duration 31")
 
@@ -1413,7 +1413,7 @@ preflight_only.get_parameter_value = lambda name: preflight_only_values.get(name
 # This fixture models an ordinary connected prompt, not a shared Shot manager.
 preflight_only._manual_agent_prompt_source = lambda: None
 assert preflight_only._hmb_seedance_execution_mode() == "only"
-preflight_only_base = valid_params()
+preflight_only_base = valid_params(task=TASK_TEXT_ONLY)
 preflight_only._get_parameters = (  # type: ignore[method-assign]
     lambda: deepcopy(preflight_only_base)
 )
@@ -1587,6 +1587,7 @@ def transition_subscription() -> dict[str, Any]:
 
 transition._hmb_shot_channel_subscription = transition_subscription  # type: ignore[method-assign]
 authored_only = {
+    "model_id": target.SEEDANCE_2_5_MODEL_ID,
     "prompt": "manual edit survives mode changes",
     "task": TASK_VIDEO_EDITING,
     "input_mode": target.INPUT_MODE_TEXT_ONLY,
@@ -1611,7 +1612,7 @@ assert authored_only == authored_snapshot
 
 transition_mode["shot"] = True
 shot_middle = transition._resolve_exact_shot_generation_inputs(authored_only)
-assert shot_middle["task"] == TASK_REFERENCE_TO_VIDEO
+assert shot_middle["task"] == TASK_VIDEO_EDITING
 assert shot_middle["first_frame"] is None
 assert shot_middle["last_frame"] is None
 assert shot_middle["reference_images"] == ["@image2", "@image1"]

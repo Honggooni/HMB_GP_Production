@@ -453,13 +453,7 @@ TASK_FIRST_LAST_FRAME = "First/Last Frame"
 TASK_REFERENCE_TO_VIDEO = "Reference to Video"
 TASK_VIDEO_EDITING = "Video Editing"
 TASK_VIDEO_EXTENSION = "Video Extension"
-# Binding filters the visible 2.6 menu and rejects new runs with an old
-# Only selection. Keep every value in TASK_STORAGE_CHOICES for save replay.
-ONLY_VIDEO_TASKS = (TASK_TEXT_ONLY, TASK_VIDEO_EDITING, TASK_VIDEO_EXTENSION)
-SHOT_TASK_NOTICE = (
-    "Text Only, Video Editing, Video Extension은 Only에서만 사용할 수 있습니다. "
-    "저장된 작업은 유지됩니다. Binding에서 실행하려면 Task를 다시 선택하세요."
-)
+SEEDANCE_ADAPTIVE_TASKS = (TASK_FIRST_LAST_FRAME, TASK_VIDEO_EDITING, TASK_VIDEO_EXTENSION)
 TASK_STORAGE_CHOICES = (
     TASK_TEXT_ONLY,
     TASK_FIRST_LAST_FRAME,
@@ -2420,16 +2414,21 @@ def _seedance_gallery_label(model_id: Any) -> str:
     return MODEL_NAME_SEEDANCE_2_6 if MODEL_ID_ALIASES.get(str(model_id)) == SEEDANCE_2_6_MODEL_ID else "Seedance"
 
 
-def _project_seedance_26_shot_inputs(params: dict[str, Any]) -> None:
+def _project_shot_task_inputs(params: dict[str, Any]) -> None:
     """Project only the exact Shot's media into the selected task, including during preflight."""
-    if params.get("model_id") != SEEDANCE_2_6_MODEL_ID:
-        return
     task = params.get(TASK_PARAMETER)
+    model = params.get("model_id")
+    if model == KLING_4_MODEL_ID and task not in MODEL_TASK_CHOICES[model]:
+        raise ValueError(f"Kling 4.0 does not support task {task!r}.")
+    if model in BROKER_SUPPORTED_MODEL_IDS and task in SEEDANCE_ADAPTIVE_TASKS:
+        params["ratio"] = "adaptive"
+        if task == TASK_VIDEO_EDITING:
+            params["duration"] = -1
     if task not in {TASK_TEXT_ONLY, TASK_FIRST_LAST_FRAME}:
         return
     frames = (params.get("reference_images") or []) if task == TASK_FIRST_LAST_FRAME else []
-    if len(frames) > 2:
-        raise ValueError("Seedance 2.6 First/Last Frame requires one or two selected Shot images, in order.")
+    if len(frames) > 2 or (model == KLING_4_MODEL_ID and task == TASK_FIRST_LAST_FRAME and not frames):
+        raise ValueError("First/Last Frame requires one or two selected Shot images, in order.")
     params.update(first_frame=frames[0] if frames else None, last_frame=frames[1] if len(frames) == 2 else None,
                   reference_images=[], video_references=[], video_reference_slots=[], reference_audio=[])
     # Keep the Shot source manifest for Prompt parity and registered frame imports.
@@ -2439,7 +2438,7 @@ def _project_seedance_26_shot_inputs(params: dict[str, Any]) -> None:
 
 
 def _bound_shot_duration(model_id: str, authored_task: str | None, duration: Any) -> int:
-    """Effective duration in the bound Shot's Reference-to-Video execution copy."""
+    """Effective duration for the selected task, without mutating a stored Shot."""
     if model_id in BROKER_SUPPORTED_MODEL_IDS:
         if authored_task == TASK_VIDEO_EDITING:
             return -1
@@ -4542,11 +4541,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             ParameterString(
                 name=TASK_PARAMETER,
                 default_value=TASK_REFERENCE_TO_VIDEO,
-                tooltip=(
-                    "Seedance 2.6 Binding supports First/Last Frame and Reference to Video. For 2.5, a "
-                    "routed Shot executes Reference to Video with its exact "
-                    "same-Shot media without changing the saved task."
-                ),
+                tooltip="Binding uses the selected Shot's media. Only uses manual inputs. Tasks depend on the model.",
                 allowed_modes={ParameterMode.PROPERTY},
                 traits={Options(choices=list(TASK_STORAGE_CHOICES))},
                 ui_options={
@@ -10750,7 +10745,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             SHOT_NAME_PARAMETER,
         } and not getattr(self, "_hmb_row_opening", False):
             self._update_parameter_visibility()
-            if parameter.name == TASK_PARAMETER and MODEL_ID_ALIASES.get(self.get_parameter_value("model_id")) == SEEDANCE_2_6_MODEL_ID:
+            if parameter.name == TASK_PARAMETER and MODEL_ID_ALIASES.get(self.get_parameter_value("model_id")) in BROKER_SUPPORTED_MODEL_IDS:
                 self._hmb_refresh_prompt_sound_audio()
         if parameter.name in {"model_id", "kling_audio_source"}:
             _shot_routing.schedule_post_hydration_reconcile(self)
@@ -11451,12 +11446,9 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             )
         self._hmb_visibility_bound = shot_enabled
         self._sync_prompt_visibility(shot_enabled)
-        # Keep older Shot routing fixed. Seedance 2.6 has an explicit per-shot task.
         kling = model_id == KLING_4_MODEL_ID
-        task_visible = model_id in MODEL_TASK_CHOICES and (not shot_enabled or model_id == SEEDANCE_2_6_MODEL_ID)
-        reselect_task = shot_enabled and model_id == SEEDANCE_2_6_MODEL_ID and task in ONLY_VIDEO_TASKS
         selector_contracts = (
-            (TASK_PARAMETER, task_visible, "Task · 재선택" if reselect_task else "Task"),
+            (TASK_PARAMETER, model_id in MODEL_TASK_CHOICES, "Task"),
             ("input_mode", False, "Input Mode"),
         )
         for name, visible, label in selector_contracts:
@@ -11704,11 +11696,9 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         task_parameter = self.get_parameter_by_name(TASK_PARAMETER)
         task_choices = MODEL_TASK_CHOICES[model_id]
         if task_parameter is not None:
-            # Narrow the displayed list only. The storage choices must still
-            # accept an old Shot value, including during out-of-order restores.
+            # Binding and Only share the model's menu. Keep the wider storage
+            # choices for out-of-order restores when the model arrives last.
             visible_task_choices = list(task_choices)
-            if model_id == SEEDANCE_2_6_MODEL_ID and self._hmb_shot_channel_subscription().get("enabled"):
-                visible_task_choices = [task for task in task_choices if task not in ONLY_VIDEO_TASKS]
             if task_parameter.ui_options.get("simple_dropdown") != visible_task_choices:
                 task_parameter.ui_options = {
                     **task_parameter.ui_options,
@@ -11758,17 +11748,9 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                     -1 if model_id in BROKER_SUPPORTED_MODEL_IDS and current_task == TASK_VIDEO_EDITING else 5,
                 )
 
-        # 2.6 honors the explicit Shot task. Older bound nodes always run Reference.
         ratio_choices = (
             ("adaptive",)
-            if model_id in BROKER_SUPPORTED_MODEL_IDS
-            and (
-                current_task == TASK_VIDEO_EDITING
-                or (
-                    current_task in {TASK_FIRST_LAST_FRAME, TASK_VIDEO_EXTENSION}
-                    and (model_id == SEEDANCE_2_6_MODEL_ID or not self._hmb_shot_channel_subscription().get("enabled"))
-                )
-            )
+            if model_id in BROKER_SUPPORTED_MODEL_IDS and current_task in SEEDANCE_ADAPTIVE_TASKS
             else KLING_4_RATIOS if model_id == KLING_4_MODEL_ID else RATIOS
         )
         ratio_parameter = self.get_parameter_by_name("ratio")
@@ -12578,7 +12560,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
     def _hmb_agent_generation_settings(self) -> dict[str, Any]:
         """Read this Shot's execution settings without changing graph or controls.
 
-        Mirror model-control normalization and the Shot Reference-to-Video
+        Mirror model-control normalization and the selected Shot's task
         execution copy. Calling ``_get_parameters`` here would run setters and
         could recursively wake the upstream Agent; this optional context must
         remain a read-only observation of the downstream request.
@@ -12611,11 +12593,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         if duration == -1 and raw_model in RETIRED_SEEDANCE_MODEL_VALUES:
             duration = 5
         ratio = str(self.get_parameter_value("ratio") or "adaptive")
-        if ratio not in RATIOS or (
-            model_id == SEEDANCE_2_6_MODEL_ID and authored_task in {TASK_FIRST_LAST_FRAME, TASK_VIDEO_EXTENSION}
-        ) or (
-            model_id in BROKER_SUPPORTED_MODEL_IDS and authored_task == TASK_VIDEO_EDITING
-        ):
+        if ratio not in RATIOS or (model_id in BROKER_SUPPORTED_MODEL_IDS and authored_task in SEEDANCE_ADAPTIVE_TASKS):
             ratio = "adaptive"
         output_format = str(
             self.get_parameter_value("output_format") or DEFAULT_OUTPUT_FORMAT
@@ -12629,7 +12607,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             draft_action = DRAFT_ACTION_OFF
         return {
             "model_id": model_id,
-            "task": authored_task if model_id == SEEDANCE_2_6_MODEL_ID else TASK_REFERENCE_TO_VIDEO,
+            "task": authored_task,
             "duration_seconds": duration if duration > 0 else None,
             "duration_mode": "explicit" if duration > 0 else "provider_smart",
             "aspect_ratio": ratio,
@@ -12644,8 +12622,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
 
     @staticmethod
     def _hmb_accepts_reference_audio(model_id, task):
-        return model_id in BROKER_SUPPORTED_MODEL_IDS and not (
-            model_id == SEEDANCE_2_6_MODEL_ID and task in {TASK_TEXT_ONLY, TASK_FIRST_LAST_FRAME})
+        return model_id in BROKER_SUPPORTED_MODEL_IDS and task not in {TASK_TEXT_ONLY, TASK_FIRST_LAST_FRAME}
 
     def _hmb_accepts_prompt_audio_for(self, owner, *, channel_uuid, shot_uuid, model_id):
         """Match the physical Generator → Agent → Prompt chain without reopening a Shot document."""
@@ -12685,9 +12662,6 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         # Capture the actual resolved execution branch, not the pre-reconcile
         # selector or the ImageAsset/manual project's provenance schema.
         params["_hmb_generation_mode"] = "shot" if subscription["enabled"] else "only"
-        if (subscription["enabled"] and params.get("model_id") == SEEDANCE_2_6_MODEL_ID
-                and params.get(TASK_PARAMETER) in ONLY_VIDEO_TASKS and not params.get("resume_generation_id")):
-            raise ValueError(SHOT_TASK_NOTICE)
         if not subscription["enabled"]:
             resolved = dict(params)
             resolved["prompt"] = str(params.get("prompt") or "")
@@ -12861,7 +12835,9 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         # The bound library owns the original order. A directly wired canvas
         # loader adds a reference after those originals, just as its visible
         # input promises, without replacing any bound source or project.
-        images = [*images, *self._shot_canvas_loader_images(params["project_id"])]
+        task = params.get(TASK_PARAMETER) or TASK_REFERENCE_TO_VIDEO
+        if task != TASK_TEXT_ONLY:
+            images = [*images, *self._shot_canvas_loader_images(params["project_id"])]
         from _hmb_analysis_delivery import analysis_video_reference_bindings, reference_identity, route_analysis_media
 
         originals, excluded = [], {}
@@ -12907,12 +12883,13 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             MODEL_REFERENCE_LIMITS[SEEDANCE_2_5_MODEL_ID],
         )
         model_name = MODEL_DISPLAY_NAME_BY_ID.get(model_id, "Seedance")
-        if len(images) > image_limit:
+        multimodal = TASK_INPUT_MODES.get(task) == INPUT_MODE_MULTIMODAL_REFERENCES
+        if multimodal and len(images) > image_limit:
             raise ValueError(
                 f"Selected Shot contains {len(images)} images; {model_name} accepts "
                 f"at most {image_limit}. No request was submitted."
             )
-        if len(videos) > video_limit:
+        if multimodal and len(videos) > video_limit:
             raise ValueError(
                 f"Selected Shot contains {len(videos)} videos; {model_name} accepts "
                 f"at most {video_limit}. No request was submitted."
@@ -12978,8 +12955,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         # after the upstream Agent has published its final text.
         resolved["_hmb_finish_look_out"] = finish_look_out
         resolved.pop("_hmb_surface_2d", None)
-        resolved[TASK_PARAMETER] = ((params.get(TASK_PARAMETER) or TASK_REFERENCE_TO_VIDEO)
-                                    if model_id == SEEDANCE_2_6_MODEL_ID else TASK_REFERENCE_TO_VIDEO)
+        resolved[TASK_PARAMETER] = task
         if "duration" in resolved:
             resolved["duration"] = _bound_shot_duration(model_id, params.get(TASK_PARAMETER), resolved["duration"])
         resolved["first_frame"] = None
@@ -13012,7 +12988,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         if media_bindings:
             resolved["_hmb_analysis_media_bindings"] = media_bindings
         managed = getattr(self, "_hmb_managed_agent_request", None)
-        if (isinstance(managed, dict) and not params.get("resume_generation_id")
+        if (multimodal and isinstance(managed, dict) and not params.get("resume_generation_id")
                 and params.get("draft_action") != DRAFT_ACTION_FINAL
                 and all(managed.get(k) == subscription[k] for k in ("channel_uuid", "shot_uuid"))):
             direction = HMBSeedanceGeneration._surface_2d_direction(managed["record"], resolved)
@@ -13039,11 +13015,11 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                     resolved["_hmb_sound_tracks"] = []
                 elif direct := params.get(KLING_4_ONLY_AUDIO_INPUT):
                     resolved["_hmb_sound_tracks"] = self._resolve_kling_only_audio(direct)
-        if model_id != SEEDANCE_2_6_MODEL_ID and (image_bindings or video_bindings or (analysis_results_only and excluded.get("audio"))) and not (
-            images or videos or audio
-        ):
+        if (task == TASK_REFERENCE_TO_VIDEO and model_id != SEEDANCE_2_6_MODEL_ID
+                and (image_bindings or video_bindings or (analysis_results_only and excluded.get("audio")))
+                and not (images or videos or audio)):
             resolved[TASK_PARAMETER] = TASK_TEXT_ONLY
-        _project_seedance_26_shot_inputs(resolved)
+        _project_shot_task_inputs(resolved)
         resolved["input_mode"] = TASK_INPUT_MODES[resolved[TASK_PARAMETER]]
         if params.get("draft_action") == DRAFT_ACTION_PREVIEW:
             resolved["_hmb_draft_source_bindings"] = draft_source_bindings
@@ -13437,7 +13413,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             return default if value is None else value
         model = str(read("model_id", MODEL_NAME_SEEDANCE_2_5)).strip()
         model = MODEL_ID_ALIASES.get(model, model)
-        task = TASK_REFERENCE_TO_VIDEO if bound and model != SEEDANCE_2_6_MODEL_ID else str(read(TASK_PARAMETER, TASK_REFERENCE_TO_VIDEO))
+        task = str(read(TASK_PARAMETER, TASK_REFERENCE_TO_VIDEO) or TASK_REFERENCE_TO_VIDEO)
         videos = self._get_list_input(VIDEO_REFERENCES_PARAMETER)
         if not videos and not self._list_input_is_authoritative(VIDEO_REFERENCES_PARAMETER):
             videos = [read(f"reference_video_{n}") for n in range(1, LEGACY_VIDEO_REFERENCE_SLOTS + 1)
@@ -13512,9 +13488,9 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         if params["model_id"] != KLING_4_MODEL_ID:
             audio, _audio_bindings = route_analysis_media("audio", params["reference_audio"], (), originals)
         params.update(reference_images=images, video_references=videos, reference_audio=audio)
-        if params["model_id"] != SEEDANCE_2_6_MODEL_ID and image_cache_ready and (image_bindings or video_bindings or (results_only and excluded["audio"])) and not (
-            images or videos or audio
-        ):
+        if (params[TASK_PARAMETER] == TASK_REFERENCE_TO_VIDEO and params["model_id"] != SEEDANCE_2_6_MODEL_ID
+                and image_cache_ready and (image_bindings or video_bindings or (results_only and excluded["audio"]))
+                and not (images or videos or audio)):
             params[TASK_PARAMETER] = TASK_TEXT_ONLY
         return True
 
@@ -13570,10 +13546,6 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         row.update(model=MODEL_DISPLAY_NAME_BY_ID.get(params["model_id"], "알 수 없는 모델"),
             task="기존 Task 조회" if params["resume_generation_id"] else "Draft Final" if sparse else params["task"] if params["task"] in TASK_STORAGE_CHOICES else "알 수 없는 작업",
             resolution=params["resolution"] if params["resolution"] in {item for values in MODEL_RESOLUTIONS.values() for item in values} else "확인 필요")
-        if bound and not sparse and params["model_id"] == SEEDANCE_2_6_MODEL_ID and params["task"] in ONLY_VIDEO_TASKS:
-            issue("shot_task", SHOT_TASK_NOTICE)
-            row["status"] = self._hmb_preflight_row_status(row)
-            return row
         edges = self._project_incoming_connections(self)
         def edge_source(target: str, port: str, kind: str) -> Any:
             matches = [edge for edge in edges if str(getattr(edge, "target_parameter_name", "")) == target]
@@ -13621,7 +13593,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                     if image is not None:
                         params["reference_images"] = selected
                         direct_media_reads[SHOT_ASSET_INPUT_PARAMETER] = (image, selected)
-                if params.get("project_id"):
+                if params.get("project_id") and params[TASK_PARAMETER] != TASK_TEXT_ONLY:
                     try:
                         canvas_images = self._shot_canvas_loader_images(params["project_id"], verify_registration=False)
                     except ValueError as exc:
@@ -13641,7 +13613,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                         raise ValueError("picker_identity")
                     params["video_references"] = [snap["media_by_source_uid"][uid] for uid in selected["selected_source_uids"]]
                     direct_media_reads[SHOT_PICKER_INPUT_PARAMETER] = (picker, params["video_references"])
-                else:
+                elif TASK_INPUT_MODES.get(params[TASK_PARAMETER]) == INPUT_MODE_MULTIMODAL_REFERENCES:
                     available = [candidate for candidate in nodes.values()
                         if self._hmb_preflight_kind(candidate) == "HMBVideoPickerLibrary"
                         and candidate._hmb_shot_channel_subscription().get("channel_uuid") == expected["channel_uuid"]]
@@ -13729,7 +13701,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                 issue("final_server_unverified", "Final 사용 가능 여부는 서버의 같은 Draft Task 상태 확인이 필요합니다.", "warning")
         if bound and not sparse:
             try:
-                _project_seedance_26_shot_inputs(params)
+                _project_shot_task_inputs(params)
             except ValueError as exc:
                 issue("shot_frames", str(exc))
         frame_count = sum(self._has_reference_value(params[field]) for field in ("first_frame", "last_frame"))
@@ -13749,8 +13721,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                                   reference_audio=[])
             elif source_issue and bound and not sparse and not (validation["reference_images"] or validation["video_references"]):
                 validation["reference_images"] = ["HMB unverified cached media placeholder"]
-            if (bound and not sparse and validation["model_id"] == SEEDANCE_2_6_MODEL_ID
-                    and validation[TASK_PARAMETER] in {TASK_TEXT_ONLY, TASK_FIRST_LAST_FRAME}):
+            if bound and not sparse and validation[TASK_PARAMETER] in {TASK_TEXT_ONLY, TASK_FIRST_LAST_FRAME}:
                 validation.update(reference_images=[], video_references=[], reference_audio=[])
             if params["model_id"] == KLING_4_MODEL_ID:
                 if not params["resume_generation_id"]:
@@ -14305,6 +14276,9 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             return ()
         mode = self._hmb_seedance_execution_mode()
         if mode == "shot":
+            if task == TASK_TEXT_ONLY:
+                return ()
+            # Binding derives frames from the Shot's ordered image sources.
             task = TASK_REFERENCE_TO_VIDEO
         elif mode != "only":
             return ()
@@ -15659,8 +15633,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                 raise _ImageSourceAdmissionError(f"{field} {index} ({name})", exc) from exc
 
         result = dict(params)
-        shot_frames = (params.get("model_id") == SEEDANCE_2_6_MODEL_ID
-                       and params.get(TASK_PARAMETER) == TASK_FIRST_LAST_FRAME
+        shot_frames = (params.get(TASK_PARAMETER) == TASK_FIRST_LAST_FRAME
                        and "_hmb_shot_image_sources" in params)
         for index, field in enumerate(("first_frame", "last_frame"), 1):
             if self._has_reference_value(params.get(field)):
@@ -15901,16 +15874,22 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         # temporary sentinel validates only the connection shape; it never
         # enters runtime state or a Broker payload. Execution reads the actual
         # connected output without imposing a second semantic contract.
-        if self._has_incoming_parameter_connection("prompt") and (
-            not str(params.get("prompt") or "").strip()
-            or (
-                params.get("model_id") == KLING_4_MODEL_ID
-                and params.get("_hmb_generation_mode") == "shot"
-                and self._manual_agent_prompt_source() is not None
-            )
-        ):
-            params = dict(params)
-            params["prompt"] = "HMB connected prompt pending execution"
+        if self._has_incoming_parameter_connection("prompt"):
+            pending = "HMB connected prompt pending execution"
+            managed_video = (params.get("model_id") == SEEDANCE_2_5_MODEL_ID
+                             and params.get("local_video_upload_service") == _managed_seedance.BYTEPLUS_USE_TOKEN
+                             and params.get(TASK_PARAMETER) in {TASK_VIDEO_EDITING, TASK_VIDEO_EXTENSION})
+            if (params.get("_hmb_generation_mode") == "shot"
+                    and (params.get("model_id") == KLING_4_MODEL_ID or managed_video)
+                    and self._manual_agent_prompt_source() is not None):
+                # Standard checks the task verb before the upstream Agent has
+                # run. Its real output is validated again at submission.
+                if managed_video:
+                    pending = ("Edit the source video." if params[TASK_PARAMETER] == TASK_VIDEO_EDITING
+                               else "Extend the source video.")
+                params = dict(params, prompt=pending)
+            elif not str(params.get("prompt") or "").strip():
+                params = dict(params, prompt=pending)
         return params
 
     def _save_native_to_recovery(self, native: Any, raw: Path) -> None:
@@ -16040,7 +16019,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
 
         def canvas_sources() -> tuple:
             return tuple((slot, edge, loader, port, loader.canvas_source_state()[0])
-                         for slot, edge, loader, port in self._connected_hmb_image_loaders(TASK_REFERENCE_TO_VIDEO))
+                         for slot, edge, loader, port in self._connected_hmb_image_loaders(self.get_parameter_value(TASK_PARAMETER)))
 
         def only_inputs() -> str:
             return _web_rerender_digest({

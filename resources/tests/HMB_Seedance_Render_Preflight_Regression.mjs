@@ -586,6 +586,62 @@ try {
   });
   assert.deepEqual(projectedLayout,[[34,216,698,"hidden"],[41,351,556,"visible"]]);
   receipt.cases.push("Reserve the model-specific settings and gallery together on the first and queued selections");
+  const taskPages=await page.evaluate(()=>{
+    const form=document.createElement("div");
+    form.innerHTML=`<div data-stack-row style="height:41px"><div data-parameter-name="model_id"></div></div>
+      <div data-stack-row style="height:41px;margin-bottom:4px"><div data-parameter-name="mode"></div></div>
+      <div data-stack-row style="height:41px;margin-bottom:4px"><div data-parameter-name="task"></div></div>
+      <div class="flex-shrink-0"><div data-stack-row style="height:351px"><div data-parameter-name="resolution"></div></div></div>
+      <div data-stack-row style="height:41px"><div data-parameter-name="output_file"></div></div>
+      <div data-stack-row style="height:556px"><div data-parameter-name="HMB_SEEDANCE_GALLERY"></div></div>`;
+    const nodes=[...form.children],[model,mode,task,,,player]=nodes;
+    for(const el of nodes)stack.insertBefore(el,stack.querySelector("[data-testid=node-body-scroll]"));
+    const audio=document.createElement("div");
+    audio.innerHTML='<div data-parameter-name="kling_audio_source"></div>';
+    audio.dataset.stackRow="";
+    audio.style.cssText="height:34px;margin-bottom:4px";
+    const value=snapshot(2,1),live={},samples=[];
+    const tasks=["Video Editing","Reference to Video","Text Only","Video Extension","Video Editing"];
+    for (const row of value.shot_manager.rows)
+      row.display_page={model_id:row.number===1?"Kling 4.0":row.number%2?"Seedance 2.6":"Seedance 2.5",
+        mode:"Normal",task:tasks[row.number-1],kling_audio_source:"stock",
+        resolution:"1080p",duration:4,ratio:"16:9",kling_dynamic_range:"sdr",generate_audio:false,
+        return_last_frame:false,output_format:"mov",local_video_upload_service:"Volcengine TOS"};
+    const mount=value=>widget.default(host,{value,onChange(){},onLiveChange(change){Object.assign(live,change);}});
+    let mounted=mount(value);
+    const read=()=>samples.push([live.task,task.offsetHeight,getComputedStyle(task.firstElementChild).visibility,
+      mode.offsetHeight,audio.offsetHeight,player.offsetTop+player.offsetHeight-model.offsetTop]);
+    try {
+      pick(1); read(); // Task stays visible while the native tabs mount.
+      task.after(audio); read();
+      pick(3); read(); // Neither extra row belongs to 2.6.
+      mode.remove(); audio.remove();
+      pick(4); read();
+      task.before(mode); read();
+      pick(5); read();
+      mounted.cleanup();
+      // A 2.6 page initially has Task alone, with the extra space in the player.
+      mode.remove();
+      player.style.height="601px";
+      const initial=snapshot(3,1);
+      initial.shot_manager.rows=value.shot_manager.rows;
+      mounted=mount(initial);
+      pick(1); read();
+      task.after(audio); read();
+      return samples;
+    } finally {
+      mounted.cleanup();
+      audio.remove();
+      for(const el of nodes)el.remove();
+    }
+  });
+  assert.deepEqual(taskPages,[
+    ["Video Editing",41,"visible",0,0,1079],["Video Editing",41,"visible",0,34,1079],
+    ["Text Only",41,"visible",0,0,1079],["Video Extension",41,"visible",0,0,1079],
+    ["Video Extension",41,"visible",41,0,1079],["Video Editing",41,"visible",0,0,1079],
+    ["Video Editing",41,"visible",0,0,1079],["Video Editing",41,"visible",0,34,1079],
+  ]);
+  receipt.cases.push("Binding projects each selected Task independently of Mode and Kling audio, without a vertical jump");
   receipt.projection = await page.evaluate(async () => {
     const commands=[], edits=[], leaked=[];
     const native=document.createElement("section");

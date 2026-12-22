@@ -193,7 +193,7 @@ def matrix(stock):
                                       reference_audio=[MEDIA["reference_audio"][2]],
                                       _hmb_analysis_media_bindings=[{"shot_reference": "@image1"}])
                     assert hmb._bound_shot_duration(ARK, params["task"], 5) == params["duration"]
-                    hmb._project_seedance_26_shot_inputs(params)
+                    hmb._project_shot_task_inputs(params)
                     assert params == original
                 flat = hmb.prepare_seedance_request(params)
                 assert params == original and flat["model"] == ARK
@@ -275,7 +275,7 @@ def check_limits_and_compatibility():
     assert controls == {"resolution": "480p", "draft_action": hmb.DRAFT_ACTION_PREVIEW}
     too_many = settings("shot", "first-last", "720p")
     too_many["reference_images"] = [MEDIA["reference_image"][2]] * 3
-    rejects(ValueError, hmb._project_seedance_26_shot_inputs, too_many)
+    rejects(ValueError, hmb._project_shot_task_inputs, too_many)
     for mode in ("only", "shot"):
         params = settings(mode, "text", "720p")
         draft = dict(params, _hmb_draft_only=mode == "only", _hmb_draft_supported=mode == "shot",
