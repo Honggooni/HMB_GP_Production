@@ -337,7 +337,8 @@ def check_seedance26_wire(values, wire):
     }.get(values["task"])
     for flag in ("generate_audio", "watermark", "return_last_frame"):
         assert wire[flag] is values[flag]
-    assert wire["output_format"] == values["output_format"]
+    # Old saves may request MP4, but every new 2.6 submission must specify MOV.
+    assert wire["output_format"] == "mov"
     for key, authored in (("image_urls", "reference_images"), ("video_urls", "video_references"),
                           ("audio_urls", "reference_audio"), ("first_frame", "first_frame"), ("last_frame", "last_frame")):
         expected = values[authored]
@@ -446,7 +447,7 @@ class RenderOptionMatrix(unittest.TestCase):
                         self.assertIs(actual["generate_audio"], audio)
                         self.assertIs(actual["watermark"], watermark)
                         self.assertIs(actual["return_last_frame"], last)
-                        self.assertEqual(actual["output_format"], output_format)
+                        self.assertEqual(actual["output_format"], "mov" if model == t.SEEDANCE_2_6_MODEL_ID else output_format)
 
     def test_flat_audio_only_supported_only_on_seedance26(self):
         for model in MODELS:

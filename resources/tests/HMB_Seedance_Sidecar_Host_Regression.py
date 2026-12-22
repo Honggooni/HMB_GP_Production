@@ -137,21 +137,44 @@ def main() -> None:
                         assert not list(target.parent.glob("*.partial*"))
                     assert source.read_bytes() == content
                     assert all(path.read_bytes() == content for path in published_paths)
-                    if extension != "png":
+                    if extension == "png":
+                        continue
+                    ffprobe = _review_media_tools()[1]
+                    original, _, original_container = _probe_movie(ffprobe, source)
+                    assert (original["codec_name"], original["pix_fmt"]) == ("h264", "yuv420p")
+                    assert (original_container["tags"]["major_brand"].strip() == "qt") == (extension == "mov")
+                    # A MOV request may still return provider MP4 bytes. Only
+                    # normalized delivery may accept that mismatch.
+                    for requested in (("mp4", "mov") if extension == "mp4" else ("mov",)):
                         delivery = ProjectFileDestination.from_situation_in_workflow(workflow,
-                            filename=f"delivery-from-{extension}.{extension}", situation="save_node_output",
+                            filename=f"delivery-from-{extension}-requested-{requested}.{requested}", situation="save_node_output",
                             node_name="OfflineSeedance", parameter_name="video_url")
+                        if requested != extension:
+                            before = set(workspace.rglob("*"))
+                            try:
+                                asyncio.run(HMBSeedanceGeneration._atomic_publish_completed_video(
+                                    delivery, content, requested, normalize_delivery=False))
+                            except RuntimeError as error:
+                                assert "MOV container" in str(error), error
+                            else:
+                                raise AssertionError("Strict publication accepted MP4 bytes as MOV")
+                            assert set(workspace.rglob("*")) == before
                         saved = asyncio.run(HMBSeedanceGeneration._atomic_publish_completed_video(
-                            delivery, content, extension, normalize_delivery=True))
+                            delivery, content, requested, normalize_delivery=True))
                         target = Path(saved.resolve())
                         assert target.suffix == ".mov" and target.is_relative_to(workspace)
-                        video, _, container = _probe_movie(_review_media_tools()[1], target)
+                        video, _, container = _probe_movie(ffprobe, target)
+                        assert container["tags"]["major_brand"] == "qt  "
+                        assert (video["codec_name"], video["profile"], video["pix_fmt"]) == (
+                            "hevc", "Main 10", "yuv420p10le")
                         assert is_delivery_mov(video, container) and (video["width"], video["height"]) == (96, 64)
+                        assert video["nb_frames"] == original["nb_frames"] == "6"
                         document = json.loads(_resolve_sidecar_path(target, engine, workflow).read_text(encoding="utf-8"))
                         assert document["situation"]["variables"]["file_extension"] == "mov"
                         assert source.read_bytes() == content and not list(target.parent.glob("*.partial*"))
                 check_competing_directory_versions(workspace, workflow, (root / "external.mp4").read_bytes())
-    print("HMB_SEEDANCE_SIDECAR_HOST=PASS (actual SDK atomic MP4/MOV/PNG, collision versions and typed metadata; no generation/network)")
+    print("HMB_SEEDANCE_SIDECAR_HOST=PASS (actual SDK atomic MP4/MOV/PNG, strict mismatch rejection, "
+          "8-bit MP4 to Main 10 MOV for MP4 and MOV requests, collision versions and typed metadata; no generation/network)")
 
 
 if __name__ == "__main__":

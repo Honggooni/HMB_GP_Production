@@ -152,6 +152,19 @@ async def exercise(engine, temp):
             assert "private" not in json.dumps(hint(record))
             assert hint(record)["display_page"]["kling_output_file"] == "shot2.mov"
             assert hint(record)["gallery_latest_id"] == card
+            # Opening a legacy 2.6 page must agree with the fast row preview.
+            # The original accepted task still describes its MP4 source.
+            legacy = {**record, "model_id": "Seedance 2.6", "output_format": "mp4",
+                      "output_file": r"C:\private\take_v{_index:03}.MP4",
+                      rows.RECOVERY: {"task_id": "job-previous", "output_format": "mp4"}}
+            original = deepcopy(legacy)
+            preview = hint(legacy)["display_page"]
+            assert (preview["output_format"], preview["output_file"]) == ("mov", "take_v{_index:03}.mov")
+            with patch.object(rows, "state", return_value={"version": 1, "pages": {target_key: legacy}}):
+                working = rows.values_for(node, target)
+            assert working["output_format"] == "mov" and working["output_file"] == r"C:\private\take_v{_index:03}.mov"
+            assert working[rows.RECOVERY] == original[rows.RECOVERY] and legacy == original
+            assert hint({**legacy, "model_id": "Seedance 2.5"})["display_page"]["output_format"] == "mp4"
             assert "kling_output_file" not in hint({**record, "kling_output_file": "https://test.invalid/clip.mov"})["display_page"]
             for update in ({"removed": [card]}, {"scope": ""}, {"pending_ids": [card]}, {"ids": ["bad", card]}):
                 assert "gallery_latest_id" not in hint({**record, rows.HISTORY: {**history, **update}})

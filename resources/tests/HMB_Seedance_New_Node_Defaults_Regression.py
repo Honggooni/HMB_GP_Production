@@ -81,10 +81,13 @@ assert grouped_defaults == {
     "output_format": "mov",
     "local_video_upload_service": target.LOCAL_VIDEO_UPLOAD_TOS,
 }
-assert node._output_file._default_filename == "volcengine_seedance_video.mov"
+default_file = getattr(node._output_file, "_default_filename", None)
+if default_file is None:  # Desktop SDK ProjectOutputParameter
+    default_file = node._output_file._default_value
+assert default_file == "volcengine_seedance_video.mov"
 
 # Materialize the recorded group children as Griptape itself does before a
-# a retired model label is loaded. Current Draft controls remain available.
+# retired model label is loaded. Current Draft controls remain available.
 for name, value in grouped_defaults.items():
     if name != target.PROMPT_SOUND_AUDIO_DISPLAY_PARAMETER:
         node.set_parameter_value(name, value, initial_setup=True)
@@ -96,4 +99,16 @@ assert node.get_parameter_value("model_id") == target.MODEL_NAME_SEEDANCE_2_5
 assert node.get_parameter_value("output_format") == "mov"
 assert node.get_parameter_value("output_file") == "volcengine_seedance_video.mov"
 
-print("HMB Seedance new-node defaults and retired-model migration: PASS")
+for model_first in (True, False):
+    node.set_parameter_value("model_id", target.MODEL_NAME_SEEDANCE_2_5, initial_setup=True)
+    fields = [("model_id", target.MODEL_NAME_SEEDANCE_2_6), ("output_format", "mp4"),
+              ("output_file", "folder/custom_take.MP4")]
+    for name, value in fields if model_first else reversed(fields):
+        node.set_parameter_value(name, value, initial_setup=True)
+    assert node.get_parameter_value("output_format") == "mov"
+    assert node.get_parameter_value("output_file") == "folder/custom_take.mov"
+    assert node.get_parameter_value("model_id") == target.MODEL_NAME_SEEDANCE_2_6
+    node.set_parameter_value("output_format", "mp4")
+    assert node.get_parameter_value("output_format") == "mov"
+
+print("HMB Seedance new-node defaults, retired model and 2.6 MOV migration: PASS")

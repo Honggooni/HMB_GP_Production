@@ -703,6 +703,13 @@ RATIOS = ("adaptive", "21:9", "16:9", "4:3", "1:1", "3:4", "9:16")
 TERMINAL_FAILURE_STATUSES = {"failed", "cancelled", "expired"}
 RETRYABLE_HTTP_STATUSES = {429, 500, 502, 503, 504}
 
+
+def _recovery_model_id(value: Any) -> str:
+    """Resolve display and Stock aliases without upgrading an accepted legacy task."""
+    raw = str(value or "").strip()
+    return raw if raw in RETIRED_SEEDANCE_MODEL_VALUES else MODEL_ID_ALIASES.get(raw, raw)
+
+
 BROKER_ACTIVE_STATUSES = {
     "pending",
     "queued",
@@ -1588,7 +1595,7 @@ def _seedance_recovery_value(value: Any = None) -> dict[str, Any]:
     stage = str(source.get("stage") or "").strip().lower()
     if stage not in SEEDANCE_RECOVERY_STAGES or not task_id:
         stage = ""
-    model_id = str(source.get("model_id") or "").strip()
+    model_id = _recovery_model_id(source.get("model_id"))
     if model_id not in MODEL_DISPLAY_NAME_BY_ID and model_id not in RETIRED_SEEDANCE_MODEL_VALUES:
         model_id = ""
     output_format = str(source.get("output_format") or "").strip().lower()
@@ -3198,6 +3205,8 @@ class _HMBAIBrokerBridge(_BrokerTransport):
         if authored_task not in TASK_STORAGE_CHOICES:
             raise _BrokerProtocolError("Seedance Broker task is unsupported.")
         is_26 = model == SEEDANCE_2_6_MODEL_ID
+        if is_26:
+            requested_format = DELIVERY_MOV_FORMAT
         if is_26 and (draft or (resolution or "720p") not in MODEL_RESOLUTIONS[model]):
             raise _BrokerProtocolError("Seedance 2.6 only supports normal 720p, 1080p or 4k generation.")
         if not is_26 and not self._seedance_v2_requested(
@@ -3299,6 +3308,8 @@ class _HMBAIBrokerBridge(_BrokerTransport):
                 f"FN AI Broker has not enabled the selected {MODEL_DISPLAY_NAME_BY_ID[model]} task."
             )
         effective_format = self._resolve_advertised_output_format(requested_format, capability["output_formats"])
+        if effective_format != requested_format and is_26:
+            raise _BrokerProtocolError("Seedance 2.6 requires MOV output. Check the Broker's MOV support.")
         if effective_format != requested_format and not allow_output_fallback:
             raise _BrokerProtocolError(
                 "FN AI Broker has not enabled the selected Seedance output format."
@@ -3592,7 +3603,9 @@ class _HMBAIBrokerBridge(_BrokerTransport):
             if ("draft" in payload or "draft_job_id" in payload or chosen not in MODEL_RESOLUTIONS[model]
                     or payload.get("quality", chosen) != chosen):
                 raise _BrokerProtocolError("Seedance 2.6 requires normal 720p, 1080p or 4k output.")
-            payload = {**payload, "resolution": chosen, "quality": chosen}
+            if str(payload.get("output_format", DELIVERY_MOV_FORMAT)).strip().lower() not in OUTPUT_FORMAT_CHOICES:
+                raise _BrokerProtocolError("Seedance output format is unsupported.")
+            payload = {**payload, "resolution": chosen, "quality": chosen, "output_format": DELIVERY_MOV_FORMAT}
             # Pin the authenticated account across discovery, project selection and submission.
             account_26 = hashlib.sha256(self._load_access_token().encode("utf-8")).hexdigest()
         admission = self.queue_admission(timeout=min(float(timeout), 15))
@@ -6129,7 +6142,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             or self.get_parameter_value("model_id")
             or MODEL_NAME_SEEDANCE_2_5
         ).strip()
-        model_id = raw_model if raw_model in RETIRED_SEEDANCE_MODEL_VALUES else MODEL_ID_ALIASES.get(raw_model, raw_model)
+        model_id = _recovery_model_id(raw_model)
         raw_format = str(
             source_params.get("output_format")
             or previous.get("output_format")
@@ -10147,13 +10160,8 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                 raise ValueError(
                     f"Unsupported Seedance output format: {raw_format!r}."
                 )
-            output_parameter = self.get_parameter_by_name("output_format")
-            if output_parameter is not None:
-                output_parameter.ui_options = {
-                    **output_parameter.ui_options,
-                    "simple_dropdown": list(OUTPUT_FORMAT_CHOICES),
-                }
-            value = raw_format
+            model = _recovery_model_id(self.get_parameter_value("model_id"))
+            value = DELIVERY_MOV_FORMAT if model == SEEDANCE_2_6_MODEL_ID else raw_format
         elif param_name == "draft_action" and initial_setup:
             if (getattr(self, "_hmb_retired_model_value", "")
                     and not getattr(self, "_hmb_retired_model_replacement", False)):
@@ -10332,8 +10340,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         if param_name in {"output_file", "last_frame_file"}:
             # Serialized legacy defaults can arrive before or after the hidden
             # Shot quartet. Re-evaluate both managed names after either value
-            # is hydrated; a user-authored path never matches the managed-name
-            # patterns and is therefore left byte-for-byte intact.
+            # is hydrated. Keep custom folders and stems on format migration.
             self._sync_shot_output_filenames()
         if param_name in {"output_format", "return_last_frame"} and (
             not initial_setup
@@ -11292,10 +11299,25 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         updated = current_path.with_name(filename)
         return filename if current_text == current_path.name else str(updated)
 
-    def _managed_shot_filename(self, name: str, value: Any, output_format: str, number: int) -> Any:
+    def _normalize_shot_output(self, values: dict[str, Any], number: int) -> None:
+        """Upgrade the working copy only, preserving the original task and its receipt."""
+        if _recovery_model_id(values.get("model_id")) == SEEDANCE_2_6_MODEL_ID:
+            values["output_format"] = DELIVERY_MOV_FORMAT
+            if "output_file" in values:
+                values["output_file"] = self._managed_shot_filename(
+                    "output_file", values["output_file"], DELIVERY_MOV_FORMAT, number, model_id=SEEDANCE_2_6_MODEL_ID)
+
+    def _managed_shot_filename(self, name: str, value: Any, output_format: str, number: int,
+                               *, model_id: str | None = None) -> Any:
         """Resolve the same automatic paths for visible and unopened shots."""
         if not isinstance(value, str) or not value:
             return value
+        if name == "output_file":
+            model = _recovery_model_id(model_id if model_id is not None else self.get_parameter_value("model_id"))
+            if model == SEEDANCE_2_6_MODEL_ID:
+                output_format = DELIVERY_MOV_FORMAT
+                if "://" not in value:
+                    value = re.sub(r"\.(?:mp4|m4v)$", ".mov", value, flags=re.I)
         filename = Path(value).name
         if name == "output_file" and _AUTO_VIDEO_OUTPUT_NAME_PATTERN.fullmatch(filename):
             requested = str(output_format or "").strip().lower()
@@ -11354,12 +11376,21 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             return
         self._hmb_output_contract_syncing = True
         try:
+            mov_only = active_model == SEEDANCE_2_6_MODEL_ID
+            output_parameter = self.get_parameter_by_name("output_format")
+            choices = [DELIVERY_MOV_FORMAT] if mov_only else list(OUTPUT_FORMAT_CHOICES)
+            if output_parameter is not None and output_parameter.ui_options.get("simple_dropdown") != choices:
+                output_parameter.ui_options = {**output_parameter.ui_options, "simple_dropdown": choices}
             output_format = str(
                 self.get_parameter_value("output_format") or DEFAULT_OUTPUT_FORMAT
             ).strip().lower()
             if output_format not in OUTPUT_FORMAT_CHOICES:
                 output_format = DEFAULT_OUTPUT_FORMAT
-            if active_model not in BROKER_SUPPORTED_MODEL_IDS:
+            if mov_only:
+                output_format = DELIVERY_MOV_FORMAT
+                if self.get_parameter_value("output_format") != output_format:
+                    super().set_parameter_value("output_format", output_format)
+            elif active_model not in BROKER_SUPPORTED_MODEL_IDS:
                 output_format = DEFAULT_OUTPUT_FORMAT
                 if self.get_parameter_value("output_format") != output_format:
                     super().set_parameter_value("output_format", output_format)
@@ -12600,6 +12631,8 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         ).strip().lower()
         if output_format not in OUTPUT_FORMAT_CHOICES or model_id not in BROKER_SUPPORTED_MODEL_IDS:
             output_format = DEFAULT_OUTPUT_FORMAT
+        if model_id == SEEDANCE_2_6_MODEL_ID:
+            output_format = DELIVERY_MOV_FORMAT
         draft_action = self.get_parameter_value("draft_action") or DRAFT_ACTION_OFF
         if (model_id == SEEDANCE_2_6_MODEL_ID or draft_action not in DRAFT_ACTION_CHOICES
                 or raw_model in RETIRED_SEEDANCE_MODEL_VALUES
@@ -13444,6 +13477,8 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             params.update(draft_action=DRAFT_ACTION_OFF, priority=0)
             if model == SEEDANCE_2_6_MODEL_ID:
                 params["draft_job_id"] = ""
+                if not params["resume_generation_id"]:
+                    params["output_format"] = DELIVERY_MOV_FORMAT
         if params["draft_action"] in {DRAFT_ACTION_PREVIEW, DRAFT_ACTION_FINAL}:
             params["resolution"] = "480p" if params["draft_action"] == DRAFT_ACTION_PREVIEW else "1080p"
             params["return_last_frame"] = False
@@ -14068,6 +14103,8 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             params["draft_action"] = DRAFT_ACTION_OFF
             if model_id == SEEDANCE_2_6_MODEL_ID:
                 params["draft_job_id"] = ""
+                if not params["resume_generation_id"]:
+                    params["output_format"] = DELIVERY_MOV_FORMAT
         if params["draft_action"] == DRAFT_ACTION_FINAL and not params["resume_generation_id"] and _only_disables_draft_final(self):
             raise ValueError(ONLY_DRAFT_FINAL_DISABLED)
         if params["draft_action"] == DRAFT_ACTION_PREVIEW and not _my_box_node.is_selected(self):
@@ -15702,7 +15739,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         return_last_frame = params.get("return_last_frame", False)
         if not isinstance(return_last_frame, bool):
             raise ValueError("return_last_frame must be a boolean.")
-        params["output_format"] = output_format
+        params["output_format"] = DELIVERY_MOV_FORMAT if model_id == SEEDANCE_2_6_MODEL_ID else output_format
         params["return_last_frame"] = return_last_frame
         resolution = params["resolution"]
         supported_resolutions = MODEL_RESOLUTIONS[model_id]
@@ -19089,7 +19126,16 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         requested = str(output_format or "").strip().lower()
         if requested not in OUTPUT_FORMAT_CHOICES:
             raise ValueError(f"Unsupported video output format: {requested!r}.")
-        if not _video_container_matches_format(content, requested):
+        # A provider may return an MP4 even for a MOV request. Only the
+        # verified Main 10 export path can accept a different source container.
+        # Raw publications must still match their declared format exactly.
+        source_format = requested
+        if normalize_delivery and not preserve_private_original:
+            brands = _iso_bmff_brands(content)
+            if not brands:
+                raise RuntimeError(f"Generated result is not a valid {requested.upper()} container.")
+            source_format = "mov" if b"qt  " in brands else "mp4"
+        elif not _video_container_matches_format(content, requested):
             raise RuntimeError(
                 f"Generated result is not a valid {requested.upper()} container."
             )
@@ -19099,7 +19145,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         extension = DELIVERY_MOV_FORMAT if normalize_delivery or remux_private else requested
         workflow = getattr(getattr(destination, "_file", None), "workflow", None)
         with local_video_workspace() as workspace:
-            stage = workspace / f"original.{requested}"
+            stage = workspace / f"original.{source_format}"
             encoded = workspace / "delivery.mov" if normalize_delivery or remux_private else stage
             written = await _generation_file(str(stage), workflow).awrite_bytes(
                 content, existing_file_policy=ExistingFilePolicy.FAIL, append=False, create_parents=False,
@@ -19285,13 +19331,9 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             recovery_at_download.get("generation_origin")
             if recovery_at_download.get("task_id") == generation_id else None
         )
-        if model_id is None:
-            raw_model = str(
-                self.get_parameter_value("model_id") or MODEL_NAME_SEEDANCE_2_5
-            ).strip()
-            effective_model_id = MODEL_ID_ALIASES.get(raw_model, raw_model)
-        else:
-            effective_model_id = str(model_id).strip()
+        effective_model_id = _recovery_model_id(
+            model_id if model_id is not None else self.get_parameter_value("model_id") or MODEL_NAME_SEEDANCE_2_5
+        )
         requested_format = str(
             output_format
             if output_format is not None
@@ -19742,7 +19784,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             raw_model = str((recovery_contract.get("model_id") if same_task else "")
                             or self.get_parameter_value("model_id") or MODEL_NAME_SEEDANCE_2_5)
             refresh_params = {
-                "model_id": raw_model if same_task else MODEL_ID_ALIASES.get(raw_model, raw_model),
+                "model_id": _recovery_model_id(raw_model),
                 "output_format": (recovery_contract.get("output_format") if same_task else "")
                     or self.get_parameter_value("output_format") or DEFAULT_OUTPUT_FORMAT,
                 "return_last_frame": bool(recovery_contract.get("return_last_frame")) if same_task
@@ -19797,7 +19839,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                     destination_error = _VideoDestinationError(exc)
             if recovery_contract.get("task_id") == requested_generation_id:
                 if recovery_contract.get("model_id"):
-                    refresh_params["model_id"] = recovery_contract["model_id"]
+                    refresh_params["model_id"] = _recovery_model_id(recovery_contract["model_id"])
                 if recovery_contract.get("output_format"):
                     refresh_params["output_format"] = recovery_contract[
                         "output_format"
@@ -20429,7 +20471,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                 ),
                 return_last_frame=bool(params.get("return_last_frame")),
                 timeout=10.0,
-                allow_output_fallback=draft_action == DRAFT_ACTION_OFF,
+                allow_output_fallback=draft_action == DRAFT_ACTION_OFF and params["model_id"] != SEEDANCE_2_6_MODEL_ID,
                 refresh=True,
                 draft=draft_action != DRAFT_ACTION_OFF,
                 resolution=params.get("resolution"),
@@ -22252,6 +22294,8 @@ def _web_rerender_apply_parent_settings(
     for key in _review.SETTINGS:
         result.pop(key, None)
     result.update(deepcopy(settings))
+    if settings["model_id"] == SEEDANCE_2_6_MODEL_ID and settings["output_format"] != DELIVERY_MOV_FORMAT:
+        raise ValueError("web_rerender_parent_mov_required")
     result["draft_job_id"] = ""
     result.pop("_hmb_draft_source", None)
     if settings["draft_action"] == DRAFT_ACTION_PREVIEW:

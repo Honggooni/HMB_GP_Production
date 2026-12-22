@@ -13,9 +13,10 @@ from urllib.parse import urlsplit
 
 STOCK_REQUEST_FIELD = "seedance_stock_request"
 _WIRE_MODEL = "dreamina-seedance-2-5-260628"
+_WIRE_MODEL_26 = "dreamina-seedance-2-6-261215"
 WIRE_MODELS = {
     "doubao-seedance-2-5-260628": _WIRE_MODEL,
-    "doubao-seedance-2-6-261215": "dreamina-seedance-2-6-261215",
+    "doubao-seedance-2-6-261215": _WIRE_MODEL_26,
 }
 
 
@@ -117,7 +118,7 @@ def _generation_settings(flat: Mapping[str, object], task: SeedanceTask, prompt:
         settings["duration"] = int(duration)
     if flat.get("generate_audio") is not None:
         settings["generate_audio"] = bool(flat["generate_audio"])
-    settings["output_format"] = flat.get("output_format") or "mp4"
+    settings["output_format"] = "mov" if settings["model"] == _WIRE_MODEL_26 else flat.get("output_format") or "mp4"
     for flag in ("watermark", "return_last_frame"):
         if flat.get(flag) is not None:
             settings[flag] = bool(flat[flag])

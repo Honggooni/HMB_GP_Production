@@ -77,6 +77,7 @@ def settings(mode, scenario, resolution):
         video_references=[refs["reference_video"]] if "reference_video" in refs else [], video_reference_slots=[],
         reference_audio=[refs["reference_audio"]] if "reference_audio" in refs else [],
         duration=-1 if scenario == "edit" else 5, ratio="adaptive", resolution=resolution,
+        # Keep legacy MP4 selections in the inputs to exercise conversion on new submissions.
         output_format="mov" if resolution == "1080p" else "mp4", return_last_frame=resolution == "4k",
         generate_audio=True, watermark=False, draft_action=hmb.DRAFT_ACTION_OFF,
         execution_expires_after=172800, priority=0, poll_interval_seconds=5, generation_timeout_seconds=600,
@@ -167,7 +168,8 @@ def verify_body(body, params, scenario, request_id):
                 assert body[field] == [ref]
             else:
                 assert field not in body
-    for key in ("resolution", "generate_audio", "watermark", "output_format", "return_last_frame"):
+    assert payload["output_format"] == "mov", (mode, task, params["resolution"], payload.get("output_format"))
+    for key in ("resolution", "generate_audio", "watermark", "return_last_frame"):
         assert type(payload[key]) is type(params[key]) and payload[key] == params[key], (key, payload.get(key))
     expected_type = {"Reference to Video": "reference", "Video Editing": "edit", "Video Extension": "extend"}
     assert payload.get("omni_reference_task_type") == expected_type.get(task)
@@ -289,6 +291,10 @@ def check_limits_and_compatibility():
             rejects(ValueError, hmb.prepare_seedance_request, blocked)
         flat = hmb.prepare_seedance_request(params)
         flat["client_request_id"] = "hmb-" + "a" * 32
+        for stock in (False, True):
+            bridge, opener = broker(stock, profile=dict(PROFILE, output_formats=["mp4"]))
+            rejects(hmb._BrokerError, bridge.generate_seedance, flat, timeout=5)
+            assert fixture.CAP_PATH in opener.capability_paths and not opener.posts
         for profile in (None, dict(PROFILE, resolutions=["1080p", "4k"]),
                         dict(PROFILE, tasks=["video_editing"])):
             bridge, opener = broker(False, profile=profile)
@@ -303,6 +309,7 @@ def check_limits_and_compatibility():
         old = hmb.prepare_seedance_request(dict(params, model_id=OLD))
         wire = captured_body(dict(old, client_request_id="hmb-" + "b" * 32), True)
         assert wire[fixture.STOCK_FIELD]["payload"]["model"] == "dreamina-seedance-2-5-260628"
+        assert wire[fixture.STOCK_FIELD]["payload"]["output_format"] == "mp4"
         assert wire["project_selection_schema"] == flat["project_selection_schema"]
         assert all(wire[key] == flat[key] for key in PROJECT)
         old = hmb.prepare_seedance_request(dict(draft, model_id=OLD))
@@ -325,6 +332,13 @@ def check_720p_returned_frame():
         body = captured_body(dict(hmb.prepare_seedance_request(values), client_request_id="hmb-" + "f"*32), stock)
         assert (body[fixture.STOCK_FIELD]["payload"] if stock else body)["return_last_frame"] is True
 
+    for model_id in (ARK, "Seedance 2.6", STOCK):
+        check_legacy_mp4_delivery(deepcopy(values), model_id)
+
+
+def check_legacy_mp4_delivery(values, model_id):
+    """A completed MP4 keeps its download contract but must publish as MOV for every 2.6 alias."""
+    assert values["output_format"] == "mp4"
     node = fixture.base.Node(values)
     job = fixture.base.JOB
     for stage, task, identity, status in (("pre_submit", "hmb-client", "client_request", "submitting"),
@@ -334,15 +348,17 @@ def check_720p_returned_frame():
     with ExitStack() as stack:
         stack.enter_context(patch.object(node, "_extract_video_url", return_value="https://example.invalid/result.mp4"))
         stack.enter_context(patch.object(node, "_download_broker_video", new=AsyncMock(return_value=b"video")))
-        saved = SimpleNamespace(location="result.mp4", name="result.mp4")
-        stack.enter_context(patch.object(node, "_atomic_publish_completed_video", new=AsyncMock(return_value=saved)))
+        saved = SimpleNamespace(location="result.mov", name="result.mov")
+        publish = stack.enter_context(patch.object(node, "_atomic_publish_completed_video", new=AsyncMock(return_value=saved)))
         for name in ("_publish_generation_preview", "_record_completed_video_source", "_schedule_review_sync", "_set_status_results"):
             stack.enter_context(patch.object(node, name, create=True))
         stack.enter_context(patch.object(hmb._review, "update_case"))
         extract = stack.enter_context(patch.object(node, "_extract_completed_video_last_frame"))
         gallery = stack.enter_context(patch.object(node, "_record_local_gallery_video"))
         asyncio.run(hmb.HMBSeedanceGeneration._save_completed_task(
-            node, {}, job, node.destination, model_id=ARK, output_format="mp4", return_last_frame=True))
+            node, {}, job, node.destination, model_id=model_id, output_format="mp4", return_last_frame=True))
+        publish.assert_awaited_once()
+        assert publish.await_args.args[2] == "mp4" and publish.await_args.kwargs.get("normalize_delivery") is True, model_id
         extract.assert_not_called()
         assert gallery.call_args.args[:2] == ("Seedance 2.6", job)
         assert node.parameter_output_values["VIDEO_OUT"] and node.parameter_output_values["last_frame_url"] is None
@@ -381,7 +397,7 @@ def main():
         sys.stdout.buffer.write(data + b"\n")
     else:
         print("PASS Seedance 2.6 offline: Only/Shot x 10 scenarios x 3 resolutions, "
-              "60 flat + 60 Stock, blocked inputs, 2.5 Draft/Final and Kling.")
+              "60 flat + 60 Stock MOV, MP4-only rejection, legacy MP4 delivery, 2.5 Draft/Final and Kling.")
 
 
 if __name__ == "__main__":

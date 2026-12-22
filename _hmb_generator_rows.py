@@ -142,7 +142,10 @@ def values_for(node, target):
         return fresh(node, target.get("shot_number", 0))
     if not isinstance(saved, dict) or not isinstance(saved.get(OWNER), str) or not saved[OWNER]:
         raise ValueError("샷별 저장 상태가 올바르지 않습니다.")
-    return {**fresh(node, target.get("shot_number", 0)), **deepcopy({a: saved[a] for a in FIELDS if a in saved})}
+    number = target.get("shot_number", 0)
+    values = {**fresh(node, number), **deepcopy({a: saved[a] for a in FIELDS if a in saved})}
+    node._normalize_shot_output(values, number)
+    return values
 
 
 def settings_view(node, shot):
@@ -359,8 +362,9 @@ def _display_page(node, record, number):
         filename = record.get(output, f"kling_omni_video_shot_{number:02d}.mov")
     elif page.get("model_id") in ("Seedance 2.5", "Seedance 2.6"):
         output = "output_file"
+        node._normalize_shot_output(page, number)
         filename = node._managed_shot_filename(
-            output, record.get(output, defaults.get(output)), page.get("output_format"), number)
+            output, record.get(output, defaults.get(output)), page.get("output_format"), number, model_id=page["model_id"])
     else:
         return {}
     if (isinstance(filename, str) and filename.isprintable() and len(filename) <= 4096
@@ -484,7 +488,7 @@ def read_page(node, target):
     for name in ("output_file", "last_frame_file"):
         if name in values:
             values[name] = node._managed_shot_filename(
-                name, values[name], values["output_format"], target["shot_number"])
+                name, values[name], values["output_format"], target["shot_number"], model_id=values.get("model_id"))
     page.parameter_values.update(values)
     for name in ("channel_uuid", "shot_uuid", "shot_number", "shot_name"):
         page.parameter_values["shot_channel_uuid" if name == "channel_uuid" else name] = target[name]

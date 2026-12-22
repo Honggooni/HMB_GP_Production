@@ -109,6 +109,10 @@ def parent_generation_settings(command: Any) -> dict[str, Any]:
                **project, "frozen_generation_settings_sha256": digest}
     if command.get("frozen_generation_settings_binding_sha256") != _digest(binding):
         raise ValueError("web_rerender_parent_settings_binding_mismatch")
+    # A frozen parent cannot be rewritten during submission. Reject before
+    # starting the Agent if replaying its exact settings could request MP4.
+    if settings["model"] == "doubao-seedance-2-6-261215" and settings.get("output_format") != "mov":
+        raise ValueError("web_rerender_parent_mov_required")
     return deepcopy(settings)
 
 

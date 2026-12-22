@@ -84,7 +84,13 @@ class ParentSettingsRegression(unittest.TestCase):
                     self.assertEqual(params["draft_job_id"], "")
                     self.assertNotIn("_hmb_draft_source", params)
                     self.assertTrue(params["return_last_frame"])
-        valid = dict(wire_settings(), model=g.SEEDANCE_2_6_MODEL_ID)
+        valid = dict(wire_settings(), model=g.SEEDANCE_2_6_MODEL_ID, output_format="mov")
+        for source in (dict(valid, output_format="mp4"), {k: v for k, v in valid.items() if k != "output_format"}):
+            frozen = freeze_command(request, source)
+            before = deepcopy(frozen)
+            with self.assertRaisesRegex(ValueError, "web_rerender_parent_mov_required"):
+                web.parent_generation_settings(frozen)
+            self.assertEqual(frozen, before)
         for changes in (dict(resolution="480p", quality="480p"), dict(quality="1080p"), dict(draft=True),
                         dict(draft=False), dict(draft_job_id="job-" + "b" * 32)):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
