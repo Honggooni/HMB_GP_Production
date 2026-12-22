@@ -197,6 +197,9 @@ class ProjectRegression(unittest.TestCase):
                     bridge.generate_seedance(payload, timeout=1)
                     self.assertEqual(len(wire), 1)
                     self.assertEqual(wire[0]["model"], model)
+                    if model == generator.SEEDANCE_2_6_MODEL_ID:
+                        self.assertEqual(payload["output_format"], "mov")
+                        self.assertEqual(wire[0]["output_format"], "mov")
                     self.assertEqual({key: wire[0][key] for key in public(project)}, public(project))
                     self.assertEqual(wire[0]["prompt"], params["prompt"])
                     self.assertEqual(params, original)

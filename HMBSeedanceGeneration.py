@@ -17820,6 +17820,10 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
     def _build_broker_payload(self, params: dict[str, Any]) -> dict[str, Any]:
         """Map the HMB media contract to the FN AI Broker Seedance schema."""
         self._assert_operation_project_selection()
+        # Normalize legacy 2.6 fields on a request copy. The captured settings
+        # belong to the caller. 2.5 Draft still records its project in place.
+        if params.get("model_id") == SEEDANCE_2_6_MODEL_ID:
+            params = dict(params)
         return self._assemble_seedance_payload(params, source=self)
 
     @classmethod

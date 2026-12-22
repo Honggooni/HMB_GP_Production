@@ -99,6 +99,10 @@ async def exercise(engine, work, view, *, use_26):
     set_test_shot_code(original, generator, "e202_s079")
     for key, value in values.items():
         original.set_parameter_value(key, value, initial_setup=True)
+    expected = dict(values)
+    if use_26:
+        expected.update(output_format="mov", output_file=str(work / "fixture.mov"))
+    assert {key: original.get_parameter_value(key) for key in values} == expected
     assert original._try_create_gt_cloud_storage_driver() is None
     serialized = await send(SerializeFlowToCommandsRequest(flow_name=engine.context_manager.get_current_flow().name))
     saved = work / "standalone.py"
@@ -111,7 +115,7 @@ async def exercise(engine, work, view, *, use_26):
     await open_workflow(RunWorkflowFromScratchRequest(file_path=str(saved)))
     node = engine.node_manager.get_node_by_name(name)
     assert type(node) is generator.HMBSeedanceGeneration and node is not original
-    assert {key: node.get_parameter_value(key) for key in values} == values
+    assert {key: node.get_parameter_value(key) for key in values} == expected
     for port in ("prompt", "reference_images", "first_frame", "last_frame", "VIDEO_OUT", "generation_id"):
         assert node.get_parameter_by_name(port) is not None, port
     assert node._hmb_seedance_execution_mode() == "only"
@@ -152,6 +156,7 @@ async def exercise(engine, work, view, *, use_26):
         assert len(posts) == 1, (posts, node.parameter_output_values.get("result_details"))
         assert posts[0]["model"] == (generator.SEEDANCE_2_6_MODEL_ID if use_26 else generator.SEEDANCE_2_5_MODEL_ID)
         if use_26:
+            assert posts[0]["output_format"] == "mov"
             assert posts[0]["hmb_shot"] == {"kind": "only", "name": "e202_s079"}
             assert posts[0]["duration_seconds"] == -1 and posts[0]["resolution"] == "4k"
             assert not {"draft", "draft_job_id"} & posts[0].keys()
