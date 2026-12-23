@@ -950,6 +950,23 @@ try {
     "The resized board must open the first card from its lower edge");
   await ready();
   await page.waitForFunction(() => !player.paused && player.currentTime > 0.05);
+  // LUT usage changes only the action on this card, even mid-playback.
+  const lutHint = "Color LUT 편집에 사용 중인 영상입니다.";
+  await page.evaluate(() => {
+    window.beforeLut = player.currentTime;
+    value.items[0].lut_in_use = true;
+    update({});
+  });
+  assert.ok(await remove.isDisabled() && await star.isEnabled());
+  assert.equal(await remove.getAttribute("title"), lutHint);
+  assert.match(await remove.getAttribute("aria-label"), /삭제 불가.*Color LUT/);
+  await remove.evaluate(button => { button.disabled = false; button.click(); });
+  assert.equal(await count(), 0, "Even a stale enabled control must not dispatch a protected remove");
+  await page.evaluate(() => { delete value.items[0].lut_in_use; update({}); });
+  assert.ok(await remove.isEnabled());
+  assert.equal(await remove.getAttribute("title"), "목록에서 삭제 (원본 보존)");
+  assert.ok(await page.evaluate(() => !player.paused && player.currentTime >= beforeLut
+    && host.querySelector("video") === player && player.currentSrc.endsWith("/a.mp4?v=1")));
   await page.evaluate(() => { window.beforeNew = player.currentTime; });
   await setActivity("saving", [many[6],...fixture.items]);
   assert.ok(await page.evaluate(() => !player.paused && player.currentTime >= beforeNew
@@ -1499,6 +1516,11 @@ try {
   assert.ok(await missing.evaluate(el => getComputedStyle(el,"::before").borderTopWidth === "2px"));
   assert.ok(await inlineRemove.isVisible());
   assert.equal(await count(), 5);
+  await page.evaluate(() => { value.items[0].lut_in_use = true; update({}); });
+  assert.ok(await inlineRemove.isDisabled());
+  assert.equal(await inlineRemove.getAttribute("title"), lutHint);
+  await page.evaluate(() => { value.items[0].lut_in_use = false; update({}); });
+  assert.ok(await inlineRemove.isEnabled());
   await inlineRemove.click();
   assert.equal((await command()).action, "remove");
   assert.equal((await command()).id, fixture.items[0].id);
@@ -1808,6 +1830,18 @@ try {
     await ready();
     assert.equal(await page.evaluate(() => player.currentSrc),origin+"/external/slot-"+n+".mp4?v=1");
   }
+  await page.evaluate(() => {
+    siblings[3].items[0].lut_in_use=true;
+    siblings[3].revision++;
+    postShots();
+  });
+  assert.ok(await remove.isDisabled() && await star.isEnabled());
+  assert.equal(await remove.getAttribute("title"),lutHint);
+  await boundCard(4).locator("button").click();
+  assert.ok(await remove.isEnabled());
+  await boundCard(5).locator("button").click();
+  await ready();
+  assert.ok(await remove.isDisabled() && await star.isEnabled());
   await star.click();
   const targeted=await shotAction();
   assert.deepEqual([targeted.action,targeted.runtime_id,targeted.id],["preview_report","5".repeat(32),"5".repeat(32)]);
@@ -1836,6 +1870,14 @@ try {
   });
   await mergedReport.locator("[data-gallery-close]").click();
   assert.equal(await star.getAttribute("aria-pressed"),"true");
+  assert.ok(await remove.isDisabled());
+  await page.evaluate(() => {
+    siblings[3].items[0].lut_in_use=false;
+    siblings[3].revision++;
+    postShots();
+  });
+  assert.ok(await remove.isEnabled());
+  console.log("PASS Color LUT usage disables only removal on the matching live, inline and borrowed cards");
   await remove.click();
   const deleting=await shotAction();
   assert.deepEqual([deleting.action,deleting.runtime_id,deleting.id],["remove",targeted.runtime_id,targeted.id]);

@@ -29,7 +29,8 @@ const superWingsPromptFields = Object.freeze({
   PRESERVED_TEXT: ["대사·보존 문구", "원문 대사와 화면 글자를 보존합니다. 생성 참고 대사 음원은 체크 없이도 지정한 화자·구간에 립싱크합니다. 입력한 대사는 전사로 사용해 단어·발음만 보정합니다. 원음의 화자·타이밍·쉼을 살려 같은 대사는 한 번만 들립니다. 무발화 지시는 해당 화자·구간에만 적용합니다. 믹스 전용 음원·음악·효과음은 입동작에서 제외합니다."],
   VIDEO_VFX: ["VFX", "비워 두면 원본과 다른 칸·참조에서 지정한 시각 효과를 따릅니다. 새 효과는 직접 지정하세요. 효과음은 사운드 구간에서 설정합니다."],
 });
-const firstPromptField = Object.keys(defaultPromptFields)[0];
+// A view only. Never add this key to the Prompt field map or a delivery.
+const allPromptFields = "all";
 const roleLabels = {before:"Prompt", after:"Agent"};
 const sendLabels = {before:"Fromft 보내기", after:"Agent 보내기"};
 
@@ -320,10 +321,17 @@ const style = `
   .hmb-analysis .ha-result small { color: #a9c8e7; }
   .hmb-analysis .ha-result-text { flex: 1 1 auto; min-height: 104px; height: 100%; max-height: none; resize: vertical; white-space: pre-wrap; }
   .hmb-analysis .ha-result-help { display: block; margin: 4px 0; color: var(--muted); }
-  .hmb-analysis .ha-field-tabs { margin: 3px 0 6px; flex: none; }
-  .hmb-analysis .ha-field-tabs button[data-field-tab] { min-height: 28px; white-space: normal; padding: 4px 3px;
+  .hmb-analysis .ha-field-tabs { display: flex; max-width: 632px; margin: 3px 0 6px; flex: none; }
+  .hmb-analysis .ha-field-tabs button[data-field-tab] { flex: 1 0 74px; min-height: 28px; white-space: normal; padding: 4px 3px;
     word-break: keep-all; overflow-wrap: anywhere; line-height: 1.3; }
+  .hmb-analysis .ha-field-tabs button:first-child { margin-right: 8px; }
   .hmb-analysis .ha-field-tabs [aria-selected=true] { background: #53376a; border-color: #a581bb; color: #f4dbff; }
+  .hmb-analysis .ha-overview { flex: 1 1 auto; min-height: 127px; contain: size; overflow: auto; user-select: text;
+    cursor: text; border: 1px solid var(--line); border-radius: 5px; background: #131b2c; padding: 7px 9px; }
+  .hmb-analysis .ha-overview section + section { border-top: 1px solid var(--line); margin-top: 9px; padding-top: 8px; }
+  .hmb-analysis .ha-overview b { color: #d3c3e8; }
+  .hmb-analysis .ha-overview section div { white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 3px; }
+  .hmb-analysis .ha-overview section div:empty::before { content: "—"; color: var(--muted); }
   .hmb-analysis .ha-field-editor { display: flex; flex: 1 1 auto; flex-direction: column; gap: 5px; }
   .hmb-analysis .ha-field-editor textarea { flex: 1 1 auto; min-height: 104px; }
   .hmb-analysis .ha-bottom { display: flex; justify-content: flex-end; align-items: center; gap: 6px; flex-wrap: wrap; }
@@ -393,8 +401,9 @@ function render(state, view, locked, pending, notice) {
     const selected = slot.origin === "prompt" && slot.source_id === row.source_id;
     return `<option value="${escape(row.source_id)}"${selected ? " selected" : ""}>${escape(row.name)}</option>`;
   }).join("");
+  const model = Object.hasOwn(slot, "model") ? slot.model : "gemini-4-carbon";
   const models = Object.entries(brokerModelLabels).map(([id, label]) =>
-    `<option value="${id}" title="운영 Broker 분석 모델"${slot.model === id ? " selected" : ""}>${label}</option>`).join("");
+    `<option value="${id}" title="운영 Broker 분석 모델"${model === id ? " selected" : ""}>${label}</option>`).join("");
   const spec = intervalSpec(kind, source);
   const intervals = normalizeIntervals(intervalDraft ? intervalDraft.ranges :
     kind === "video" ? slot.frame_ranges : slot.time_ranges, spec);
@@ -441,17 +450,22 @@ function render(state, view, locked, pending, notice) {
   const resultText = matchesDraft(view.resultTextDraft, state)
     ? view.resultTextDraft.value : String(state.result_text ?? "");
   const field = view.promptField;
-  const [fieldLabel, fieldHelp] = promptFields[field];
-  const fieldText = matchesDraft(view.fieldDraft, state) && view.fieldDraft.field === field
-    ? view.fieldDraft.value : String(dict(slot.fields)[field] ?? "");
-  const fieldTabs = Object.entries(promptFields).map(([key, [label, help]]) =>
+  const [fieldLabel, fieldHelp] = promptFields[field] || [];
+  const fieldText = key => matchesDraft(view.fieldDraft, state) && view.fieldDraft.field === key
+    ? view.fieldDraft.value : String(dict(slot.fields)[key] ?? "");
+  const entries = Object.entries(promptFields);
+  const fieldTabs = [[allPromptFields, ["전체", "다섯 항목을 한 번에 봅니다."]], ...entries].map(([key, [label, help]]) =>
     `<button type="button" role="tab" aria-selected="${key === field}" data-field-tab="${key}" title="${escape(help || label)}"${disabled(locked || pending)}>${escape(label)}</button>`).join("");
+  const fieldPanel = role !== "before" ? "" : field === allPromptFields ?
+    `<div class="ha-overview nowheel" data-ha-key="overview" role="tabpanel" aria-label="전체" tabindex="0">${entries.map(([key, [label]]) =>
+      `<section><b>${escape(label)}</b><div>${escape(fieldText(key))}</div></section>`).join("")}</div>` :
+    `<label class="ha-field-editor" role="tabpanel" aria-label="${escape(fieldLabel)}"><b title="${escape(fieldHelp)}">${escape(fieldLabel)}</b>
+      <textarea class="nowheel" data-field-text="${field}" maxlength="${field === "VIDEO_VFX" ? 20000 : 6000}" aria-label="${escape(fieldLabel)}" aria-description="${escape(fieldHelp)}" placeholder="${escape(fieldHelp)}"${disabled(editDisabled || !details)}>
+${escape(fieldText(field))}</textarea></label>`;
   const categoryGroup = `<div class="ha-categories"${categories ? ' role="group" tabindex="0" aria-label="분석 항목 5개"' : ""}>${categories || '<span class="ha-subtle">소스를 선택하면 항목이 표시됩니다.</span>'}</div>`;
   const review = role === "before" ? `<fieldset class="ha-review" data-ha-key="review"><legend>Prompt 입력 미리보기</legend>
     <div class="ha-field-tabs" role="tablist" aria-label="Prompt 입력 항목">${fieldTabs}</div>
-    <label class="ha-field-editor" role="tabpanel" aria-label="${escape(fieldLabel)}"><b title="${escape(fieldHelp)}">${escape(fieldLabel)}</b>
-      <textarea class="nowheel" data-field-text="${field}" maxlength="${field === "VIDEO_VFX" ? 20000 : 6000}" aria-label="${escape(fieldLabel)}" aria-description="${escape(fieldHelp)}" placeholder="${escape(fieldHelp)}"${disabled(editDisabled || !details)}>
-${escape(fieldText)}</textarea></label>
+    ${fieldPanel}
     <small class="ha-result-help">‘${sendLabels.before}’를 눌러야 이 샷의 Prompt에 반영됩니다. 정확한 문자열은 확인된 원문만 입력하세요.</small>
     ${categoryGroup}</fieldset>` : `<fieldset class="ha-review" data-ha-key="review"><legend>이 샷에 가져올 결과</legend>${categoryGroup}
     ${usable && !details ? '<div class="ha-subtle" data-analysis-result-hint>분석이 완료되면 결과가 있는 항목을 선택할 수 있습니다.</div>' : ""}
@@ -596,7 +610,7 @@ function hmbNativeStockSafetyImplementation(container, props = {}) {
   let disposed = false;
   let notice = "";
   const view = {kind: state.slot?.kind || "image", nativeHeader: false,
-    deliveryDraft: null, resultTextDraft: null, promptField: firstPromptField, fieldDraft: null,
+    deliveryDraft: null, resultTextDraft: null, promptField: allPromptFields, fieldDraft: null,
     intervalDraft: null, selectedInterval: 0, videoRangesEnabled: false, audioRangesCollapsed: false};
   const frame = doc.createElement("div");
   frame.style.cssText = "height:100%;min-height:0";
@@ -986,13 +1000,13 @@ function hmbNativeStockSafetyImplementation(container, props = {}) {
   function holdCanvasInput(event) {
     if (event.button === 1) return;
     const target = event.target;
-    // Keep the live draft focused until click. A blur-save on a slow mouse
-    // press would disable Send before the pointer is released.
-    if (event.type === "mousedown" && event.button === 0 && target.closest?.("[data-action=send]") &&
+    // Let click save the active draft. A blur-save on a slow press would
+    // disable the destination tab or Send before the pointer is released.
+    if (event.type === "mousedown" && event.button === 0 && target.closest?.("[data-action=send],[data-field-tab]") &&
         frame.contains(doc.activeElement) && doc.activeElement.matches("[data-field-text],[data-result-text]")) {
       event.preventDefault();
     }
-    if (target.closest?.("button,input,select,textarea,video,audio") &&
+    if (target.closest?.("button,input,select,textarea,video,audio,.ha-overview") &&
         !target.closest("[data-hmb-native-actions],[data-hmb-native-identity]")) event.stopPropagation();
   }
 
@@ -1085,6 +1099,7 @@ function hmbNativeStockSafetyImplementation(container, props = {}) {
         view.fieldDraft = null;
       }
       if (sourceChanged) {
+        if (state.role !== previous.role) view.promptField = allPromptFields;
         rangeDragCleanup?.();
         if (contextChanged) view.kind = state.slot?.kind || "image";
         view.intervalDraft = null;

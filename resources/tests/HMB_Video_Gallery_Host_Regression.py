@@ -419,6 +419,7 @@ async def shot_history(engine, schema, seed, kling):
     import _hmb_generator_rows as rows
     import _hmb_library_bootstrap as bootstrap
     import _hmb_review as review
+    import _hmb_shot_routing as routing
     from griptape.artifacts import VideoUrlArtifact
     from griptape_nodes.node_library.library_registry import LibraryRegistry
     from griptape_nodes.retained_mode.events.context_events import EnsureWorkflowAndFlowRequest
@@ -615,6 +616,34 @@ async def shot_history(engine, schema, seed, kling):
             await asyncio.gather(*tuple(gallery._shots[child["runtime_id"]].tasks))
             assert children()[2]["result"]["status"] == "ok" and children()[2]["items"][0]["reported"]
             report.assert_not_called()
+
+        # A timeline can acquire a source after the viewer last painted the
+        # remove button. Check both owners before any history/index writes.
+        sibling = gallery._shots[child["runtime_id"]]
+        def retained():
+            return [(g.history(), media._gallery_index(g.scope)) for g in (gallery, sibling)], sibling._saved(node)
+
+        before = retained()
+        flow, peers = routing._same_flow_nodes(node)
+        size, mtime = media._gallery_stamp(seed)[-2:]
+        lut = SimpleNamespace(_hmb_lut_edit_sources=lambda: frozenset({(str(seed), f"{size}:{mtime}")}))
+        assert not node.get_parameter_value(media.VIDEO_GALLERY)["items"][0].get("lut_in_use")
+        with patch.object(routing, "_same_flow_nodes", return_value=(flow, [*peers, lut])):
+            expand("remove", id=first)
+            assert gallery.result["status"] == "error" and first in gallery.items
+            gallery.publish(node)
+            assert node.get_parameter_value(media.VIDEO_GALLERY)["items"][0]["lut_in_use"]
+            assert all(item["lut_in_use"] for item in children()[2]["items"])
+            assert not children()[5]["items"][0].get("lut_in_use")  # identical bytes in a different file
+            expand("remove", runtime_id=sibling.runtime, id=late["id"])
+            assert children()[2]["result"]["status"] == "error" and late["id"] in sibling.items
+            assert retained() == before and node.get_parameter_value(media.VIDEO_HISTORY) == active_history
+            locked_revision = children()[2]["revision"]
+            lut._hmb_lut_edit_sources = lambda: frozenset()
+            gallery.publish(node)
+            assert children()[2]["revision"] > locked_revision
+            assert not any(item.get("lut_in_use") for item in children()[2]["items"])
+            assert not node.get_parameter_value(media.VIDEO_GALLERY)["items"][0].get("lut_in_use")
         expand("remove", runtime_id=child["runtime_id"], id=late["id"])
         expand("remove", runtime_id=child["runtime_id"], id=newest)
         assert children()[2]["result"]["status"] == "ok" and seed.is_file()

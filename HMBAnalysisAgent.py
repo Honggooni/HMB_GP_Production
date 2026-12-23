@@ -171,8 +171,12 @@ def _result(value: Any, kind: str) -> dict:
     return result
 
 
+_DEFAULT_ANALYSIS_MODEL = "gemini-4-carbon"
+
+
 def _default_slot() -> dict:
-    return {"origin": "", "kind": "", "source_id": "", "source_binding": "", "source_role": "after", "path": "", "model": "", "guidance": "",
+    return {"origin": "", "kind": "", "source_id": "", "source_binding": "", "source_role": "after", "path": "",
+            "model": _DEFAULT_ANALYSIS_MODEL, "guidance": "",
             "start": None, "end": None, "frame_ranges": [], "time_ranges": [], "full_video": False,
             "result": {}, "stamp": [], "categories": [], "analysis_pending": False,
             "edited_result": "", "edited_categories": [], "field_overrides": {},
@@ -301,7 +305,8 @@ def _normalize_slot(value: Any) -> dict:
     kind, origin = value.get("kind"), value.get("origin")
     if kind not in _KINDS or origin not in ("prompt", "direct"):
         return slot
-    saved_model = _text(value.get("model"), 128)
+    # An explicit empty choice follows the same shot's Agent, including on reopen.
+    saved_model = _text(value.get("model", slot["model"]), 128)
     slot.update(origin=origin, kind=kind, source_id=_text(value.get("source_id"), 512),
         source_binding=_text(value.get("source_binding"), 80) if origin == "prompt" else "",
         analysis_pending=value.get("analysis_pending") is True,
@@ -1533,7 +1538,7 @@ class HMBAnalysisAgent(DataNode):
                 if slot["kind"] == "video":
                     selection["full_video"] = start is None and end is None
             _check_prompt_audio_intervals(source, selection)
-            model = _text(command.get("model"), 128)
+            model = _text(command.get("model", slot["model"]), 128)
             if model and model not in analysis_model_choices(slot["kind"]):
                 raise _AnalysisStateError("이 미디어에서 사용할 수 있는 모델을 선택하세요.")
             updated = {**slot, **selection, "model": model,

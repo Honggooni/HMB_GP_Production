@@ -80,11 +80,13 @@ async def exercise(engine, phase: str, out: Path) -> None:
 
     def fixture_analysis(node, *, source: str, kind: str, **kwargs) -> dict:
         assert kind == "image" and kwargs["is_live"]()
-        assert kwargs["model_config"] is config and kwargs["model"] == config.model
+        follows_agent = kwargs["model_config"] is config
+        assert follows_agent or kwargs["model_config"] is None
+        assert kwargs["model"] == (config.model if follows_agent else "gemini-4-carbon")
         digest = hashlib.sha256(Path(source).read_bytes()).hexdigest()
         calls.append(digest)
-        return {"kind": "image", "source_digest": digest, "cache_key": digest, "model": "fixture-only",
-                "model_settings_sha256": backend.analysis_model_settings_digest(config),
+        return {"kind": "image", "source_digest": digest, "cache_key": digest, "model": kwargs["model"],
+                "model_settings_sha256": backend.analysis_model_settings_digest(config) if follows_agent else "",
                 "range": {"start": None, "end": None}, "cache_hit": False,
                 "observations": {"composition": [{"observation": f"Composition {digest[:12]}"}],
                     "lighting_reference": [{"observation": f"Lighting {digest[12:24]}"}]}}
@@ -117,7 +119,9 @@ async def exercise(engine, phase: str, out: Path) -> None:
 
     async def analyze_preview(node, shot_uuid: str, *, reanalyze: bool = False, guidance: str = "") -> None:
         count = len(calls)
-        pending = command(node, "analyze", shot_uuid, confirmed_paid=True, reanalyze=reanalyze, guidance=guidance)
+        choice = {"model": ""} if shot_uuid == SHOTS[1]["shot_uuid"] else {}
+        pending = command(node, "analyze", shot_uuid, confirmed_paid=True, reanalyze=reanalyze, guidance=guidance, **choice)
+        assert pending["slot"]["model"] == choice.get("model", "gemini-4-carbon")
         assert pending["running"]
         async with asyncio.timeout(10):
             while node.get_parameter_value(analysis.UI)["running"]:
@@ -362,6 +366,7 @@ async def exercise(engine, phase: str, out: Path) -> None:
             assert "path" not in view["slot"] and "stamp" not in view["slot"] and view["shot_uuid"] == shot_uuid
             if index < 2:
                 assert_delivery(prompt, index)
+                assert view["slot"]["model"] == ("" if index == 1 else "gemini-4-carbon")
                 reused = command(node, "analyze", shot_uuid, confirmed_paid=True, guidance=view["slot"]["guidance"])
                 assert not reused["running"] and "재사용" in reused["status"]
                 assert_delivery(prompt, index)

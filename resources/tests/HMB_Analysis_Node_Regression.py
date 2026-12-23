@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(os.environ.get("HMB_TEST_LIBRARY_ROOT", Path(__file__).resolve().parents[2])).resolve()
 sys.path.insert(0, str(ROOT))
 
 import HMBAnalysisAgent as analysis
@@ -473,6 +473,20 @@ class AnalysisNodeRegression(unittest.TestCase):
             self.assertEqual(self.context("agent"), {})
         self.assertEqual(self.node._slots, saved)
 
+    def test_new_analysis_defaults_to_carbon_and_preserves_selected_model(self):
+        self.assertTrue(self.pick())
+        key = analysis._scope("channel", "shot-1")
+        self.assertEqual(self.node._slots[key]["model"], "gemini-4-carbon")
+        with mock.patch.object(self.node, "_start_analysis") as start:
+            self.command("analyze", confirmed_paid=True, full_video=True)
+            self.assertEqual(start.call_args.args[3]["model"], "gemini-4-carbon")
+        for model in ("gemini-4-argon", ""):
+            self.command("configure", model=model, full_video=True)
+            self.command("configure", guidance="Preserve selection", full_video=True)
+            slot = self.node._slots[key]
+            self.assertEqual(slot["model"], model)
+            self.assertEqual(analysis._normalize_slot(slot)["model"], model)
+
     def test_retired_explicit_model_restores_as_default_without_losing_result(self):
         self.assertTrue(self.pick(guidance="Saved instructions"))
         self.set_fixture_result()
@@ -735,6 +749,7 @@ class AnalysisNodeRegression(unittest.TestCase):
         from _hmb_reference_analysis import analysis_model_settings_digest
 
         self.assertTrue(self.pick(guidance="Keep this guidance"))
+        self.command("configure", model="", guidance="Keep this guidance", full_video=True)
         self.set_fixture_result()
         self.command("delivery", categories=["camera"])
         config = SimpleNamespace(model="gemini-2.5-flash", to_wire=lambda: {"model": "gemini-2.5-flash"})

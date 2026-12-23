@@ -4282,6 +4282,7 @@ const HMB_GALLERY_MARKUP = `<style>
   .hmb-video-gallery [data-gallery-viewer] [data-gallery-remove]{left:12px;color:#ffd1dc;background:#5c162b;border:1px solid #ee708b;width:36px;height:36px}
   .hmb-video-gallery [data-gallery-viewer] [data-gallery-remove] svg{display:block;pointer-events:none}
   .hmb-video-gallery [data-gallery-viewer] :is([data-gallery-star],[data-gallery-remove]):hover:not(:disabled){opacity:.94}
+  .hmb-video-gallery [data-gallery-remove]:disabled{opacity:.55;filter:grayscale(1);cursor:not-allowed}
   @container (max-height:490px){
     .hmb-video-gallery [data-gallery-board] [data-gallery-activity]{padding:5px 7px;gap:3px;justify-content:safe center}
   }
@@ -5021,7 +5022,13 @@ function hmbSeedanceGalleryWidget(container, initialProps) {
       setElementAttribute(card.button, "aria-label", card.name + (ready ? " 확대 재생" : " " + card.note.textContent));
     }
     const current = byId(activeId);
-    for (const button of removeButtons) setElementFlag(button, "disabled", !canUse(current) || pending);
+    const removeHint = current?.lut_in_use ? "Color LUT 편집에 사용 중인 영상입니다." : "목록에서 삭제 (원본 보존)";
+    for (const button of removeButtons) {
+      setElementFlag(button, "disabled", !canUse(current) || pending || current?.lut_in_use);
+      setElementAttribute(button, "title", removeHint);
+      const name = button === inlineRemove && current ? title(current) + " " : "";
+      setElementAttribute(button, "aria-label", name + (current?.lut_in_use ? "삭제 불가. " + removeHint : "목록에서 삭제"));
+    }
     surface.toggleAttribute("data-unavailable", unavailable(current));
     setElementFlag(inlineRemove, "hidden", !unavailable(current) || surface.hidden || surface.parentNode !== track);
     if (current) {
@@ -5029,7 +5036,6 @@ function hmbSeedanceGalleryWidget(container, initialProps) {
         setElementFlag(player, "hidden", true);
         setElementFlag(missing, "hidden", false);
         setElementText(missing, mediaReason(current));
-        setElementAttribute(inlineRemove, "aria-label", title(current) + " 목록에서 삭제");
       }
       setElementText(playerName, title(current));
       setElementText(playerIndex, (items.indexOf(current) + 1) + " / " + items.length);
@@ -5214,6 +5220,7 @@ function hmbSeedanceGalleryWidget(container, initialProps) {
     const owner = ownerOf(item);
     if (disposed || pending || !item || !canUse(item) || !owner.runtime() || !owner.rows.includes(item)
         || typeof owner.props().onChange !== "function") return;
+    if (action === "remove" && item.lut_in_use) return;
     const id = item.id;
     if (action === "preview_report" || action === "submit_report") {
       if (!playable(item) || !item.can_report || isReported(item)) return;
@@ -5329,7 +5336,7 @@ function hmbSeedanceGalleryWidget(container, initialProps) {
         id: raw.id, label: text(raw.label, 240) || "생성 영상", model: text(raw.model, 80),
         video_url: previous && raw.video_url === previous.video_url ? previous.video_url : hmbSeedanceGalleryUrl(raw.video_url),
         thumbnail_url: previous && raw.thumbnail_url === previous.thumbnail_url ? previous.thumbnail_url : hmbSeedanceGalleryUrl(raw.thumbnail_url, true),
-        can_report: raw.can_report === true, reported: raw.reported === true,
+        can_report: raw.can_report === true, reported: raw.reported === true, lut_in_use: raw.lut_in_use === true,
         reason: raw.reason ? galleryFailureMessage(text(raw.reason, 300), "영상 원본과 게시 상태를 확인하세요.") : "",
       };
       // Older engines sent only a reason while inspecting a saved entry.

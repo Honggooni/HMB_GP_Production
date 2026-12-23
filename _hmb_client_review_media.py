@@ -971,6 +971,38 @@ def _gallery_report_target(record):
     return task_origin(generation), generation, task_project(generation)["project_id"]
 
 
+def _lut_media_key(path):
+    from _hmb_project import relocate_production_projects_path, strip_windows_long_path_prefix
+    return os.path.normcase(os.path.normpath(strip_windows_long_path_prefix(relocate_production_projects_path(path))))
+
+
+def _lut_sources_in_flow(node):
+    """Transient references only. Never read video bytes or use a client-provided lock."""
+    from _hmb_shot_routing import _same_flow_nodes
+    flow, peers = _same_flow_nodes(node)
+    sources = {}
+    if flow:
+        for peer in peers:
+            snapshot = getattr(peer, "_hmb_lut_edit_sources", None)
+            if callable(snapshot) and not getattr(peer, "_hmb_node_deleted", False):
+                for path, stamp in snapshot():
+                    sources.setdefault(_lut_media_key(path), set()).add(stamp)
+    return sources
+
+
+def _used_in_lut(record, sources):
+    if not sources or not record:
+        return False
+    stamps = sources.get(_lut_media_key(record.get("path")))
+    if not stamps:
+        return False
+    # A restored card can still be waiting for its first local probe. Keep
+    # the matching path protected until that probe identifies the revision.
+    stamp = record.get("stamp")
+    return (not isinstance(stamp, (tuple, list)) or len(stamp) != 4
+            or f"{stamp[2]}:{stamp[3]}" in stamps)
+
+
 class LocalVideoGallery:
     """One node's retained gallery. Playback never selects an output or runs a node."""
 
@@ -998,12 +1030,15 @@ class LocalVideoGallery:
         self._shots = {}
         self._opening_thread = None
         self._opening_dirty = False
+        self._lut_in_use = frozenset()
 
     def value(self, *, default=False):
         return {"schema": "hmb-seedance-gallery-v1", "revision": self.revision,
                 "slot": self.slot, "channel": self.channel,
                 "scope": "" if default else self.scope,
-                "runtime_id": "" if default else self.runtime, "items": list(self.items.values()),
+                "runtime_id": "" if default else self.runtime,
+                "items": [{**item, "lut_in_use": True} if key in self._lut_in_use else item
+                          for key, item in self.items.items()],
                 "latest_id": self.latest_id if not default and self.latest_id in self.items else "",
                 "shots": [] if default else [shot.value() for shot in self._shots.values()],
                 "activity": dict(self.activity) if self.activity and not default else None,
@@ -1054,7 +1089,23 @@ class LocalVideoGallery:
         except (AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError):
             _LOG.debug("Local row preview deferred to gallery worker.")
 
-    def publish(self, node, *, persist=False):
+    def _refresh_lut_usage(self, node):
+        shots = tuple(self._shots.values())
+        if not self.records and not shots:
+            self._lut_in_use = frozenset()
+            return False
+        sources = _lut_sources_in_flow(node)
+        changed = False
+        for gallery in (self, *shots):
+            used = frozenset(key for key, record in gallery.records.items() if _used_in_lut(record, sources))
+            if gallery._lut_in_use != used:
+                gallery._lut_in_use = used
+                changed = True
+                if gallery is not self:
+                    gallery.revision += 1
+        return changed
+
+    def publish(self, node, *, persist=False, lut_change_only=False):
         if getattr(node, "_hmb_node_deleted", False):
             return
         if persist:
@@ -1066,6 +1117,8 @@ class LocalVideoGallery:
             if self._opening_dirty:
                 self._opening_dirty = False
                 self._prime_row_preview(node)
+        if not self._refresh_lut_usage(node) and lut_change_only:
+            return
         self.revision += 1
         state = self.value()
         node.parameter_values[VIDEO_GALLERY] = state
@@ -1485,6 +1538,10 @@ class LocalVideoGallery:
             self.requests.clear()
         self.requests.add(request)
         self.result = dict(id=key, request_id=request, status="pending", message="")
+        if action == "remove" and _used_in_lut(self.records[key], _lut_sources_in_flow(node)):
+            self.result.update(status="error", message="Color LUT 편집에 사용 중인 영상입니다.")
+            self.publish(node)
+            return
         plan, self.plan = self.plan, None
         if action == "remove":
             if self.scope and not self.records[key].get("private"):

@@ -373,6 +373,7 @@ async function assertExplicitSend(page) {
     const previous = (await commands()).length;
     await update({...state, role, slot, status:"", error:"", shot_edit_locks:[], available_roles:["before","after"]});
     assert.ok(await send.isEnabled());
+    if (!prompt) assert.equal(await page.locator(".ha-overview,.ha-field-tabs").count(), 0);
     assert.equal(await send.textContent(), prompt ? "Fromft 보내기" : "Agent 보내기");
     assert.equal(await page.locator("[data-action=analyze]").textContent(), prompt ? "Prompt 재분석" : "Agent 재분석");
     for (const width of [800, 640, 430, 300]) {
@@ -479,9 +480,16 @@ async function assertPromptProfiles(page) {
   const ordinarySlot = fixture("default", ordinary);
   const swSlot = fixture("superwings12", superWings);
   const tabs = page.locator(".ha-field-tabs [data-field-tab]");
+  const overview = page.getByRole("tab", {name:"전체", exact:true});
+  const panel = page.getByRole("tabpanel", {name:"전체", exact:true});
+  const tabLabels = catalog => ["전체", ...catalog.map(item => item.name)];
   const send = page.locator("[data-action=send]");
   const verify = async (catalog, slot) => {
-    assert.deepEqual(await tabs.allTextContents(), catalog.map(item => item.name));
+    assert.deepEqual(await tabs.allTextContents(), tabLabels(catalog));
+    await overview.click();
+    assert.deepEqual(await panel.locator("section b").allTextContents(), catalog.map(item => item.name));
+    assert.deepEqual(await panel.locator("section div").allTextContents(), catalog.map(item => slot.fields[item.key]));
+    assert.equal(await page.locator("[data-field-text]").count(),0);
     for (const {key, name, help, limit} of catalog) {
       const tab = page.getByRole("tab", {name, exact: true});
       await tab.click();
@@ -503,17 +511,34 @@ async function assertPromptProfiles(page) {
   };
   await update({...state, role:"before", slot:ordinarySlot,
     display_pages:{"shot-2":{slot:swSlot, source:state.source, categories:state.categories}}});
+  assert.equal(await overview.getAttribute("aria-selected"),"true");
   await verify(ordinary, ordinarySlot);
+  await overview.click();
   await page.locator('[data-shot="shot-2"]').click();
   const selection = await page.evaluate(() => window.commands.at(-1));
   assert.equal(selection.action, "select_shot");
-  assert.deepEqual(await tabs.allTextContents(), superWings.map(item => item.name), "Cached Shot uses its own field profile");
+  assert.deepEqual(await tabs.allTextContents(), tabLabels(superWings), "Cached Shot uses its own field profile");
+  assert.deepEqual(await panel.locator("section b").allTextContents(), superWings.map(item => item.name));
   assert.ok(await send.isDisabled());
   await update({ack:selection.id, shot_uuid:"shot-2", slot:swSlot});
   await verify(superWings, swSlot);
+  const edited = "\n<mark>VFX & literal text</mark>\n".repeat(60);
+  await page.locator("[data-field-text=VIDEO_VFX]").fill(edited);
+  await overview.click({delay:100});
+  const saved = await page.evaluate(() => window.commands.at(-1));
+  assert.deepEqual([saved.action, saved.field, saved.text],["set_field", "VIDEO_VFX", edited]);
+  await update({ack:saved.id,slot:{...swSlot,fields:{...swSlot.fields, VIDEO_VFX:edited}}});
+  await panel.waitFor();
+  assert.equal(await panel.locator("section div").last().textContent(), edited);
+  assert.equal(await panel.locator("mark,textarea").count(),0);
+  assert.ok(await panel.evaluate(el => {
+    el.scrollTop = el.scrollHeight;
+    return el.scrollTop > 0 && getComputedStyle(el).userSelect === "text" && !el.isContentEditable;
+  }),"A long overview scrolls internally and stays selectable and read-only");
   await send.click();
   const command = await page.evaluate(() => window.commands.at(-1));
   assert.equal(command.action, "send");
+  assert.ok(!("field" in command || "text" in command), "The overview never sends a synthetic Prompt field");
   assert.ok(!("prompt_profile" in command), "Project-specific display wording never changes the delivery contract");
   assert.equal(command.shot_uuid, "shot-2");
   await update({ack:command.id});
@@ -522,7 +547,7 @@ async function assertPromptProfiles(page) {
   await update({slot:ordinarySlot});
   await page.mouse.up();
   assert.equal(await page.evaluate(() => window.commands.at(-1).id), command.id, "A profile change cancels a press in progress");
-  assert.deepEqual(await tabs.allTextContents(), ordinary.map(item => item.name));
+  assert.deepEqual(await tabs.allTextContents(), tabLabels(ordinary));
 }
 
 let browser;
@@ -580,6 +605,14 @@ try {
   const modelPicker = page.locator("[data-model]");
   const modelLabels = ["Gemini 4 Carbon", "Gemini 4 Argon", "Gemini 4 Neon", "Gemini 4 Hydrogen"];
   assert.deepEqual(await modelPicker.locator("option").allTextContents(), ["None", ...modelLabels]);
+  assert.equal(await modelPicker.inputValue(), "gemini-4-carbon", "A new slot starts on Carbon");
+  for (const model of ["gemini-4-hydrogen", "", "gemini-4-carbon"]) {
+    await page.evaluate(model => {
+      window.state = {...window.state, slot:{...window.state.slot, model}};
+      window.controller.update(window.props());
+    }, model);
+    assert.equal(await modelPicker.inputValue(), model, "Honor a saved analysis model or explicit Agent follower");
+  }
   await modelPicker.selectOption("gemini-4-argon");
   await page.evaluate(() => {
     window.state = {...window.state, default_model: "Claude Sonnet 5.5"};
@@ -771,7 +804,7 @@ try {
     if (kind === "image") {
       await assertStableShell(page, "Shot click, queued save and acknowledgement");
       assert.equal(await page.locator("[data-guidance]").inputValue(), "", "Guidance does not leak into another Shot");
-      assert.equal(await modelPicker.inputValue(), "", "Model draft does not leak into another Shot");
+      assert.equal(await modelPicker.inputValue(), "gemini-4-carbon", "A fresh Shot uses Carbon without another Shot's model draft");
     }
     await assertCategoryRow(page, Object.values(categories));
     for (const category of Object.keys(categories)) {
@@ -1005,14 +1038,19 @@ try {
     const matchingBoxes = await page.locator(".ha-field-tabs [data-field-tab]").evaluateAll(tabs => {
       const boxes = tabs.map(tab => tab.getBoundingClientRect());
       const content = tabs[0].closest(".ha-content");
-      return tabs.length === 5 && content.scrollWidth <= content.clientWidth + 1 &&
+      return tabs.length === 6 && content.scrollWidth <= content.clientWidth + 1 &&
+        boxes[1].left - boxes[0].right > boxes[2].left - boxes[1].right + 4 &&
         tabs.every(tab => tab.scrollWidth <= tab.clientWidth + 1 && tab.scrollHeight <= tab.clientHeight + 1) &&
         boxes.every(box => ["width", "height", "top"].every(edge => Math.abs(box[edge] - boxes[0][edge]) <= 1));
     });
-    assert.equal(matchingBoxes, true, `Five result tabs keep equal boxes in one row at ${width}px`);
+    assert.equal(matchingBoxes, true, `The overview and five field tabs share one row with a distinct gap at ${width}px`);
   }
   await page.locator("#widget").evaluate(element => { element.style.width = "800px"; });
   assert.equal(await page.locator("[data-results-only],[data-result-text]").count(), 0);
+  assert.equal(await page.getByRole("tab",{name:"전체",exact:true}).getAttribute("aria-selected"),"true");
+  assert.deepEqual(await page.locator(".ha-overview section div").allTextContents(),
+    ["Generated look", "", "", "\n[Dialogue] Keep exact!", ""]);
+  await page.locator("[data-field-tab=PROJECT_STYLE_LOOK]").click();
   const promptEditor = page.locator("[data-field-text]");
   assert.equal(await promptEditor.inputValue(), "Generated look");
   await promptEditor.fill("Reviewed look");

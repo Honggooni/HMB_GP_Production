@@ -727,6 +727,21 @@ def _cut_selection(state, raw):
     return result
 
 
+def _edited_sources(state):
+    """Only validated timeline references, never the selected preview or the whole gallery."""
+    timeline, gallery = state.get("timeline"), state.get("gallery")
+    if not isinstance(timeline, list) or not isinstance(gallery, list):
+        return
+    ids = {cut["id"] for cut in timeline if isinstance(cut, dict) and isinstance(cut.get("id"), str)}
+    for row in gallery:
+        if not isinstance(row, dict) or not isinstance(row.get("id"), str) or row["id"] not in ids:
+            continue
+        path, stamp = row.get("path"), row.get("stamp")
+        if (isinstance(path, str) and isinstance(stamp, str) and Path(path).is_absolute()
+                and _digest([str(Path(path)).casefold(), stamp]) == row["id"]):
+            yield path, stamp
+
+
 def _cut_name(value):
     if not value:
         return ""
@@ -853,6 +868,8 @@ class HMBColorLUTLibrary(DataNode):
         self._episodes_checked = 0.0
         self._episodes_status = ""
         self._hmb_node_deleted = False
+        self._edit_source_key = None
+        self._edit_sources = frozenset()
         self._hmb_initial_shot_autoclaim_pending = True
         self._hmb_initial_shot_preferred_uuid = ""
         self._seen_commands: list[str] = []
@@ -923,10 +940,43 @@ class HMBColorLUTLibrary(DataNode):
                     claimed.add(row["shot_uuid"])
         return claimed
 
+    def _hmb_lut_edit_sources(self):
+        # Gallery callbacks may run on another worker. Never acquire another
+        # node's lock or expose the mutable timeline across threads.
+        return self._edit_sources
+
+    def _update_edit_sources(self):
+        state = self._hmb_color_lut_state
+        current = _selection_key(state)
+        key = (self._cut_context, current, frozenset(c["id"] for c in state.get("timeline", ())))
+        if key == self._edit_source_key:
+            return
+        # A different Shot or Only timeline still owns its original media.
+        # Never count the active Shot's saved copy after its last cut is removed.
+        used = set(_edited_sources(state))
+        for selection, saved in state["shot_states"].items():
+            if selection != current and isinstance(saved, dict):
+                used.update(_edited_sources(saved))
+        self._edit_source_key = key
+        self._edit_sources = frozenset(used)
+
+    def _notify_edit_sources(self):
+        from _hmb_shot_routing import _same_flow_nodes
+        _, peers = _same_flow_nodes(self)
+        for peer in peers:
+            gallery = getattr(peer, "_hmb_video_gallery", None)
+            if gallery is not None and not getattr(peer, "_hmb_node_deleted", False):
+                try:
+                    gallery.publish(peer, lut_change_only=True)
+                except Exception:
+                    LOGGER.debug("Generator gallery refresh deferred", exc_info=True)
+
     def _publish(self) -> None:
         if self._hmb_node_deleted:
             return
         with self._lock:
+            previous = self._edit_sources
+            self._update_edit_sources()
             self._syncing = True
             try:
                 state = copy.deepcopy(self._hmb_color_lut_state)
@@ -971,6 +1021,8 @@ class HMBColorLUTLibrary(DataNode):
                     publisher(UI, state)
             finally:
                 self._syncing = False
+        if self._edit_sources != previous:
+            self._notify_edit_sources()
 
     def _upload_state_stamp(self, state: Mapping[str, Any]) -> str:
         """Small local invalidation key; no graph/network/hash work on a UI edit."""
@@ -3075,6 +3127,8 @@ class HMBColorLUTLibrary(DataNode):
                 self._hmb_color_lut_state["preset_id"] = _profile_id(value.get("preset_id"))
             self._hmb_color_lut_state["revision"] = revision if initial_setup else max(revision, self._hmb_color_lut_state["revision"]) + 1
             self._remember_selection()
+            if initial_setup:
+                self._update_edit_sources()
             if initial and not initial_setup and not shot.get("shot_uuid") and self._hmb_color_lut_state["source"].get("path"):
                 self._queue_source(self._hmb_color_lut_state["source"])
         if initial_setup:
@@ -4125,6 +4179,8 @@ class HMBColorLUTLibrary(DataNode):
                 self._queue_source(state["source"])
             if self._hydrated and state.get("manual_group_id"):
                 self._schedule_episodes()
+        if not self._hmb_node_deleted and self._edit_sources:
+            self._notify_edit_sources()
 
     @hmb_binding_mutation
     def set_parameter_value(self, name: str, value: Any, *args: Any, **kwargs: Any) -> Any:
@@ -4212,6 +4268,9 @@ class HMBColorLUTLibrary(DataNode):
             self._source_token += 1
             self._cancel.set()
             self._web_upload_wake.set()
+        if self._edit_sources:
+            self._edit_sources = frozenset()
+            self._notify_edit_sources()
         try:
             from _hmb_shot_routing import prepare_node_deletion, release_node_lifecycle, schedule_post_deletion_reconcile
             prepare_node_deletion(self)

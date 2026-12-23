@@ -110,7 +110,9 @@ try {
   const timeline = () => page.evaluate(() => window.last.timeline);
   const count = () => el(".ct-item").count();
   const undo = () => page.keyboard.press("Control+z");
+  const markedSources = () => el(".ct-source:has(.ct-used:visible)").evaluateAll(cards=>cards.map(c=>c.dataset.source));
   assert.equal(await el(".ct-source").count(), 8);
+  assert.deepEqual(await markedSources(),["clip0","clip1","clip2","clip3"],"Restore usage from the saved edit");
   const labels = await el(".ct-source").evaluateAll(buttons => buttons.map(button => ({
     name:window.last.gallery.find(source => source.id===button.dataset.source)?.name,
     title:button.title, label:button.getAttribute("aria-label"),
@@ -213,6 +215,15 @@ try {
         && css["border"+side+"Color"] === css.borderTopColor && css["padding"+side] === "0px")
         && css.boxShadow === "none";
     });
+    const checks = sources.every((b,i) => {
+      const mark=b.querySelector(".ct-used"), rect=mark.getBoundingClientRect(), box=boxes[i];
+      if (i>=4) return !rect.width && !rect.height;
+      const style=getComputedStyle(mark);
+      return rect.width>=15 && rect.height>=15 && box.right-rect.right>=4 && box.bottom-rect.bottom>=4 &&
+        rect.left>box.left && rect.top>box.top && rect.left+rect.width/2>box.left+box.width/2 &&
+        rect.top+rect.height/2>box.top+box.height/2 && style.pointerEvents==="none" &&
+        style.color==="rgb(35, 189, 255)" && b.getAttribute("aria-label").includes("타임라인 사용 중");
+    });
     const thumbs = sources.every((b,i) => {
       const canvas = b.querySelector("canvas").getBoundingClientRect(), box = boxes[i];
       return canvas.width > box.width*.7 && canvas.height > 0 && canvas.left >= box.left-1 &&
@@ -225,7 +236,7 @@ try {
     const screen=bounds(".cl-screen"), preview=bounds(".cl-preview"), uploader=bounds(".cl-side");
     const scrub=bounds(".ct-scrub");
     return {visible:full.length, first:boxes.indexOf(full[0]), gap:scroll.getBoundingClientRect().top-strip.bottom,
-      thumbs, evenFrames, stripHeight:strip.height, offset:gallery.scrollLeft, max:gallery.scrollWidth-gallery.clientWidth,
+      thumbs, checks, evenFrames, stripHeight:strip.height, offset:gallery.scrollLeft, max:gallery.scrollWidth-gallery.clientWidth,
       range:scroll.valueAsNumber, rangeMax:Number(scroll.max), step:Number(scroll.step),
       previewShare:preview.width/(preview.width+uploader.width), sideBySide:preview.right<=uploader.left+1,
       overlay:!!root.querySelector(".cl-screen .ct-scrub") && !bounds("[data-seek]").width
@@ -249,6 +260,7 @@ try {
     assert.ok(info.gap > 0, "The scrollbar has its own row");
     assert.ok(info.padding, "Top and bottom outlines have breathing room at " + width);
     assert.ok(info.evenFrames, "Each thumbnail must have one continuous, uniform frame at " + width);
+    assert.ok(info.checks, "Blue checks must fit inside the bottom-right corners at " + width);
     assert.ok(info.controls, "Load and refresh split the card height 2:1 at " + width);
     assert.equal(info.loadLines, 1, "The entire load label must fit on one line");
     assert.ok(info.fits, "Load and refresh labels must not be cropped at " + width);
@@ -444,7 +456,9 @@ try {
   await page.evaluate(()=>window.endTrimCheck());
   await el(".ct-delete").nth(1).click();
   assert.equal(await count(), 3);
+  assert.deepEqual(await markedSources(),["clip0","clip2","clip3"]);
   await undo();
+  assert.deepEqual(await markedSources(),["clip0","clip1","clip2","clip3"]);
   assert.deepEqual(await timeline(), initial);
   await el(".ct-clip").nth(0).dragTo(el(".ct-item").nth(2));
   assert.deepEqual((await timeline()).map(c=>c.id), ["clip1","clip2","clip0","clip3"]);
@@ -587,6 +601,7 @@ try {
   assert.ok(!await isPlaying());
   await page.keyboard.press("ArrowUp");
   const selectedFrames = await frameStyles();
+  assert.deepEqual(await markedSources(),["clip0","clip1","clip2","clip3"],"Auditioning an unused source does not mark it");
   assert.ok(!idleFrames[6].selected && selectedFrames[6].selected);
   assert.equal(selectedFrames.filter(s=>s.selected).length,1);
   assert.equal(await el(".ct-selected,.ct-marker,.ct-clip[aria-pressed=true]").count(),0);
@@ -721,6 +736,7 @@ try {
   assert.equal(await el('.ct-source[data-source="clip0"]').count(),0);
   assert.equal(await el('.ct-source[data-source="clip1"]').count(),1);
   assert.equal(await el('.ct-source[data-source="added"]').count(),1);
+  assert.deepEqual(await markedSources(),["clip1","clip2","clip3"],"A refreshed card sharing a path but not a source ID stays unmarked");
   assert.deepEqual(await timeline(),beforeRefresh);
   assert.equal(await count(),beforeRefresh.length);
   assert.equal(await el(".ct-clip").nth(2).getAttribute("aria-pressed"),"true");
@@ -759,9 +775,16 @@ try {
   }
   await page.evaluate(() => window.echo({gallery:window.savedSources, revision:window.last.revision+1}));
   await el(".ct-source").nth(1).click();
+  assert.deepEqual(await markedSources(),[]);
   await el("button.ct-drop").click();
   assert.deepEqual((await timeline()).map(c=>c.id),["clip1"]);
+  assert.deepEqual(await markedSources(),["clip1"]);
+  await el(".ct-source").nth(1).dblclick();
+  assert.equal(await count(),2);
+  await el(".ct-delete").last().click();
+  assert.deepEqual(await markedSources(),["clip1"],"Retain the mark until the last use is removed");
   await el(".ct-delete").click();
+  assert.deepEqual(await markedSources(),[]);
   assert.ok(await el("button.ct-drop").isEnabled());
   // Each source is quantized separately to at least one output frame.
   await page.evaluate(()=>window.echo({gallery:window.savedSources.map((s,i)=>i===1?{...s,fps:60,frames:120}:s),
@@ -920,6 +943,7 @@ try {
   assert.deepEqual(arrival,{probing:true,appended:true,ready:true,sameClip:true});
   assert.deepEqual(await timeline(),editedDuringGeneration);
   assert.equal(await el(".ct-source").count(),3);
+  assert.deepEqual(await markedSources(),["clip0","clip1"],"Appending a new take must preserve existing checks");
   await el(".ct-source").last().click();
   assert.ok(await isPlaying());
   // Observe the first decoded frame sent to the cut monitor, including a
@@ -982,7 +1006,7 @@ try {
     wheelPixels:partial.offset-1, dragPixels:released.offset, previewShare:layout.previewShare, fineTrim:true, decodedEdges:true,
     reviewLoop:true, redo:true, mixedFPS:true, exclusiveSelection:true, fullSourcePlayback:true, clickRestart:true,
     emptyPanels:3, resizeCases:sizes.length, zoom:0.72, ripple:true, undo:true, audio:true,
-    duplicateClips:true, playbackBoundary:true, split:true, grade:true, lock:true, cleanup:true,
+    duplicateClips:true, usageChecks:true, playbackBoundary:true, split:true, grade:true, lock:true, cleanup:true,
     editDuringGeneration:true, nativeLock:true, exportLock:true, activityStages:6, activityControls:true,
     refreshGallery:true, retainedPlayhead:true, unavailableSource:true, backgroundArrival:true,
     monitorClick:true, centeredToggle:true, comparisonDrag:true, decodedCutStarts:true, cutStartPixels:sequence.pixels, startup}));

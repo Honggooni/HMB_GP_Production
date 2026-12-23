@@ -2272,11 +2272,14 @@ function hmbMountCutEditor(root, options) {
 .hmb-color-lut .ct-gallery-wrap{display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:calc(var(--ct-tile) + 2 * var(--ct-pad)) 14px;gap:2px}
 .hmb-color-lut .ct-gallery{min-width:0;display:flex;gap:var(--ct-gap);padding-block:var(--ct-pad);overflow-x:auto;overflow-y:hidden;overscroll-behavior-x:contain;scrollbar-width:none;overflow-anchor:none}
 .hmb-color-lut .ct-gallery::-webkit-scrollbar{display:none}
-.hmb-color-lut [data-cut-gallery] button.ct-source{flex:0 0 calc((100% - 6 * var(--ct-gap)) / 7);min-width:0;height:100%;display:block;overflow:hidden;border:var(--ct-inset) solid var(--ct-color);border-radius:7px;box-shadow:none;padding:0;background:var(--cl-bg);touch-action:none;user-select:none;cursor:grab}
+.hmb-color-lut [data-cut-gallery] button.ct-source{position:relative;flex:0 0 calc((100% - 6 * var(--ct-gap)) / 7);min-width:0;height:100%;display:block;overflow:hidden;border:var(--ct-inset) solid var(--ct-color);border-radius:7px;box-shadow:none;padding:0;background:var(--cl-bg);touch-action:none;user-select:none;cursor:grab}
 .hmb-color-lut [data-cut-gallery] button.ct-source[aria-pressed=true]{border-color:var(--ct-color);background:var(--cl-bg)}
 .hmb-color-lut [data-cut-gallery] button.ct-source:focus-visible{outline:2px solid #fff;outline-offset:calc(-1 * var(--ct-inset) - 3px)}
 .hmb-color-lut [data-cut-gallery] .ct-source canvas,.hmb-color-lut [data-cut-timeline] canvas{position:static;object-fit:contain;display:block;width:100%;height:100%;min-width:0;max-height:52px;pointer-events:none}
 .hmb-color-lut [data-cut-gallery] .ct-source canvas{max-height:none;border-radius:4px;background:#050811}
+.hmb-color-lut .ct-source .ct-used{display:none;position:absolute;right:5px;bottom:5px;width:clamp(15px,2cqw,26px);height:auto;pointer-events:none;border-radius:50%;background:#03142bdf;color:#23bdff;box-shadow:0 1px 4px #0008}
+.hmb-color-lut .ct-source[data-cut-used] .ct-used{display:block}
+.hmb-color-lut .ct-used path{filter:drop-shadow(0 0 2px #008aff)}
 .hmb-color-lut [data-cut-gallery] .ct-source:not([aria-pressed=true]) canvas,
 .hmb-color-lut .ct-item:not(.ct-selected) .ct-film canvas{filter:brightness(.6) saturate(.8)}
 .hmb-color-lut .ct-caption b,.hmb-color-lut .ct-playing{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -3094,6 +3097,7 @@ function hmbMountCutEditor(root, options) {
       el.dataset.source=s.id;el.style.setProperty("--ct-color",accent(s));
       if (appendFrom) el.setAttribute("aria-pressed","false");
       const image=thumb(320);el.append(image);
+      el.insertAdjacentHTML("beforeend",'<svg class="ct-used" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.4" stroke-linejoin="round" stroke-linecap="round"><path d="M5 12l4.5 4.5L19 7"/></svg>');
       el.ondblclick=()=>add(s.id,clips.length?index:-1);
       el.onkeydown=e=>{if(e.shiftKey&&e.key==="Enter"){e.preventDefault();add(s.id,clips.length?index:-1);}};
       drag(el,null,s.id);gallery.append(el);poster(image,s,1);
@@ -3226,6 +3230,13 @@ function hmbMountCutEditor(root, options) {
     });
   }
   function renderRail() {
+    // Usage follows the full edit, independently of the preview selection.
+    const used=new Set(clips.map(c=>c.id));
+    for(const card of gallery.querySelectorAll(".ct-source")){
+      const active=used.has(card.dataset.source);
+      card.toggleAttribute("data-cut-used",active);
+      card.setAttribute("aria-label",active ? card.title+" · 타임라인 사용 중" : card.title);
+    }
     const prior=rail.scrollLeft; rail.replaceChildren();
     if(!clips.length) {
       const available=sources.has(picked) && !sources.get(picked).timeline_only;

@@ -167,6 +167,72 @@ class ColorLUTCutNode(unittest.TestCase):
         self.assertEqual([r["path"] for r in self.state["gallery"]], [str(self.first), str(self.second)])
         self.assertEqual(self.state["timeline"][0]["e"], 24)
 
+    def test_lut_edits_publish_generator_protection_until_last_reference(self):
+        import _hmb_client_review_media as media
+
+        generator = target.DataNode(name="Fixture Generator")
+        register_fixture_node(self.engine, self.flow, generator)
+        published = self.enterContext(mock.patch.object(generator, "publish_update_to_parameter"))
+        gallery = generator._hmb_video_gallery = media.LocalVideoGallery()
+        self.addCleanup(gallery.close)
+        other = self.directory / "elsewhere" / self.first.name
+        other.parent.mkdir()
+        other.write_bytes(self.first.read_bytes())
+        os.utime(other, ns=(self.first.stat().st_atime_ns, self.first.stat().st_mtime_ns))
+        self.assertEqual(target._cut_stamp(other), target._cut_stamp(self.first))
+        for key, path in (("a", self.first), ("b", self.second), ("c", other), ("d", self.first)):
+            stamp = media._gallery_stamp(path)
+            if key == "d":
+                stamp[-1] -= 1000  # A different generation at the exact same path.
+            gallery._add(key * 32, dict(path=str(path), stamp=stamp, model="Seedance 2.6"))
+        gallery.publish(generator, persist=True)
+        history = copy.deepcopy(generator.parameter_values[media.VIDEO_HISTORY])
+
+        def marked(*keys):
+            # Read the actual parameter update. Never refresh the gallery from the test.
+            projection = generator.parameter_values[media.VIDEO_GALLERY]
+            self.assertEqual(published.call_args.args, (media.VIDEO_GALLERY, projection))
+            self.assertEqual([r["id"] for r in projection["items"] if r.get("lut_in_use")],
+                             [key * 32 for key in keys])
+            self.assertEqual(generator.parameter_values[media.VIDEO_HISTORY], history)
+
+        self.browse(self.first, self.second)
+        marked("a")
+        first = self.state["timeline"][0]
+        second = {**first, "id": self.state["gallery"][1]["id"]}
+        self.edit([second, {**second, "b": 5}])
+        marked("b")
+        updates = published.call_count
+        self.edit([second])
+        marked("b")
+        self.assertEqual(published.call_count, updates, "Repeated cuts must not force redundant repaints")
+        self.edit([])
+        marked()
+
+        # Switching from Only to Binding retains the inactive timeline. Removing
+        # the last active cut must release just that card, including after reopen.
+        self.edit([first])
+        shot = dict(channel_uuid="channel", shot_uuid="shot", number=1, name="Shot 1")
+        self.send(dict(shot=shot, revision=self.state["revision"] + 1))
+        self.send(dict(shot, path=str(self.second), completed=True, generation_id="g2", result_revision=1),
+                  parameter=target.SOURCE)
+        marked("a", "b")
+        previous = copy.deepcopy(self.state["timeline"])
+        self.edit([])
+        marked("a")
+        saved = json.loads(json.dumps(self.node.get_parameter_value(target.UI)))
+        saved["shot_states"][target._selection_key(saved)]["timeline"] = previous
+        self.close(self.node)
+        marked()
+        self.node = self.register("Restored Color LUT")
+        self.send(saved, initial=True)
+        marked()
+        self.node._hmb_post_hydration_state_restore()
+        self.wait(self.node)
+        marked("a")
+        self.close(self.node)
+        marked()
+
     def test_new_bound_mov_preserves_edited_preview_until_source_replaced(self):
         shot = dict(channel_uuid="channel", shot_uuid="shot", number=1, name="Shot 1")
         self.send(dict(shot=shot, revision=1))

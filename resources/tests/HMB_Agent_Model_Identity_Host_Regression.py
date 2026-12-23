@@ -19,7 +19,7 @@ import tempfile
 from types import SimpleNamespace
 from unittest import mock
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(os.environ.get("HMB_TEST_LIBRARY_ROOT", Path(__file__).resolve().parents[2])).resolve()
 sys.path.insert(0, str(ROOT))
 sys.dont_write_bytecode = True
 os.environ.setdefault("HMB_GRIPTAPE_STANDARD_LIBRARY_PATH", str(
@@ -97,8 +97,11 @@ def exercise(engine, folder):
         check(node.get_parameter_value("model") in node._model_access.model_choices, "new Agent retains native supported default")
         check(list(node._model_access.model_choices) == list(MODEL_CHOICES), "Agent uses the complete SDK model order")
         check(native.DEFAULT_MODEL == "claude-haiku-5-5", "matches Standard 0.94 Agent default")
-        check(node.get_parameter_value("model") == (node._model_access.pick_permitted_default() or native.DEFAULT_MODEL),
-              "new Agent respects the permitted default")
+        preferred = "claude-sonnet-5-5"
+        check(node.get_parameter_value("model_provider") == "griptape_cloud"
+              and node.get_parameter_value("model") == preferred
+              and node.get_parameter_by_name("model").default_value == preferred,
+              "new HMB Agent selects Claude Sonnet 5.5")
         for model in MODEL_CHOICES:
             config = node._resolve_model_config(model, "griptape_cloud")
             check(config.model == model and media.driver_accepts_images(AgentState(model=config))
@@ -155,6 +158,20 @@ def exercise(engine, folder):
             set_value(reopened, name, value)
         reopened.after_deserialize()
         check(selection(reopened) == saved_values, "new node replay and after_deserialize preserve selection")
+
+        fresh = create("Fresh Shot Agent")
+        for shot in ("shot-1", "shot-2"):
+            fresh._hmb_restore_native_slot("fresh-channel", shot)
+            check(fresh.get_parameter_value("model") == preferred, "fresh shot inherits Sonnet 5.5 " + shot)
+        with mock.patch.object(type(node._model_access), "_cached_denial",
+                               new=lambda self, value: object() if value == preferred else None):
+            restricted = create("Restricted Agent")
+            check(restricted.get_parameter_value("model") == restricted._model_access.pick_permitted_default()
+                  != preferred, "denied Sonnet 5.5 uses native permitted fallback")
+        with mock.patch.object(native, "MODEL_CHOICES", [model for model in MODEL_CHOICES if model != preferred]):
+            missing = create("Reduced Catalog Agent")
+            check(missing.get_parameter_value("model") == native.DEFAULT_MODEL,
+                  "unlisted Sonnet 5.5 keeps the Standard model")
 
         # Slot switches call the native setter directly; cover that separate
         # restore route with five distinct original model strings.

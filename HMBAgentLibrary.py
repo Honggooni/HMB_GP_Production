@@ -81,6 +81,7 @@ _AGENT_WIDGET_PARAMETER = "HMB_AGENT_UI"
 _AGENT_WIDGET_HEIGHT = 64
 _AGENT_INITIAL_NODE_WIDTH = 720
 _AGENT_INITIAL_NODE_HEIGHT = 1100
+_AGENT_DEFAULT_CLOUD_MODEL = "claude-sonnet-5-5"
 _AGENT_SHOT_CONTEXT_SCHEMA = "hmb-agent-shot-context"
 _AGENT_SHOT_CONTEXT_VERSION = 1
 _AGENT_STATE_WARNING_NAME = "HMB_AGENT_STATE_DISPLAY_WARNING"
@@ -2399,11 +2400,19 @@ class HMBAgentLibrary(_BaseAgent):
         self._hmb_mirror.hydrating = value
 
     def add_parameter(self, parameter):
-        """Preserve native parameters; only normalize generated Behavior labels.
+        """Seed the new HMB model and normalize generated Behavior labels.
 
         Some Griptape restores reject spaces in dynamically generated ParameterList
         child names. This changes the internal key only and keeps the visible label.
         """
+        # Set the creation default before native ModelAccessComponent checks
+        # permissions. It can still pick a permitted fallback. Saved values and
+        # per-Shot settings are restored later and never pass through this gate.
+        if getattr(parameter, "name", "") == "model" and not getattr(self, "_hmb_model_identity_ready", True):
+            from _hmb_native_agent.agents.agent import MODEL_CHOICES
+
+            if _AGENT_DEFAULT_CLOUD_MODEL in MODEL_CHOICES:
+                parameter.default_value = _AGENT_DEFAULT_CLOUD_MODEL
         try:
             original = getattr(parameter, "name", "")
             if isinstance(original, str) and original.startswith("Behavior "):
