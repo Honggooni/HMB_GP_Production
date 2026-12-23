@@ -628,10 +628,11 @@ async def exercise(engine, patches):
     assert type(native) is native_cls
     assert list(agent._model_access.model_choices) == list(native._model_access.model_choices)
     assert agent.get_parameter_value("model_provider") == native.get_parameter_value("model_provider")
-    for instance, agent_cls in ((agent, pinned), (native, native_cls)):
-        expected = sys.modules[agent_cls.__module__].DEFAULT_MODEL
-        selected = instance.get_parameter_value("model")
-        assert selected == expected, (agent_cls.__module__, selected, expected)
+    # HMB seeds its own parameter while leaving both Standard implementations intact.
+    stock_default = sys.modules[native_cls.__module__].DEFAULT_MODEL
+    assert sys.modules[pinned.__module__].DEFAULT_MODEL == stock_default
+    assert native.get_parameter_value("model") == stock_default
+    assert agent.get_parameter_value("model") == "claude-sonnet-5-5"
     generator = nodes["HMBSeedanceGeneration"]
     edge = {"source_node_name": native.name, "source_parameter_name": "output",
             "target_node_name": generator.name, "target_parameter_name": "prompt"}
@@ -648,7 +649,8 @@ async def exercise(engine, patches):
                       "same_names_isolated": True, "offline_draft_final_posts": 1, "offline_bound_shot_posts": 1,
                       "native_model_choices": list(native._model_access.model_choices),
                       "native_model_provider": native.get_parameter_value("model_provider"),
-                      "native_model": native.get_parameter_value("model"), "external_calls": 0}))
+                      "native_model": native.get_parameter_value("model"),
+                      "hmb_model": agent.get_parameter_value("model"), "external_calls": 0}))
 
 
 def main():
