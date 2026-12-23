@@ -66,6 +66,7 @@ try {
     const m = await import("/widget.js");
     const gallery = Array.from({length:8}, (_,i) => ({
       id:"clip"+i, path:"C:/test/"+i+".mp4", url:location.origin+"/external/"+i+".mp4",
+      removable:i===1 || i===4 ? true : i===2 ? "true" : undefined,
       name:"e202s00"+i+"c001__.mp4", fps:24, duration:2, frames:48, model:"Seedance"
     }));
     window.last = m.hmbColorLUTState({
@@ -111,7 +112,10 @@ try {
   const count = () => el(".ct-item").count();
   const undo = () => page.keyboard.press("Control+z");
   const markedSources = () => el(".ct-source:has(.ct-used:visible)").evaluateAll(cards=>cards.map(c=>c.dataset.source));
+  const removeSource = id => el(`button.ct-remove-source[data-remove-source="${id}"]`);
+  const removableIds = () => el(".ct-remove-source").evaluateAll(buttons=>buttons.map(b=>b.dataset.removeSource));
   assert.equal(await el(".ct-source").count(), 8);
+  assert.deepEqual(await removableIds(),["clip1","clip4"],"Only manual imports with explicit permission have a removal button");
   assert.deepEqual(await markedSources(),["clip0","clip1","clip2","clip3"],"Restore usage from the saved edit");
   const labels = await el(".ct-source").evaluateAll(buttons => buttons.map(button => ({
     name:window.last.gallery.find(source => source.id===button.dataset.source)?.name,
@@ -224,6 +228,20 @@ try {
         rect.top+rect.height/2>box.top+box.height/2 && style.pointerEvents==="none" &&
         style.color==="rgb(35, 189, 255)" && b.getAttribute("aria-label").includes("타임라인 사용 중");
     });
+    const scale=strip.width/gallery.offsetWidth;
+    const removeFits = [...gallery.querySelectorAll(".ct-remove-source")].every(button=>{
+      const card=button.closest(".ct-source-card")?.querySelector(".ct-source");
+      if (!card || card.dataset.source!==button.dataset.removeSource || card.contains(button)) return false;
+      const rect=button.getBoundingClientRect(), box=card.getBoundingClientRect();
+      const badge=card.querySelector(".ct-used").getBoundingClientRect();
+      const glyph=button.querySelector("svg path")?.getBoundingClientRect();
+      const top=rect.top-box.top, right=box.right-rect.right;
+      return glyph?.width>0 && glyph.height>0 && glyph.width<rect.width && glyph.height<rect.height &&
+        Math.abs(glyph.x+glyph.width/2-rect.x-rect.width/2)<.5 && Math.abs(glyph.y+glyph.height/2-rect.y-rect.height/2)<.5 &&
+        Math.abs(top-right)<.5 && rect.width>=14*scale && rect.height>=14*scale && Math.min(top,right)>=3*scale-.1 &&
+        rect.left>=box.left+3*scale-.1 && rect.bottom<=box.bottom-3*scale+.1 && rect.left+rect.width/2>box.left+box.width/2 &&
+        rect.top+rect.height/2<box.top+box.height/2 && (!badge.height || rect.bottom<badge.top);
+    });
     const thumbs = sources.every((b,i) => {
       const canvas = b.querySelector("canvas").getBoundingClientRect(), box = boxes[i];
       return canvas.width > box.width*.7 && canvas.height > 0 && canvas.left >= box.left-1 &&
@@ -236,7 +254,7 @@ try {
     const screen=bounds(".cl-screen"), preview=bounds(".cl-preview"), uploader=bounds(".cl-side");
     const scrub=bounds(".ct-scrub");
     return {visible:full.length, first:boxes.indexOf(full[0]), gap:scroll.getBoundingClientRect().top-strip.bottom,
-      thumbs, checks, evenFrames, stripHeight:strip.height, offset:gallery.scrollLeft, max:gallery.scrollWidth-gallery.clientWidth,
+      thumbs, checks, removeFits, evenFrames, stripHeight:strip.height, offset:gallery.scrollLeft, max:gallery.scrollWidth-gallery.clientWidth,
       range:scroll.valueAsNumber, rangeMax:Number(scroll.max), step:Number(scroll.step),
       previewShare:preview.width/(preview.width+uploader.width), sideBySide:preview.right<=uploader.left+1,
       overlay:!!root.querySelector(".cl-screen .ct-scrub") && !bounds("[data-seek]").width
@@ -261,6 +279,7 @@ try {
     assert.ok(info.padding, "Top and bottom outlines have breathing room at " + width);
     assert.ok(info.evenFrames, "Each thumbnail must have one continuous, uniform frame at " + width);
     assert.ok(info.checks, "Blue checks must fit inside the bottom-right corners at " + width);
+    assert.ok(info.removeFits, "Centered × buttons stay in the upper right, clear of borders and usage marks at " + width);
     assert.ok(info.controls, "Load and refresh split the card height 2:1 at " + width);
     assert.equal(info.loadLines, 1, "The entire load label must fit on one line");
     assert.ok(info.fits, "Load and refresh labels must not be cropped at " + width);
@@ -271,6 +290,7 @@ try {
     await el("#holder").evaluate((r,[w,h]) => { r.style.width=w+"px"; r.style.height=h+"px"; }, [width,height]);
     const info = await fit();
     assert.equal(info.visible, 7);
+    assert.ok(info.removeFits, "The removal glyph and corner margins stay centered at " + width);
     assert.ok(info.overlay, "Playback scrubber overlays the bottom of the cut screen");
     assert.ok(Math.abs(info.ratio-16/9)<0.01, "Cut screen must retain the media aspect ratio");
     if (info.overflow) clipped.push({width,height,overflow:info.overflow,split:info.previewShare});
@@ -331,6 +351,7 @@ try {
 
   // Canvas zoom must not affect edit distances or cause a jump on pointerup.
   await el("#holder").evaluate(r => {r.style.transformOrigin="top left"; r.style.transform="scale(0.72)";});
+  assert.ok((await fit()).removeFits,"The × stays centered on a zoomed Flow canvas");
   async function trim(selector, dx) {
     const box = await el(selector).nth(1).boundingBox();
     const x = box.x + box.width/2, y = box.y + box.height/2;
@@ -710,6 +731,7 @@ try {
   assert.ok(await el(".ct-delete").first().isDisabled());
   assert.ok(await el(".ct-load").isDisabled());
   assert.ok(await el(".ct-refresh").isDisabled());
+  assert.ok(await removeSource("clip4").isDisabled());
   await page.evaluate(() => window.echo({status:{phase:"idle"}, gallery:window.last.gallery.slice(0,7), revision:window.last.revision+1}));
   const exact = await fit();
   assert.equal(exact.visible, 7);
@@ -737,6 +759,7 @@ try {
   assert.equal(await el('.ct-source[data-source="clip1"]').count(),1);
   assert.equal(await el('.ct-source[data-source="added"]').count(),1);
   assert.deepEqual(await markedSources(),["clip1","clip2","clip3"],"A refreshed card sharing a path but not a source ID stays unmarked");
+  assert.deepEqual(await removableIds(),["clip1","clip4"]);
   assert.deepEqual(await timeline(),beforeRefresh);
   assert.equal(await count(),beforeRefresh.length);
   assert.equal(await el(".ct-clip").nth(2).getAttribute("aria-pressed"),"true");
@@ -747,6 +770,7 @@ try {
   await page.evaluate(() => window.echo({gallery:window.previousGallery.map(row=>({...row,timeline_only:true})),
     revision:window.last.revision+1}));
   assert.equal(await el(".ct-source").count(),0);
+  assert.deepEqual(await removableIds(),[],"Timeline-only sources have no gallery actions");
   assert.ok(await el(".ct-none").isVisible());
   assert.equal(await count(),beforeRefresh.length);
   await page.evaluate(() => window.echo({gallery:[...window.last.gallery,{...window.previousGallery[0],id:"appended"}],
@@ -776,15 +800,19 @@ try {
   await page.evaluate(() => window.echo({gallery:window.savedSources, revision:window.last.revision+1}));
   await el(".ct-source").nth(1).click();
   assert.deepEqual(await markedSources(),[]);
+  assert.ok(await removeSource("clip1").isEnabled());
   await el("button.ct-drop").click();
   assert.deepEqual((await timeline()).map(c=>c.id),["clip1"]);
   assert.deepEqual(await markedSources(),["clip1"]);
+  assert.ok(await removeSource("clip1").isDisabled());
   await el(".ct-source").nth(1).dblclick();
   assert.equal(await count(),2);
   await el(".ct-delete").last().click();
   assert.deepEqual(await markedSources(),["clip1"],"Retain the mark until the last use is removed");
+  assert.ok(await removeSource("clip1").isDisabled());
   await el(".ct-delete").click();
   assert.deepEqual(await markedSources(),[]);
+  assert.ok(await removeSource("clip1").isEnabled(),"Release the source only after its last clip is removed");
   assert.ok(await el("button.ct-drop").isEnabled());
   // Each source is quantized separately to at least one output frame.
   await page.evaluate(()=>window.echo({gallery:window.savedSources.map((s,i)=>i===1?{...s,fps:60,frames:120}:s),
@@ -800,16 +828,67 @@ try {
   assert.deepEqual(await page.evaluate(() => window.commands.map(c=>[c.action,c.gallery===true])),
     [["refresh_cut_gallery",false],["browse_video",true]]);
 
+  const binding = {channel_uuid:"cut-channel",shot_uuid:"cut-shot"};
+  const catalog = {schema:"hmb-shot-routing-catalog",version:1,publisher_instance_uuid:"cut-publisher",
+    channel_uuid:binding.channel_uuid,generation:1,metadata_sha256:"a".repeat(64),
+    shots:[{shot_uuid:binding.shot_uuid,number:1,name:"e202s001c001",revision:1}]};
+  // A manual import can be removed independently of its neighbouring Generator
+  // takes. Never infer permission from the model, mode, URL or file name.
+  for (const shot of [{shot_uuid:"",channel_uuid:""},binding]) {
+    await page.evaluate(({shot,catalog})=>{
+      const gallery=window.savedSources.map(s=>({...s,shot_uuid:shot.shot_uuid}));
+      const revision=Math.max(window.last.revision,window.commands.at(-1)?.state.revision||0)+1;
+      window.commands.length=0;
+      window.echo({revision,shot,shot_catalog:catalog,source:{...gallery[0],...shot},gallery,
+        timeline:[{id:"clip1",b:3,e:19}]});
+    },{shot,catalog});
+    assert.equal(await el("[data-shot-selector]").inputValue(),shot.shot_uuid?"__hmb_binding__":"__hmb_only__");
+    assert.deepEqual(await removableIds(),["clip1","clip4"]);
+    assert.deepEqual(await markedSources(),["clip1"]);
+    const inUse=removeSource("clip1"), free=removeSource("clip4");
+    assert.ok(await inUse.isDisabled());
+    assert.match(await inUse.getAttribute("title"),/타임라인/);
+    assert.ok(await free.isEnabled());
+    assert.ok(await free.getAttribute("aria-label"));
+    await inUse.dispatchEvent("click");
+    await free.dragTo(el(".ct-item").first());
+    assert.equal(await count(),1,"The × is not a drag handle for inserting a clip");
+    assert.deepEqual(await page.evaluate(()=>window.commands),[]);
+    const revision=await page.evaluate(()=>window.last.revision);
+    // Simulate a pending slider change immediately before the real click.
+    await free.evaluate(button=>button.addEventListener("click",()=>{
+      const slider=document.querySelector("[data-adjust=contrast]");
+      slider.value="1"; slider.dispatchEvent(new Event("input",{bubbles:true}));
+    },{once:true,capture:true}));
+    await free.click();
+    const requests=await page.evaluate(()=>window.commands);
+    assert.deepEqual(requests.map(c=>[c.action,c.source_id,c.state.shot.shot_uuid]),
+      [["remove_cut_source","clip4",shot.shot_uuid]]);
+    const request=requests[0];
+    assert.ok(request.state.revision>revision);
+    assert.deepEqual(request.state.timeline.map(c=>[c.id,c.b,c.e,c.g.contrast]),[["clip1",3,19,.25]]);
+    assert.ok(!await isPlaying(),"Clicking × must not audition the source");
+    assert.equal(await el(".ct-source[aria-pressed=true]").count(),0);
+    await free.dispatchEvent("dblclick");
+    assert.equal(await count(),1,"Double-clicking × must not add a cut");
+    await page.evaluate(()=>{
+      const {source_id,state}=window.commands[0];
+      window.echo({...state,revision:state.revision+1,gallery:state.gallery.filter(row=>row.id!==source_id)});
+    });
+    assert.equal(await el('.ct-source[data-source="clip4"]').count(),0);
+    assert.equal(await el(".ct-source").count(),4);
+    assert.deepEqual(await removableIds(),["clip1"]);
+    assert.deepEqual(await markedSources(),["clip1"]);
+    assert.deepEqual(await timeline(),request.state.timeline);
+    assert.ok(!await isPlaying());
+  }
+
   // A Generator can start on the bound Shot while the editor is already playing.
   // Its lock arrives independently of the LUT revision and the LUT's own work.
-  const binding = {channel_uuid:"cut-channel",shot_uuid:"cut-shot"};
   await page.evaluate(shot => {
     const gallery = window.savedSources.slice(0,2).map(source=>({...source,shot_uuid:shot.shot_uuid}));
     window.commands.length=0;
     window.echo({revision:window.last.revision+1,shot,project_id:"cut-project",
-      shot_catalog:{schema:"hmb-shot-routing-catalog",version:1,publisher_instance_uuid:"cut-publisher",
-        channel_uuid:shot.channel_uuid,generation:1,metadata_sha256:"a".repeat(64),
-        shots:[{shot_uuid:shot.shot_uuid,number:1,name:"e202s001c001",revision:1}]},
       source:{...gallery[0],...shot},gallery,timeline:[{id:gallery[0].id,b:1,e:48}]});
     document.querySelector(".ct-clip").click();
     window.echo({shot_edit_locks:[shot]});
@@ -1008,7 +1087,7 @@ try {
     emptyPanels:3, resizeCases:sizes.length, zoom:0.72, ripple:true, undo:true, audio:true,
     duplicateClips:true, usageChecks:true, playbackBoundary:true, split:true, grade:true, lock:true, cleanup:true,
     editDuringGeneration:true, nativeLock:true, exportLock:true, activityStages:6, activityControls:true,
-    refreshGallery:true, retainedPlayhead:true, unavailableSource:true, backgroundArrival:true,
+    refreshGallery:true, manualRemoval:["Only","Binding"], centeredRemove:true, retainedPlayhead:true, unavailableSource:true, backgroundArrival:true,
     monitorClick:true, centeredToggle:true, comparisonDrag:true, decodedCutStarts:true, cutStartPixels:sequence.pixels, startup}));
 } finally {
   await browser.close();

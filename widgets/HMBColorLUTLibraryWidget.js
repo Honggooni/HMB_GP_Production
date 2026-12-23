@@ -121,7 +121,7 @@ export function hmbColorLUTState(input = {}) {
     upload_episodes: Array.isArray(s.upload_episodes) ? s.upload_episodes.filter(e => typeof e === "string" && /^e[0-9]{3}$/.test(e)) : [],
     gallery: (Array.isArray(s.gallery) ? s.gallery : []).filter(row => row && row.id && row.path).map(row => ({
       id: clean(row.id,128), path: clean(row.path), name: clean(row.name,256), url: clean(row.url), model: clean(row.model,64),
-      timeline_only: row.timeline_only === true,
+      timeline_only: row.timeline_only === true, removable: row.removable === true,
       fps: finite(row.fps,24), frames: finite(row.frames), duration: finite(row.duration),
       shot_uuid: clean(row.shot_uuid,128), shot_name: clean(row.shot_name,128), peaks: Array.isArray(row.peaks) ? row.peaks : [],
     })),
@@ -260,7 +260,7 @@ export function hmbColorLUTFallbackBudget() {
   };
 }
 export function hmbColorLUTCommand(action, state, id = `cl-${Date.now()}-${Math.random().toString(36).slice(2)}`) {
-  if (!["browse_video", "export", "export_upload", "cancel", "save_profile", "delete_profile", "upload_web", "select_upload_group", "select_upload_project", "refresh_upload_projects", "select_upload_episode", "refresh_upload_episodes", "refresh_cut_jobs", "refresh_cut_gallery"].includes(action)) throw new Error("Unsupported Color LUT action.");
+  if (!["browse_video", "export", "export_upload", "cancel", "save_profile", "delete_profile", "upload_web", "select_upload_group", "select_upload_project", "refresh_upload_projects", "select_upload_episode", "refresh_upload_episodes", "refresh_cut_jobs", "refresh_cut_gallery", "remove_cut_source"].includes(action)) throw new Error("Unsupported Color LUT action.");
   const captured = hmbColorLUTState(state);
   if (action === "delete_profile") {
     if (!hmbColorLUTCanDeleteProfile(captured)) throw new Error("Select a saved personal preset before deleting.");
@@ -858,7 +858,7 @@ function hmbNativeUiImplementation(container, props = {}) {
     q("[data-source-revision]").textContent = `${state.source.revision ? `r${state.source.revision} · ` : ""}${state.shot.shot_uuid ? t.bound : t.unbound}`;
     q('[data-action="browse_video"]').hidden = Boolean(state.shot.shot_uuid);
     if (editor) {
-      editor.sync(state, editBusy() || !!latestProps.disabled);
+      editor.sync(state, editBusy() || !!latestProps.disabled, busy || !!pendingShot);
       if (!tab) setTab("color");
       const btn=q("[data-cut-copy]");
       syncCutSelection();
@@ -990,7 +990,8 @@ function hmbNativeUiImplementation(container, props = {}) {
       if (typeof latestProps.onCommand === "function") result = latestProps.onCommand(JSON.stringify(request));
       else if (typeof latestProps.onChange === "function") result = latestProps.onChange({ ...captured, [HMB_COLOR_LUT_COMMAND_FIELD]: request });
       else throw new Error(textFor(state).transportError);
-      if (current()) { if (!quiet) say(textFor(state).pending); sync(); }
+      // A list-only removal can be acknowledged with an idle, empty status.
+      if (current()) { if (!quiet && action !== "remove_cut_source") say(textFor(state).pending); sync(); }
       Promise.resolve(result).catch(failed);
     } catch (error) { failed(error); }
   };
@@ -1260,6 +1261,16 @@ function hmbNativeUiImplementation(container, props = {}) {
     editor=hmbMountCutEditor(root,{
       getState:()=>state,browse:()=>command("browse_video",{gallery:true}),
       refresh:()=>{if(!pendingEdit || publish())command("refresh_cut_gallery");},say,
+      removeSource:id=>{
+        const allowed=()=>!disposed && !pendingShot && !latestProps.disabled && !outputBusy() && !pickerDispose &&
+          state.gallery.some(row=>row.id===id && row.removable && !row.timeline_only) && !state.timeline.some(c=>c.id===id);
+        const key=cacheKey();
+        if(!allowed() || (pendingEdit && !publish()))return;
+        // A synchronous onChange can replace the current shot or lock the LUT.
+        if(key!==cacheKey() || !allowed())return;
+        say("");
+        command("remove_cut_source",{source_id:id});
+      },
       getView:()=>({mode,wipe}),pauseSource:pause,canDraw,showPlayback,
       onSelection:syncCutSelection,
       onGrade:g=>{
@@ -2272,7 +2283,13 @@ function hmbMountCutEditor(root, options) {
 .hmb-color-lut .ct-gallery-wrap{display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:calc(var(--ct-tile) + 2 * var(--ct-pad)) 14px;gap:2px}
 .hmb-color-lut .ct-gallery{min-width:0;display:flex;gap:var(--ct-gap);padding-block:var(--ct-pad);overflow-x:auto;overflow-y:hidden;overscroll-behavior-x:contain;scrollbar-width:none;overflow-anchor:none}
 .hmb-color-lut .ct-gallery::-webkit-scrollbar{display:none}
-.hmb-color-lut [data-cut-gallery] button.ct-source{position:relative;flex:0 0 calc((100% - 6 * var(--ct-gap)) / 7);min-width:0;height:100%;display:block;overflow:hidden;border:var(--ct-inset) solid var(--ct-color);border-radius:7px;box-shadow:none;padding:0;background:var(--cl-bg);touch-action:none;user-select:none;cursor:grab}
+.hmb-color-lut [data-cut-gallery] .ct-source-card{position:relative;flex:0 0 calc((100% - 6 * var(--ct-gap)) / 7);min-width:0;height:100%}
+.hmb-color-lut [data-cut-gallery] button.ct-source{position:relative;width:100%;min-width:0;height:100%;display:block;overflow:hidden;border:var(--ct-inset) solid var(--ct-color);border-radius:7px;box-shadow:none;padding:0;background:var(--cl-bg);touch-action:none;user-select:none;cursor:grab}
+.hmb-color-lut [data-cut-gallery] button.ct-remove-source{position:absolute;top:7px;right:7px;display:grid;place-items:center;width:clamp(20px,2cqw,26px);height:clamp(20px,2cqw,26px);min-width:0;min-height:0;padding:0;border:1px solid #ff92a6;border-radius:6px;background:#780d24ed;color:#fff;box-shadow:0 1px 4px #0008;touch-action:manipulation;cursor:pointer}
+.hmb-color-lut [data-cut-gallery] button.ct-remove-source svg{display:block;width:14px;height:14px;pointer-events:none}
+.hmb-color-lut [data-cut-gallery] button.ct-remove-source:enabled:hover{background:#d11237}
+.hmb-color-lut [data-cut-gallery] button.ct-remove-source:focus-visible{outline:2px solid #fff;outline-offset:1px}
+.hmb-color-lut [data-cut-gallery] button.ct-remove-source:disabled{opacity:.68;cursor:not-allowed}
 .hmb-color-lut [data-cut-gallery] button.ct-source[aria-pressed=true]{border-color:var(--ct-color);background:var(--cl-bg)}
 .hmb-color-lut [data-cut-gallery] button.ct-source:focus-visible{outline:2px solid #fff;outline-offset:calc(-1 * var(--ct-inset) - 3px)}
 .hmb-color-lut [data-cut-gallery] .ct-source canvas,.hmb-color-lut [data-cut-timeline] canvas{position:static;object-fit:contain;display:block;width:100%;height:100%;min-width:0;max-height:52px;pointer-events:none}
@@ -2413,7 +2430,7 @@ function hmbMountCutEditor(root, options) {
   const length = clip => clip.e - clip.b + 1;
   const stepWidth = 1.25;
   let sources = new Map(), clips = [], history = [], index = 0, frame = 1, picked = "", audition = false;
-  let scope = "", galleryKey = "", editKey = "", locked = true, disposed = false, interaction = null;
+  let scope = "", galleryKey = "", editKey = "", locked = true, removeBusy = true, disposed = false, interaction = null;
   let trimSide = "", trimOrigin = 0, review = null;
   const current = () => clips[index];
   const source = clip => sources.get(clip?.id);
@@ -2958,7 +2975,7 @@ function hmbMountCutEditor(root, options) {
   }
   const marker=node("i","ct-marker");
   function decorate(follow=false){
-    for (const el of gallery.children) {
+    for (const el of gallery.querySelectorAll(".ct-source")) {
       const on=(audition || !clips.length) && el.dataset.source===picked;
       el.setAttribute("aria-pressed",String(on));
     }
@@ -3080,6 +3097,32 @@ function hmbMountCutEditor(root, options) {
       };
     });
   }
+  function removalButton(s){
+    const remove=button("ct-remove-source","","",e=>{
+      e.preventDefault();e.stopPropagation();
+      if(e.detail>1 || disposed || locked || removeBusy || interaction || !gallery.contains(remove) ||
+         sources.get(s.id)!==s || clips.some(c=>c.id===s.id))return;
+      options.removeSource(s.id);
+    });
+    remove.dataset.removeSource=s.id;
+    remove.innerHTML='<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M3 3L13 13M13 3L3 13"/></svg>';
+    remove.onpointerdown=remove.onmousedown=remove.ondblclick=remove.onkeyup=e=>e.stopPropagation();
+    remove.onkeydown=e=>{
+      e.stopPropagation();
+      if((e.repeat && (e.key==="Enter" || e.key===" ")) || ["Backspace","Delete"].includes(e.key))e.preventDefault();
+    };
+    return remove;
+  }
+  function syncRemovalButtons(){
+    for(const remove of gallery.querySelectorAll(".ct-remove-source")){
+      const card=remove.previousElementSibling, used=card.hasAttribute("data-cut-used");
+      remove.disabled=used || locked || removeBusy;
+      const hint=used?"타임라인 사용 중 · 이 영상을 사용한 컷을 모두 제거한 뒤 목록에서 삭제할 수 있습니다.":
+        remove.disabled?"현재 목록에서 삭제할 수 없습니다.":"갤러리 목록에서 삭제 · 원본 파일 유지";
+      remove.title=card.title+" · "+hint;
+      remove.setAttribute("aria-label",remove.title);
+    }
+  }
   function galleryUI(appendFrom=0){
     stopWheel();
     const prior=gallery.scrollLeft;
@@ -3100,7 +3143,10 @@ function hmbMountCutEditor(root, options) {
       el.insertAdjacentHTML("beforeend",'<svg class="ct-used" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.4" stroke-linejoin="round" stroke-linecap="round"><path d="M5 12l4.5 4.5L19 7"/></svg>');
       el.ondblclick=()=>add(s.id,clips.length?index:-1);
       el.onkeydown=e=>{if(e.shiftKey&&e.key==="Enter"){e.preventDefault();add(s.id,clips.length?index:-1);}};
-      drag(el,null,s.id);gallery.append(el);poster(image,s,1);
+      const card=node("div","ct-source-card");
+      card.append(el);
+      if(s.removable===true)card.append(removalButton(s));
+      drag(el,null,s.id);gallery.append(card);poster(image,s,1);
     }
     if (gallery.querySelector(".ct-source")) gallery.querySelector(".ct-none")?.remove();
     else if (!gallery.children.length) {
@@ -3237,6 +3283,7 @@ function hmbMountCutEditor(root, options) {
       card.toggleAttribute("data-cut-used",active);
       card.setAttribute("aria-label",active ? card.title+" · 타임라인 사용 중" : card.title);
     }
+    syncRemovalButtons();
     const prior=rail.scrollLeft; rail.replaceChildren();
     if(!clips.length) {
       const available=sources.has(picked) && !sources.get(picked).timeline_only;
@@ -3405,19 +3452,37 @@ function hmbMountCutEditor(root, options) {
     }
     if (!updates.size || JSON.stringify(previous) !== nextGallery) return false;
     for (const [id,url] of updates) sources.get(id).url = url;
-    for (const card of gallery.children) {
+    for (const card of gallery.querySelectorAll(".ct-source")) {
       const id = card.dataset.source;
       if (updates.has(id)) poster(card.querySelector("canvas"),sources.get(id),1);
     }
     return true;
   }
-  function sync(state,disabled=false){
+  // Wait for the host's revised gallery. Removing unrelated cards must not
+  // detach the current player or interrupt a trim, an audition or a cut.
+  function pruneBackgroundSources(rows,nextGallery){
+    if(!rows.some(row=>!row.timeline_only) || rows.length>=sources.size || interaction)return false;
+    const ids=new Set(rows.map(row=>row.id));
+    if(!ids.has(picked) || clips.some(c=>!ids.has(c.id)))return false;
+    const previous=JSON.parse(galleryKey);
+    if(previous.length!==sources.size || JSON.stringify(previous.filter(row=>ids.has(row.id)))!==nextGallery)return false;
+    stopWheel();
+    for(const card of gallery.querySelectorAll(".ct-source")){
+      if(!ids.has(card.dataset.source))card.parentElement.remove();
+    }
+    for(const id of sources.keys())if(!ids.has(id))sources.delete(id);
+    scrollState();
+    return true;
+  }
+  function sync(state,disabled=false,removalBlocked=false){
     if (disposed)return;
     const rows=state.gallery||[], edits=normalizedClips(state.timeline||[]);
     const nextScope=JSON.stringify([state.project_id,state.shot?.channel_uuid,state.shot?.shot_uuid]);
     const nextGallery=JSON.stringify(rows), nextEdit=JSON.stringify(edits);
     const changed=scope!==nextScope;
-    if (!changed && nextGallery!==galleryKey && editKey===nextEdit && updateBackgroundPreviews(rows,nextGallery)) {
+    const background=!changed && nextGallery!==galleryKey && editKey===nextEdit && clips.length===edits.length;
+    const pruned=background && pruneBackgroundSources(rows,nextGallery);
+    if (pruned || (background && updateBackgroundPreviews(rows,nextGallery))) {
       galleryKey=nextGallery;
     }
     const refresh=changed||nextGallery!==galleryKey;
@@ -3448,14 +3513,18 @@ function hmbMountCutEditor(root, options) {
     const invalid=edits.some(invalidClip);
     const readOnly=disabled||invalid;
     const lockChanged=locked!==readOnly;
+    const removeBusyChanged=removeBusy!==removalBlocked;
+    removeBusy=removalBlocked;
     locked=readOnly;load.disabled=refreshButton.disabled=disabled;
-    if(adopt){
-      // A catalog-only refresh must not rewind an edit or make Undo depend
-      // on a source that no longer exists in this workspace.
-      const sameEdit=!changed && !invalid && editKey===nextEdit && clips.length===edits.length;
-      stop();editTime=-Infinity;
+    // A catalog-only refresh must not rewind an edit or make Undo depend
+    // on a source that no longer exists in this workspace.
+    const sameEdit=!changed && !invalid && editKey===nextEdit && clips.length===edits.length;
+    if(adopt||pruned){
       history=sameEdit ? history.filter(snapshot=>!snapshot.clips.some(invalidClip)) : [];
       if(!sameEdit||redoStack.some(entry=>entry.clips.some(invalidClip)))redoStack.length=0;
+    }
+    if(adopt){
+      stop();editTime=-Infinity;
       audition=Boolean(sameEdit && audition && sources.has(picked) && !sources.get(picked).timeline_only);
       if (audition) auditionFrame=clamp(auditionFrame,1,sources.get(picked).frames);
       clips=invalid ? [] : copy(edits);editKey=nextEdit;
@@ -3467,7 +3536,7 @@ function hmbMountCutEditor(root, options) {
     if (adopt||lockChanged){
       if(locked)stop();
       renderRail();decorate();previewFrame();
-    }
+    }else if(appendFrom||removeBusyChanged) syncRemovalButtons();
     // The host synchronizes its controls immediately after this method.
     restoreSelectedGrade(state);
   }

@@ -679,6 +679,28 @@ def _cut_update(state, entry, *, primary=False):
                                   "g": normalize_settings(state["settings"]), "mute": False}]
 
 
+def _cut_from_generator(row):
+    # Before origin flags, an imported file had no Shot owner or Generator model.
+    return row.get("from_generator", bool(row.get("shot_uuid")) or row.get("model") not in ("", "Local", None))
+
+
+def _cut_removable(state, row):
+    if row.get("timeline_only"):
+        return False
+    if not state["shot"].get("shot_uuid"):
+        return True
+    return row["id"] != state.get("cut_primary") and not _cut_from_generator(row)
+
+
+def _cut_ui_state(state):
+    # A reopened Binding can have imported rows before any primary is available.
+    # Derive ownership on the first paint too, ignoring any saved UI flags.
+    view = copy.deepcopy(state)
+    for row in view.get("gallery", ()):
+        row["removable"] = _cut_removable(view, row)
+    return view
+
+
 def _cut_sync_gallery(state, scanned, retained, replaced):
     """Reconcile only the generator scopes actually read. Edits own their old clip IDs."""
     if not scanned:
@@ -689,10 +711,7 @@ def _cut_sync_gallery(state, scanned, retained, replaced):
     kept = []
     for row in state.get("gallery", []):
         uid = row.get("shot_uuid", "")
-        # Older saves have no origin flag. Manual gallery imports have
-        # neither a shot owner nor a Generator model.
-        generated = row.get("from_generator", bool(uid) or row.get("model") not in ("", "Local", None))
-        if generated and uid in scanned and row["id"] not in retained:
+        if _cut_from_generator(row) and uid in scanned and row["id"] not in retained:
             if row["id"] not in cuts:
                 changed = True
                 continue
@@ -979,7 +998,7 @@ class HMBColorLUTLibrary(DataNode):
             self._update_edit_sources()
             self._syncing = True
             try:
-                state = copy.deepcopy(self._hmb_color_lut_state)
+                state = _cut_ui_state(self._hmb_color_lut_state)
                 state["web_upload"] = self._upload_projection()
                 # A chained export changes the result stamp before upload eligibility
                 # is refreshed. Progress belongs to this operation, not that receipt.
@@ -2675,14 +2694,17 @@ class HMBColorLUTLibrary(DataNode):
 
     def _cut_save(self):
         state = self._hmb_color_lut_state
-        return copy.deepcopy({k:state[k] for k in ("gallery","timeline","cut_primary","cut_render") if k in state})
+        return copy.deepcopy({k:state[k] for k in ("gallery","timeline","cut_primary","cut_render","cut_excluded") if k in state})
 
     def _cut_restore(self, saved):
         state = self._hmb_color_lut_state
-        for k in ("gallery", "timeline", "cut_primary", "cut_render"):
+        for k in ("gallery", "timeline", "cut_primary", "cut_render", "cut_excluded"):
             state.pop(k, None)
         self._cut_refresh_id = uuid.uuid4().hex
         self._cut_context += 1
+        excluded = saved.get("cut_excluded")
+        if not state["shot"].get("shot_uuid") and isinstance(excluded, list):
+            state["cut_excluded"] = [key for key in excluded if isinstance(key, str) and re.fullmatch("[0-9a-f]{64}", key)]
         spec = saved.get("cut_render")
         gallery = saved.get("gallery", [])
         if not isinstance(gallery, list) or (not gallery and not (isinstance(spec, dict) and spec.get("scope") == "source")):
@@ -2725,6 +2747,66 @@ class HMBColorLUTLibrary(DataNode):
             for key in ("gallery", "timeline", "cut_primary", "cut_render"):
                 state.pop(key, None)
             LOGGER.warning("Invalid saved cut list, restoring the active source only")
+
+    def _remove_cut_source(self, source_id, authored):
+        """Forget one gallery entry in this selection. Never modify a file or Generator history."""
+        state = self._hmb_color_lut_state
+        if (not isinstance(authored, Mapping) or _selection_key(authored) != _selection_key(state)
+                or type(authored.get("revision")) is not int or authored["revision"] < state["revision"]
+                or any(worker and worker.is_alive() for worker in (self._worker, self._web_upload_worker))
+                or state["status"].get("phase") == "probing"):
+            self._publish()
+            return
+        gallery = state.get("gallery", [])
+        row = next((item for item in gallery if item["id"] == source_id), None)
+        if (not row or not _cut_removable(state, row)
+                or any(c["id"] == source_id for c in state.get("timeline", ()))):
+            self._publish()
+            return
+        # A compact widget sends [] even when a bound Shot is still waiting
+        # for the first result to seed its timeline.
+        unseeded = "timeline" not in state and not authored.get("timeline")
+        if not self._capture_picker_edits(authored):
+            return
+        if unseeded:
+            state.pop("timeline", None)
+        if any(c["id"] == source_id for c in state.get("timeline", ())):
+            # A cut may have been inserted immediately before the click.
+            self._remember_selection()
+            self._publish()
+            return
+        self._cut_refresh_id = uuid.uuid4().hex  # An older scan must not put this card back.
+        gallery.remove(row)
+        state["revision"] += 1
+        if not state["shot"].get("shot_uuid"):
+            # Only may also discover the same file in a Generator gallery.
+            # Hide this exact file revision locally until an explicit import.
+            state.setdefault("cut_excluded", []).append(source_id)
+        if state.get("cut_primary") == source_id:
+            state.pop("cut_primary", None)
+            state.pop("cut_render", None)
+            state["result"] = {}
+            self._restoring_source = {}
+            self._routed_shot_source = {}
+            _set_parameter_silently(self, SOURCE, {})
+            remaining = next((item for item in gallery if not item.get("timeline_only")), None)
+            if remaining:
+                # Keep the existing edit, including an explicitly empty timeline.
+                self._queue_source({"path": remaining["path"]}, expected_cut_id=remaining["id"])
+            else:
+                self._source_token += 1
+                self._pending_source_key = self._source_pending = None
+                self._web_upload_wake.set()
+                if getattr(self, "_mov_preview_cancel", None) is not None:
+                    self._mov_preview_cancel.set()
+                state["source"] = {}
+                state["status"] = {"phase": "idle", "message": "", "progress": 0}
+                if not state.get("timeline"):
+                    state.pop("timeline", None)
+                self._publish_result_url()
+        self._release_unused_mov_previews()
+        self._remember_selection()
+        self._publish()
 
     def _cut_candidates(self, *, scanned=None):
         """Only retained, visible cards from generators in this open flow."""
@@ -2836,6 +2918,7 @@ class HMBColorLUTLibrary(DataNode):
                 return
             ticket = self._cut_refresh_id = uuid.uuid4().hex
             existing = {row["path"].casefold():row for row in state.get("gallery",[])}
+            excluded = set(state.get("cut_excluded", ()))
             refresh = not requested and not automatic
             def current():
                 return (not self._hmb_node_deleted and ticket == self._cut_refresh_id and key == _selection_key(state)
@@ -2860,6 +2943,8 @@ class HMBColorLUTLibrary(DataNode):
             added = failed = 0
             pending = []
             def include(record):
+                if requested and record["id"] in state.get("cut_excluded", ()):
+                    state["cut_excluded"].remove(record["id"])
                 if not state["source"].get("path") and not state["shot"].get("shot_uuid") and not self._pending_source_key:
                     self._queue_source({"path":record["path"]})
                 _cut_update(state, record)
@@ -2881,6 +2966,8 @@ class HMBColorLUTLibrary(DataNode):
                     info = probe_source(p)
                     media = Path(info["path"])
                     record = _cut_entry({**info,"url":_media_url(media)},shot,model)
+                    if origin != "import" and record["id"] in excluded:
+                        continue
                     if previous and previous["id"] != record["id"]:
                         replaced.add(path_key)
                         if origin == "restore":
@@ -2968,7 +3055,7 @@ class HMBColorLUTLibrary(DataNode):
     def _remember_selection(self) -> None:
         self._hmb_color_lut_state["shot_states"][_selection_key(self._hmb_color_lut_state)] = copy.deepcopy({
             key: self._hmb_color_lut_state[key] for key in ("settings", "audio_mix", "output", "source", "result", "preset_name", "preset_id")})
-        if "gallery" in self._hmb_color_lut_state:
+        if "gallery" in self._hmb_color_lut_state or "cut_excluded" in self._hmb_color_lut_state:
             self._hmb_color_lut_state["shot_states"][_selection_key(self._hmb_color_lut_state)].update(self._cut_save())
         while len(self._hmb_color_lut_state["shot_states"]) > 128:
             del self._hmb_color_lut_state["shot_states"][next(iter(self._hmb_color_lut_state["shot_states"]))]
@@ -3024,6 +3111,11 @@ class HMBColorLUTLibrary(DataNode):
         command = None if initial_setup else value.get("__hmb_color_lut_command__")
         with self._lock:
             if self._hmb_node_deleted:
+                return
+            if isinstance(command, Mapping) and command.get("action") == "remove_cut_source":
+                # Embedded widget commands must not switch Shots or replace the
+                # authoritative timeline before the deletion guard has run.
+                self._command(command)
                 return
             # A serialized backend state contains shot_states; a live widget
             # edit deliberately does not. Never hydrate read-only source data
@@ -3162,7 +3254,7 @@ class HMBColorLUTLibrary(DataNode):
         for url in self._mov_preview_dirs.keys() - live:
             self._mov_preview_dirs.pop(url).cleanup()
 
-    def _queue_source(self, snapshot: Any) -> None:
+    def _queue_source(self, snapshot: Any, *, expected_cut_id: str = "") -> None:
         if not isinstance(snapshot, Mapping) or not snapshot:
             return
         snap = copy.deepcopy(snapshot)
@@ -3194,7 +3286,7 @@ class HMBColorLUTLibrary(DataNode):
             self._restoring_source = {}
             self._hmb_color_lut_state["source"] = {}
             self._hmb_color_lut_state["status"] = {"phase": "probing", "message": "", "progress": 0}
-            self._source_pending = (token, snap, path, queue_warnings)
+            self._source_pending = (token, snap, path, queue_warnings, expected_cut_id)
             try:
                 self._publish()
             except Exception as exc:
@@ -3209,8 +3301,10 @@ class HMBColorLUTLibrary(DataNode):
                     if pending is None or self._hmb_node_deleted:
                         self._source_worker = None
                         return
-                token, snap, path, warnings = pending
+                token, snap, path, warnings, expected_id = pending
                 try:
+                    if expected_id:
+                        _cut_verify_sources([{"path": path, "id": expected_id}])
                     try:
                         info = probe_source(path)
                     except UnsupportedGrade as exc:
@@ -3400,6 +3494,9 @@ class HMBColorLUTLibrary(DataNode):
                 return
             if action == "cancel":
                 self._cancel.set()
+                return
+            if action == "remove_cut_source":
+                self._remove_cut_source(value.get("source_id"), value.get("state"))
                 return
             if action=="refresh_cut_jobs":
                 self._cut_read_jobs()
@@ -4206,7 +4303,7 @@ class HMBColorLUTLibrary(DataNode):
                 self._apply_ui(value, initial_setup=True)
                 # Mirror only the normalized private state. Foreign source or
                 # stale project fields must not remain visible in native UI.
-                super().set_parameter_value(name, copy.deepcopy(self._hmb_color_lut_state), *args, **kwargs)
+                super().set_parameter_value(name, _cut_ui_state(self._hmb_color_lut_state), *args, **kwargs)
         if saved and not self._hmb_node_deleted:
             try:
                 from _hmb_shot_routing import schedule_post_hydration_reconcile

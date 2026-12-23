@@ -167,6 +167,165 @@ class ColorLUTCutNode(unittest.TestCase):
         self.assertEqual([r["path"] for r in self.state["gallery"]], [str(self.first), str(self.second)])
         self.assertEqual(self.state["timeline"][0]["e"], 24)
 
+    @property
+    def projected_gallery(self):
+        return self.node.get_parameter_value(target.UI).get("gallery", [])
+
+    def reopen_gallery(self):
+        saved = json.loads(json.dumps(self.node.get_parameter_value(target.UI)))
+        self.close(self.node)
+        self.node = self.register("Reopened LUT " + uuid.uuid4().hex[:8])
+        self.send(saved, initial=True)
+        self.node._hmb_post_hydration_state_restore()
+        self.wait(self.node)
+
+    def remove_embedded(self, source_id, **changes):
+        authored = copy.deepcopy(self.state)
+        authored.pop("shot_states")
+        authored["revision"] += 1
+        authored.update(changes)
+        command = dict(id=uuid.uuid4().hex, action="remove_cut_source", source_id=source_id, state=authored)
+        self.send(dict(authored, __hmb_color_lut_command__=command))
+
+    def test_remove_cut_source_only_promotes_survivor_without_reseeding_edits(self):
+        third = self.directory / "third.mp4"
+        third.write_bytes(self.first.read_bytes())
+        originals = {path: path.read_bytes() for path in (self.first, self.second, third)}
+        self.browse(*originals)
+        first, second, last = [row["id"] for row in self.projected_gallery]
+        seed = copy.deepcopy(self.state["timeline"][0])
+        self.assertEqual(seed["id"], first)
+        self.remove_embedded(first, timeline=[])  # A stale widget must not clear the active cut.
+        self.assertEqual(self.state["timeline"], [seed])
+        self.assertEqual([r["id"] for r in self.projected_gallery], [first, second, last])
+
+        self.edit([{**seed, "id": second, "b": 3, "e": 17, "mute": True}])
+        edited = copy.deepcopy(self.state["timeline"])
+        self.assertIs(self.projected_gallery[0].get("removable"), True)
+        self.command("remove_cut_source", source_id=first)
+        self.assertEqual(self.state["cut_primary"], second)
+        self.assertEqual(self.state["source"]["path"], str(self.second))
+        self.assertEqual(self.state["timeline"], edited)
+        self.command("refresh_cut_gallery")
+        self.reopen_gallery()
+        self.assertEqual([r["id"] for r in self.projected_gallery], [second, last])
+        self.assertEqual(self.state["timeline"], edited)
+        self.assertEqual(self.state["source"]["path"], str(self.second))
+        self.edit([])
+        self.command("remove_cut_source", source_id=second)
+        self.assertEqual(self.state["cut_primary"], last)
+        self.assertEqual(self.state["timeline"], [], "an explicitly cleared timeline must stay empty")
+        self.command("remove_cut_source", source_id=last)
+        for reopened in (False, True):
+            if reopened:
+                self.reopen_gallery()
+            self.assertFalse(self.projected_gallery)
+            self.assertFalse(self.state.get("cut_primary"))
+            self.assertFalse(self.state.get("source", {}).get("path"))
+            self.assertFalse(self.state.get("timeline"))
+        for path, data in originals.items():
+            self.assertEqual(path.read_bytes(), data)
+
+    def test_binding_can_remove_import_before_first_generator_result(self):
+        shot = dict(channel_uuid="channel", shot_uuid="shot", number=1, name="Shot 1")
+        self.send(dict(shot=shot, revision=self.state["revision"] + 1))
+        self.browse(self.second)
+        saved = copy.deepcopy(self.node.get_parameter_value(target.UI))
+        saved["gallery"][0]["removable"] = False
+        self.close(self.node)
+        self.node = self.register("Reopened pending LUT")
+        self.send(saved, initial=True)
+        row, = self.projected_gallery
+        self.assertIs(row["removable"], True)
+        self.remove_embedded(row["id"], timeline=[])
+        self.assertFalse(self.projected_gallery)
+        self.assertNotIn("timeline", self.state)
+        self.send(dict(shot, path=str(self.first), completed=True, generation_id="g1", result_revision=1),
+                  parameter=target.SOURCE)
+        self.assertEqual(self.state["timeline"][0]["id"], self.state["cut_primary"])
+        self.assertFalse(self.projected_gallery[0]["removable"])
+
+    def test_remove_cut_source_binding_validates_owner_scope_and_revision(self):
+        self.browse(self.second)
+        only = target._selection_key(self.state)
+        shot = dict(channel_uuid="channel", shot_uuid="shot", number=1, name="Shot 1")
+        self.send(dict(shot=shot, revision=self.state["revision"] + 1))
+        self.send(dict(shot, path=str(self.first), completed=True, generation_id="g1", result_revision=1),
+                  parameter=target.SOURCE)
+        seed = self.state["timeline"][0]
+        self.edit([])  # No timeline reference. Binding ownership alone must protect the source.
+        self.browse(self.second, self.first)
+        bound, manual = self.projected_gallery
+        self.assertFalse(bound.get("removable"))
+        self.assertIs(manual.get("removable"), True)
+        source = copy.deepcopy(self.state["source"])
+        inactive = copy.deepcopy(self.state["shot_states"][only])
+        for identity, changes in (
+            (bound["id"], {"gallery": [{**bound, "removable": True, "from_generator": False, "shot_uuid": ""}]}),
+            (manual["id"], {"shot": dict(shot, shot_uuid="wrong")}),
+            (manual["id"], {"revision": self.state["revision"] - 1}),
+            ("missing-id", {}),
+        ):
+            authored = dict(self.state, revision=self.state["revision"] + 1)
+            authored.pop("shot_states")
+            authored.update(changes)
+            self.send(json.dumps(dict(id=uuid.uuid4().hex, action="remove_cut_source", source_id=identity,
+                                      state=authored)), parameter=target.COMMAND)
+            self.assertEqual([row["id"] for row in self.projected_gallery], [bound["id"], manual["id"]])
+        # A pending edit can reach the node in the command before its debounced UI update.
+        pending = [{**seed, "id": manual["id"], "b": 3, "e": 7}]
+        self.remove_embedded(manual["id"], timeline=pending)
+        self.assertEqual(self.state["timeline"], pending)
+        self.assertEqual([row["id"] for row in self.projected_gallery], [bound["id"], manual["id"]])
+        self.edit([])
+        self.remove_embedded(manual["id"])
+        self.command("refresh_cut_gallery")
+        self.assertEqual([row["id"] for row in self.projected_gallery], [bound["id"]])
+        self.assertEqual(self.state["source"], source)
+        self.assertEqual(self.state["shot_states"][only], inactive)
+        self.assertTrue(self.second.is_file())
+
+    def test_remove_cut_source_only_hides_generator_card_until_reimported(self):
+        import _hmb_client_review_media as media
+
+        self.browse(self.first)
+        generator = target.DataNode(name="Only Generator")
+        register_fixture_node(self.engine, self.flow, generator)
+        cards = generator._hmb_video_gallery = media.LocalVideoGallery()
+        self.addCleanup(cards.close)
+        cards._add("b" * 32, dict(path=str(self.second), stamp=media._gallery_stamp(self.second),
+                                  model="Seedance 2.6"))
+        history = copy.deepcopy(cards.history())
+        original = routing._subscription_for
+        sub = mock.Mock(kind="seedance", shot_uuid="", channel_uuid="", enabled=False)
+        self.enterContext(mock.patch.object(routing, "_subscription_for",
+                                            side_effect=lambda node: sub if node is generator else original(node)))
+        self.command("refresh_cut_gallery")
+        primary, collected = self.projected_gallery
+        self.assertTrue(collected["from_generator"])
+        self.assertIs(collected.get("removable"), True)
+        self.command("remove_cut_source", source_id=collected["id"])
+        self.command("refresh_cut_gallery")
+        self.assertEqual([row["id"] for row in self.projected_gallery], [primary["id"]])
+        self.reopen_gallery()
+        self.command("refresh_cut_gallery")
+        self.assertEqual([row["id"] for row in self.projected_gallery], [primary["id"]])
+        self.assertEqual(cards.history(), history)
+        self.assertTrue(self.second.is_file())
+        self.browse(self.second)
+        self.command("refresh_cut_gallery")
+        self.assertEqual([row["id"] for row in self.projected_gallery], [primary["id"], collected["id"]])
+        self.assertIs(self.projected_gallery[-1].get("removable"), True)
+
+        # Hiding one revision must not hide a newly generated video at the same path.
+        self.command("remove_cut_source", source_id=collected["id"])
+        self.second.write_bytes(self.first.read_bytes())
+        cards._add("b" * 32, dict(path=str(self.second), stamp=media._gallery_stamp(self.second),
+                                  model="Seedance 2.6"))
+        self.command("refresh_cut_gallery")
+        self.assertEqual([row["path"] for row in self.projected_gallery], [str(self.first), str(self.second)])
+        self.assertNotEqual(self.projected_gallery[-1]["id"], collected["id"])
+
     def test_lut_edits_publish_generator_protection_until_last_reference(self):
         import _hmb_client_review_media as media
 
