@@ -8,6 +8,12 @@
 - Generator Only에서 작업 중 늦게 도착한 등록·복원 이벤트가 진행 단계와 타이머를 되돌리는 문제를 수정했다.
 - Picker Original에서 자식 패턴의 색상 상속, 같은 이름의 서로 다른 표면, 공유 투명 재질을 구분한다. 실제 바닥이 겹치면 가까운 유효 표면을 우선한다.
 
+### 같은 버전의 호환성 보완
+
+- Picker가 Maya를 여러 버전 중에서 선택할 때 실행기와 시작 스크립트, 플러그인 경로가 일치하도록 한다. 다른 응용 프로그램의 환경은 유지한다.
+- Maya와 SDK를 함께 검사할 때는 `python -B tools/run_hmb_task.py --maya-sdk <SDK Python> -B resources/tests/HMB_Griptape_Widget_Transport_Integration.py <검사용 장면.ma>`로 실행한다. Windows 사용자 프로필을 유지하고 Maya 설정, SDK 작업 폴더와 캐시를 격리한다. 종료 후 잠긴 임시 파일의 정리는 최대 60초 동안 재시도한다.
+- Team v0.8.01 저장본 호환성 검사에서 SDK의 저장 구조 복원 기능을 사용한다. 오류 노드로 대체되면 검사가 실패한다.
+
 ## 2026년 12월 23일 · Team v1.1.01 · Local v1.1.02
 
 Windows Desktop 0.34.0과 0.35.0을 지원한다. 0.33의 신규 설치와 복구 지원은 종료하고 기존 백업은 보존한다.

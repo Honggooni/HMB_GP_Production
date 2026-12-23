@@ -182,6 +182,43 @@ class DiagnosticLogRoutingTests(unittest.TestCase):
             self.assertEqual(list(public.iterdir()), [sentinel])
             self.assertFalse((base / "local" / "escaped").exists())
 
+    def test_maya_launch_uses_selected_install_without_changing_host_or_studio_paths(self):
+        with tempfile.TemporaryDirectory(prefix="hmb-picker-launch-") as temporary:
+            root = Path(temporary).resolve()
+            job = root / "read.json"
+            job.write_bytes(b"{}")
+            old, selected = root / "Autodesk Maya2026", root / "Autodesk Maya2027"
+            studio = root / "Autodesk Maya2026-studio"
+            binary = selected / "bin" / "mayabatch.exe"
+            env = {
+                "MAYA_LOCATION": str(old),
+                "PATH": os.pathsep.join(str(p) for p in (old / "bin", studio, binary.parent)),
+                "MAYA_SCRIPT_PATH": str(old / "scripts"),
+                "MAYA_PLUG_IN_PATH": os.pathsep.join([f'"{old / "bin" / "plug-ins"}"', str(studio)]),
+                "MAYA_MODULE_PATH": str(studio / "modules"),
+                "PYTHONPATH": str(studio / "scripts"),
+                "LOCALAPPDATA": str(root / "cache"),
+                "APPDATA": str(root / "login"),
+                "USERPROFILE": str(root / "user"),
+                "MAYA_APP_DIR": str(root / "preferences"),
+            }
+            with mock.patch.dict(os.environ, env), mock.patch.object(
+                picker, "_mayabatch_candidates", return_value=[old / "bin" / "mayabatch.exe", binary],
+            ):
+                command = [str(picker._find_mayabatch()), "-command", "offline"]
+                self.assertEqual(command[0], str(binary))
+                child = picker._maya_launch_environment(job, command)
+                self.assertEqual(child["MAYA_LOCATION"], str(selected))
+                self.assertEqual(child["PATH"].split(os.pathsep), [str(binary.parent), str(studio)])
+                self.assertNotIn("MAYA_SCRIPT_PATH", child)
+                self.assertEqual(child["MAYA_PLUG_IN_PATH"], str(studio))
+                for key in ("MAYA_MODULE_PATH", "PYTHONPATH", "MAYA_APP_DIR", "USERPROFILE", "APPDATA"):
+                    self.assertEqual(child[key], env[key])
+                wrapper = picker._maya_launch_environment(job, [str(root / "bin" / "mayabatch")])
+                self.assertEqual(wrapper["MAYA_LOCATION"], str(old))
+                self.assertEqual(wrapper["PATH"], env["PATH"])
+                self.assertEqual({key: os.environ[key] for key in env}, env)
+
     def test_maya_vendor_temp_is_local_and_parent_license_environment_is_preserved(self):
         for has_localappdata in (False, True):
             with self.subTest(has_localappdata=has_localappdata), tempfile.TemporaryDirectory(prefix="hmb-maya-temp-") as temporary:

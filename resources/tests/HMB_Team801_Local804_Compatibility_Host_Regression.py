@@ -8,10 +8,11 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from copy import deepcopy
 import hashlib
 import importlib
+import importlib.util
 import json
 import logging
 import os
@@ -108,6 +109,17 @@ def generator_library_metadata(schema):
     return definition.metadata.model_dump(mode="json")
 
 
+def legacy_generator_structure():
+    # Team 801 creates several traits with the same widget name in __init__.
+    # SDK 0.111 only applies initial_setup replay to later element requests.
+    # Use its native replay scope for the archived constructor, including the
+    # reference copy made by serialization. Current nodes stay strict.
+    if importlib.util.find_spec("griptape_nodes.exe_types.saved_structure") is None:
+        return nullcontext()
+    from griptape_nodes.exe_types.saved_structure import replaying_saved_structure
+    return replaying_saved_structure(active=True)
+
+
 async def build_team(engine, package, modules):
     from griptape_nodes.retained_mode.events.context_events import EnsureWorkflowAndFlowRequest
     from griptape_nodes.retained_mode.events.node_events import CreateNodeRequest
@@ -120,10 +132,14 @@ async def build_team(engine, package, modules):
     ensured = send(engine, EnsureWorkflowAndFlowRequest(flow_name=TEAM_FLOW))
     flow = engine.flow_manager.get_flow_by_name(ensured.flow_name)
     def create(kind, name, number=0):
-        result = send(engine, CreateNodeRequest(node_type=kind, node_name=name,
-            specific_library_name=schema.name, initial_setup=True,
-            metadata={"position": {"x": number * 270, "y": number * 160}, "team_compat_literal": f"Metadata {name} {{literal}}"}))
-        return engine.node_manager.get_node_by_name(result.node_name)
+        request = CreateNodeRequest(node_type=kind, node_name=name,
+            specific_library_name=schema.name, initial_setup=True, create_error_proxy_on_failure=False,
+            metadata={"position": {"x": number * 270, "y": number * 160}, "team_compat_literal": f"Metadata {name} {{literal}}"})
+        with legacy_generator_structure() if kind == KINDS[5] else nullcontext():
+            result = send(engine, request)
+        node = engine.node_manager.get_node_by_name(result.node_name)
+        assert isinstance(node, getattr(modules[kind], kind)), (kind, type(node))
+        return node
     image, picker = create(KINDS[0], "Legacy Asset"), create(KINDS[1], "Legacy Picker")
     project = OUT / "synthetic-projects/Katuri8"
     project.mkdir(parents=True, exist_ok=True)
@@ -199,7 +215,8 @@ async def build_team(engine, package, modules):
     expected["metadata"] = {node.name: encode_value(deepcopy(node.metadata)) for node in flow.nodes.values()}
     for name in expected["generators"]:
         assert expected["metadata"][name]["library_node_metadata"] == generator_library_metadata(schema), name
-    serialized = send(engine, SerializeFlowToCommandsRequest(flow_name=flow.name)).serialized_flow_commands
+    with legacy_generator_structure():
+        serialized = send(engine, SerializeFlowToCommandsRequest(flow_name=flow.name)).serialized_flow_commands
     (OUT / "team801-synthetic-commands.json").write_text(json.dumps(encode_value(serialized), ensure_ascii=False), encoding="utf-8")
     (OUT / "team801-synthetic-expected.json").write_text(json.dumps(expected, ensure_ascii=False), encoding="utf-8")
     assert len(flow.nodes) == 22

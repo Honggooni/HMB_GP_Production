@@ -11,11 +11,12 @@ from contextlib import contextmanager
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, mkdtemp
 from typing import Any, Iterator
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -111,16 +112,62 @@ def redirect_test_outputs(env: dict[str, str], folder: Path) -> None:
             env[name] = str(folder)
 
 
+def _cleanup_maya_workspace(work: Path, *, timeout: float = 60.0) -> None:
+    # Autodesk helpers can retain a file handle after mayabatch exits. Python
+    # 3.11 TemporaryDirectory can recursively retry a locked file until it hits
+    # RecursionError. Retry the dedicated tree with an explicit deadline instead.
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            shutil.rmtree(work)
+            return
+        except OSError as exc:
+            if getattr(exc, "winerror", None) not in (5, 32, 33, 145) or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.5)
+
+
 @contextmanager
-def run_workspace() -> Iterator[tuple[Path, dict[str, str]]]:
-    """Own just one fresh run. Wait for children before leaving this scope."""
-    with TemporaryDirectory(prefix="hmb-qa-") as name:
+def _maya_workspace() -> Iterator[str]:
+    work = Path(mkdtemp(prefix="hmb-qa-maya-")).absolute()
+    try:
+        yield str(work)
+    finally:
+        if work.exists():
+            if work.resolve(strict=True) != work or not work.name.startswith("hmb-qa-maya-"):
+                raise RuntimeError(f"Unexpected Maya QA directory: {work}")
+            _cleanup_maya_workspace(work)
+
+
+def _sdk_profile(work: Path, env: dict[str, str], *, maya: bool = False) -> None:
+    # Native Maya requires the launching account's USERPROFILE on Windows.
+    # Isolate Maya preferences, SDK data and caches, never copy vendor credentials.
+    keys = ("APPDATA", "LOCALAPPDATA", "GTN_ENGINE_CONFIG_DIR", "GTN_ENGINE_DATA_DIR",
+            "GTN_ENGINE_STATE_DIR", "GTN_CONFIG_WORKSPACE_DIRECTORY", "XDG_CONFIG_HOME", "XDG_CACHE_HOME")
+    if maya:
+        keys += ("MAYA_APP_DIR", "HOME", "XDG_DATA_HOME", "XDG_STATE_HOME")
+        env.update(MAYA_SKIP_USERSETUP_PY="1", MAYA_DISABLE_CIP="1", MAYA_DISABLE_CER="1", MAYA_DISABLE_ADP="1")
+    else:
+        keys += ("USERPROFILE",)
+    for key in keys:
+        directory = work / key.lower()
+        directory.mkdir()
+        env[key] = str(directory)
+
+
+@contextmanager
+def run_workspace(*, maya_sdk: bool = False) -> Iterator[tuple[Path, dict[str, str]]]:
+    """Own one fresh run. Native Maya is opt-in and preserves vendor profile discovery."""
+    manager = _maya_workspace() if maya_sdk else TemporaryDirectory(prefix="hmb-qa-")
+    with manager as name:
         work = Path(name).resolve(strict=True)
         reports = work / "reports"
         reports.mkdir()
         env = dict(os.environ, HMB_RUN_TEMP=str(work), TMPDIR=str(work),
                    TEMP=str(work), TMP=str(work), PYTHONDONTWRITEBYTECODE="1")
         redirect_test_outputs(env, reports)
+        if maya_sdk:
+            _sdk_profile(work, env, maya=True)
         yield work, env
 
 
@@ -167,11 +214,7 @@ def run_registered(root: Path, rows: list[dict[str, Any]], language: str,
                 if row["name"] == "HMB_Connected_Deletion_Guard_Host_Regression.py":
                     command += ["--out", str(profile / "evidence")]
                 if desktop is not None:
-                    for key in ("USERPROFILE", "APPDATA", "LOCALAPPDATA", "GTN_ENGINE_CONFIG_DIR", "GTN_ENGINE_DATA_DIR",
-                                "GTN_ENGINE_STATE_DIR", "GTN_CONFIG_WORKSPACE_DIRECTORY", "XDG_CONFIG_HOME", "XDG_CACHE_HOME"):
-                        directory = profile / key.lower()
-                        directory.mkdir()
-                        child_env[key] = str(directory)
+                    _sdk_profile(profile, child_env)
                     child_env["HMB_STANDARD_LIBRARY_ROOT"] = reviewed_standard_root
                     child_env["HMB_GRIPTAPE_STANDARD_LIBRARY_PATH"] = reviewed_standard_root
                     if "HMB_REVIEWED_STANDARD_DEPENDENCIES" in child_env:

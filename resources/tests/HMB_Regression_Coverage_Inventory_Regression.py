@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 spec = importlib.util.spec_from_file_location("hmb_coverage", ROOT/"tools/audit_regression_coverage.py")
@@ -76,6 +77,28 @@ if len(sys.argv) > 1:
             for sibling in ("original", "install-rollback", "reports"):
                 assert (root / sibling / "shot.py").read_bytes() == sibling.encode()
     assert not active.exists()
+    # Neither profile redirection nor a retained Maya IPC handle may leak to
+    # the next run. Test the retry deterministically without requiring Autodesk.
+    with patch.dict(os.environ, {"USERPROFILE": str(root / "account")}):
+        with coverage.run_workspace(maya_sdk=True) as (native, native_env):
+            assert native_env["USERPROFILE"] == str(root / "account")
+            for key in ("APPDATA", "LOCALAPPDATA", "MAYA_APP_DIR", "HOME", "GTN_ENGINE_CONFIG_DIR"):
+                assert Path(native_env[key]).parent == native and Path(native_env[key]).is_dir()
+            assert native_env["MAYA_SKIP_USERSETUP_PY"] == "1"
+            assert os.environ["USERPROFILE"] == str(root / "account")
+        assert not native.exists()
+    busy = PermissionError("Autodesk helper still has a handle")
+    busy.winerror = 32
+    with patch.object(coverage.shutil, "rmtree", side_effect=[busy, None]) as remove, patch.object(coverage.time, "sleep"):
+        coverage._cleanup_maya_workspace(native)
+        assert remove.call_count == 2
+    with patch.object(coverage.shutil, "rmtree", side_effect=busy):
+        try:
+            coverage._cleanup_maya_workspace(native, timeout=0)
+        except PermissionError as exc:
+            assert exc is busy
+        else:
+            raise AssertionError("A permanent native lock must not be silently ignored")
     unknown = root/"resources/tests/HMB_New_Regression.py"
     unknown.write_text("raise AssertionError('must not run automatically')", encoding="utf-8")
     try:

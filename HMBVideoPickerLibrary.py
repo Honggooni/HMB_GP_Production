@@ -12373,6 +12373,38 @@ def _maya_subprocess_environment(job_path: Path) -> Dict[str, str]:
     return env
 
 
+def _maya_launch_environment(job_path: Path, command: Sequence[str]) -> Dict[str, str]:
+    """Keep Maya's startup scripts, native libraries and plug-ins on the chosen version."""
+    env = _maya_subprocess_environment(job_path)
+    executable = Path(command[0])
+    binary_dir = executable.parent
+    # Leave unversioned PATH wrappers alone. They may live outside Maya's tree.
+    if (not executable.is_absolute() or binary_dir.name.casefold() != "bin"
+            or executable.name.casefold() not in ("mayabatch", "mayabatch.exe")
+            or not _maya_major_from_path(executable)):
+        return env
+
+    location = binary_dir.parent
+    previous = Path(env.get("MAYA_LOCATION", "").strip().strip('"'))
+    env["MAYA_LOCATION"] = str(location)
+    # Remove only entries inside the conflicting installation. Studio paths,
+    # user preferences and vendor login discovery must survive unchanged.
+    if previous.is_absolute() and not location.is_relative_to(previous) and _maya_major_from_path(previous):
+        for key in ("PATH", "MAYA_SCRIPT_PATH", "MAYA_PLUG_IN_PATH", "MAYA_MODULE_PATH", "PYTHONPATH"):
+            if not env.get(key):
+                continue
+            entries = [entry for entry in env[key].split(os.pathsep)
+                       if not Path(entry.strip().strip('"')).is_relative_to(previous)]
+            if entries:
+                env[key] = os.pathsep.join(entries)
+            else:
+                env.pop(key)
+    paths = [entry for entry in env.get("PATH", "").split(os.pathsep)
+             if entry and Path(entry.strip().strip('"')) != binary_dir]
+    env["PATH"] = os.pathsep.join([str(binary_dir), *paths])
+    return env
+
+
 def _maya_runner_command() -> str:
     """Load the verified runner by absolute path, never by ambient sys.path."""
     code = (
@@ -23210,7 +23242,7 @@ class HMBVideoPickerLibrary(DataNode):
         )
         self._write_state(state)
 
-        env = _maya_subprocess_environment(job_path)
+        env = _maya_launch_environment(job_path, command)
         if self._hmb_cancel_requested.is_set():
             raise RuntimeError("Maya Outliner READ cancelled by user.")
         with log_path.open("w", encoding="utf-8", errors="replace") as log_handle:
@@ -23891,7 +23923,7 @@ class HMBVideoPickerLibrary(DataNode):
         )
         self._write_state(state)
 
-        env = _maya_subprocess_environment(job_path)
+        env = _maya_launch_environment(job_path, command)
         with log_path.open("w", encoding="utf-8", errors="replace") as log_handle:
             log_handle.write("MAYA ORIGINAL PREVIEW COMMAND\n" + _command_text(command) + "\n\n")
             log_handle.write(
@@ -24501,7 +24533,7 @@ class HMBVideoPickerLibrary(DataNode):
             shared_result_path = shared_root / result_path.relative_to(private_folder)
             shared_progress_path = shared_root / progress_path.relative_to(private_folder)
             _write_json(shared_job_path, shared_job)
-            env = _maya_subprocess_environment(shared_job_path)
+            env = _maya_launch_environment(shared_job_path, command)
             # The watchdog needs its existing timeout/output-activity semantics,
             # but its UI/cancel authority belongs to the flight, not owner A.
             watchdog = copy.copy(self)
@@ -25298,7 +25330,7 @@ class HMBVideoPickerLibrary(DataNode):
                     "progress_path": str(pass_progress_path),
                 }
                 _write_json(pass_job_path, pass_job)
-                env = _maya_subprocess_environment(pass_job_path)
+                env = _maya_launch_environment(pass_job_path, command)
                 assert_current(f"{label} isolated Maya launch")
                 state = self._picker_state()
                 state["message"] = f"Maya is rendering {label} in an isolated process ({'DG' if evaluation_mode == 'off' else 'Serial'} evaluation)."
