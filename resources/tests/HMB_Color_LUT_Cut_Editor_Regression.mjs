@@ -191,8 +191,8 @@ try {
     const evenFrames = sources.every(b => {
       const css = getComputedStyle(b);
       return ["Top","Right","Bottom","Left"].every(side =>
-        css["border"+side+"Width"] === "2px" && css["border"+side+"Style"] === "solid"
-        && css["border"+side+"Color"] === css.borderTopColor && css["padding"+side] === "1px")
+        css["border"+side+"Width"] === "3px" && css["border"+side+"Style"] === "solid"
+        && css["border"+side+"Color"] === css.borderTopColor && css["padding"+side] === "0px")
         && css.boxShadow === "none";
     });
     const thumbs = sources.every((b,i) => {
@@ -407,16 +407,33 @@ try {
   await page.keyboard.press("Space");
   await page.keyboard.press("ArrowRight");
   assert.ok(!await isPlaying());
-  const frameStyle = () => el(".ct-source").nth(6).evaluate(b => {
-    const css = getComputedStyle(b);
-    return [css.borderTopColor,b.offsetWidth,b.offsetHeight,b.firstElementChild.offsetWidth,b.firstElementChild.offsetHeight];
-  });
-  const idleFrame = await frameStyle();
+  const frameStyles = () => el(".ct-source").evaluateAll(buttons => buttons.map(b => {
+    const css = getComputedStyle(b), canvas = b.querySelector("canvas");
+    return {frame:[css.borderTopColor,b.offsetWidth,b.offsetHeight,canvas.offsetWidth,canvas.offsetHeight],
+      selected:b.getAttribute("aria-pressed")==="true",filter:getComputedStyle(canvas).filter,buttonFilter:css.filter};
+  }));
+  const idleFrames = await frameStyles();
+  assert.deepEqual(idleFrames.slice(0,5).map(s => s.frame[0]), [
+    "rgb(244, 114, 182)", "rgb(59, 130, 246)", "rgb(16, 185, 129)", "rgb(139, 92, 246)", "rgb(234, 179, 8)"
+  ], "All five Generator shot colors remain visible");
   await el(".ct-source").nth(6).click();
-  const selectedFrame = await frameStyle();
-  assert.notEqual(selectedFrame[0], idleFrame[0], "Selection must visibly change the frame color");
-  assert.deepEqual(selectedFrame.slice(1), idleFrame.slice(1), "Selecting a new video must not resize the frame");
+  const selectedFrames = await frameStyles();
+  assert.ok(!idleFrames[6].selected && selectedFrames[6].selected);
+  assert.deepEqual(selectedFrames.map(s => s.frame), idleFrames.map(s => s.frame), "Keep every Generator border and thumbnail size");
+  for (const group of [idleFrames,selectedFrames]) {
+    assert.equal(group.filter(s => s.selected).length,1);
+    for (const item of group) {
+      assert.equal(item.buttonFilter,"none");
+      assert.equal(item.filter,item.selected ? "none" : "brightness(0.6) saturate(0.8)");
+    }
+  }
   assert.ok((await fit()).evenFrames);
+  await page.keyboard.press("Shift+Tab");
+  assert.ok(await el(".ct-source").nth(5).evaluate(b => {
+    const css = getComputedStyle(b);
+    return b.matches(":focus-visible") && css.outlineStyle === "solid" &&
+      -parseFloat(css.outlineOffset) > parseFloat(css.borderTopWidth) + parseFloat(css.outlineWidth);
+  }), "The keyboard focus ring stays inside the shot border");
   await focusVideo();
   await page.keyboard.press("ArrowRight");
   assert.equal(await frameNumber(),2);

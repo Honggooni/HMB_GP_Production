@@ -2159,11 +2159,12 @@ function hmbMountCutEditor(root, options) {
 .hmb-color-lut .ct-gallery-wrap{display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:calc(var(--ct-tile) + 2 * var(--ct-pad)) 14px;gap:2px}
 .hmb-color-lut .ct-gallery{min-width:0;display:flex;gap:var(--ct-gap);padding-block:var(--ct-pad);overflow-x:auto;overflow-y:hidden;overscroll-behavior-x:contain;scrollbar-width:none;overflow-anchor:none}
 .hmb-color-lut .ct-gallery::-webkit-scrollbar{display:none}
-.hmb-color-lut [data-cut-gallery] button.ct-source{flex:0 0 calc((100% - 6 * var(--ct-gap)) / 7);min-width:0;height:100%;display:block;overflow:hidden;border:2px solid color-mix(in srgb,var(--ct-color) 42%,var(--cl-line));border-radius:7px;box-shadow:none;padding:calc(var(--ct-inset) - 2px);background:var(--cl-bg);touch-action:none;user-select:none;cursor:grab}
+.hmb-color-lut [data-cut-gallery] button.ct-source{flex:0 0 calc((100% - 6 * var(--ct-gap)) / 7);min-width:0;height:100%;display:block;overflow:hidden;border:var(--ct-inset) solid var(--ct-color);border-radius:7px;box-shadow:none;padding:0;background:var(--cl-bg);touch-action:none;user-select:none;cursor:grab}
 .hmb-color-lut [data-cut-gallery] button.ct-source[aria-pressed=true]{border-color:var(--ct-color);background:var(--cl-bg)}
-.hmb-color-lut [data-cut-gallery] button.ct-source:focus-visible{outline-color:#fff;outline-offset:-2px}
+.hmb-color-lut [data-cut-gallery] button.ct-source:focus-visible{outline:2px solid #fff;outline-offset:calc(-1 * var(--ct-inset) - 3px)}
 .hmb-color-lut [data-cut-gallery] .ct-source canvas,.hmb-color-lut [data-cut-timeline] canvas{position:static;object-fit:contain;display:block;width:100%;height:100%;min-width:0;max-height:52px;pointer-events:none}
 .hmb-color-lut [data-cut-gallery] .ct-source canvas{max-height:none;border-radius:4px;background:#050811}
+.hmb-color-lut [data-cut-gallery] .ct-source:not([aria-pressed=true]) canvas{filter:brightness(.6) saturate(.8)}
 .hmb-color-lut .ct-caption b,.hmb-color-lut .ct-playing{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .hmb-color-lut [data-cut-gallery] input.ct-scroll{appearance:none;display:block;height:8px;min-height:0;padding:0;align-self:center;border:none;border-radius:5px;background:var(--cl-line);cursor:ew-resize}
 .hmb-color-lut .ct-scroll::-webkit-slider-thumb{appearance:none;width:var(--ct-thumb,100%);height:7px;background:#8291a8;border-radius:5px}
