@@ -355,6 +355,88 @@ async function assertMutableSourceChange(page) {
     "A draft survives a revision, but must never follow an in-place source replacement");
 }
 
+async function assertExplicitSend(page) {
+  const send = page.locator("[data-action=send]");
+  const update = patch => page.evaluate(patch => {
+    window.state = {...window.state, ...patch, revision: window.state.revision + 1};
+    window.controller.update(window.props());
+  }, patch);
+  const commands = () => page.evaluate(() => window.commands);
+  assert.ok(await send.isDisabled(), "No analysis result to send");
+  assert.ok((await commands()).every(c => c.action !== "send"), "Analysis and preview edits never send automatically");
+  for (const role of ["before", "after"]) {
+    const prompt = role === "before";
+    const cache_key = (prompt ? "b" : "a").repeat(64);
+    const slot = {...state.slot, categories:["effect_timing"], results_only:true,
+      fields:{PRESERVED_TEXT:"Saved text"}, result:{...state.slot.result, cache_key}};
+    const previous = (await commands()).length;
+    await update({...state, role, slot, status:"", error:"", shot_edit_locks:[], available_roles:["before","after"]});
+    assert.ok(await send.isEnabled());
+    assert.equal(await send.textContent(), prompt ? "Fromft 보내기" : "Agent 보내기");
+    assert.equal(await page.locator("[data-action=analyze]").textContent(), prompt ? "Prompt 재분석" : "Agent 재분석");
+    for (const width of [800, 640, 430, 300]) {
+      await page.locator("#widget").evaluate((e,width) => {e.style.width=width+"px";},width);
+      const fits = await send.evaluate(button => {
+        const left=button.getBoundingClientRect(), right=button.nextElementSibling.getBoundingClientRect();
+        const row=button.parentElement.getBoundingClientRect();
+        return button.nextElementSibling.matches("[data-action=analyze]") && left.left>=row.left-1 &&
+          left.right < right.left && right.right<=row.right+1 && Math.abs(left.y-right.y)<1 &&
+          Math.abs(left.height-right.height)<1 && button.scrollWidth<=button.clientWidth+1;
+      });
+      assert.ok(fits, `Send fits to the left of reanalysis at ${width}px`);
+    }
+    await page.locator("#widget").evaluate(e => {e.style.width="640px";});
+    for (const patch of [{busy:true}, {running:true}, {role_conflict:true}, {slot:{...slot, result:{}}},
+      {source:{...state.source,source_id:"other"}}, {shot_edit_locks:[{channel_uuid:"channel",shot_uuid:"shot-1"}]}]) {
+      await update(patch);
+      assert.ok(await send.isDisabled());
+      await update({slot, source:state.source, busy:false, running:false, role_conflict:false, shot_edit_locks:[]});
+    }
+    // An incoming shot must not inherit a press that began over another result.
+    await send.hover();
+    await page.mouse.down();
+    await update({shot_uuid:"shot-2"});
+    await page.mouse.up();
+    assert.equal((await commands()).length,previous);
+    await update({shot_uuid:"shot-1"});
+    const editor = page.locator(prompt ? "[data-field-text]" : "[data-result-text]");
+    if (prompt) await page.locator("[data-field-tab=PRESERVED_TEXT]").click();
+    const text = prompt ? "\nKeep this exact!" : "Reviewed Agent result";
+    await editor.fill(text);
+    const revision = await page.evaluate(()=>window.state.revision);
+    await send.click({delay:100});
+    assert.ok(await send.isDisabled());
+    assert.equal((await commands()).length,previous+1,"A press with unsaved text emits one atomic send");
+    const last = (await commands()).at(-1);
+    assert.deepEqual({...last,id:"fixture"},{id:"fixture",action:"send",role,cache_key,revision,
+      shot_uuid:"shot-1",channel_uuid:"channel",source_id:"video:example",categories:["effect_timing"],
+      ...(prompt ? {field:"PRESERVED_TEXT",text} : {results_only:true,result_text:text,result_text_categories:["effect_timing"]})});
+    await update({ack:last.id,error:"ANALYSIS_REQUEST_INVALID"});
+    assert.equal(await editor.inputValue(),text,"Rejecting a send keeps the active draft");
+    await send.click();
+    const retry=(await commands()).at(-1);
+    assert.equal(retry.action,"send");
+    assert.equal(prompt ? retry.text : retry.result_text,text);
+    await update({ack:retry.id,error:"",slot:{...slot,sent:true,fields:{PRESERVED_TEXT:text}},result_text:text});
+    assert.ok(await send.isEnabled());
+    assert.match(await page.locator(".ha-status").textContent(),/전송 완료/);
+    await send.click();
+    const repeat=(await commands()).at(-1);
+    assert.equal(repeat.action,"send");
+    assert.ok(!("result_text" in repeat || "text" in repeat || "confirmed_paid" in repeat));
+    await update({ack:repeat.id});
+    assert.equal((await commands()).length,previous+3);
+    await editor.fill("Superseded draft");
+    await update({slot:{...slot,fields:{PRESERVED_TEXT:text},result:{...slot.result,cache_key:"c".repeat(64)}}});
+    assert.equal(await editor.inputValue(),text,"A new result on the same source replaces the previous draft");
+    await send.click();
+    const fresh=(await commands()).at(-1);
+    assert.equal(fresh.cache_key,"c".repeat(64));
+    assert.ok(!("result_text" in fresh || "text" in fresh));
+    await update({ack:fresh.id});
+  }
+}
+
 let browser;
 try {
   browser = await playwright.chromium.launch({executablePath, headless: true});
@@ -466,7 +548,7 @@ try {
   assert.equal(await page.locator(".ha-preview video").count(), 0);
   assert.equal(await page.locator("[data-action=apply],[data-action=unapply]").count(), 0);
   const analyze = page.locator("[data-action=analyze]");
-  assert.equal(await analyze.textContent(), "To Agent 실행");
+  assert.equal(await analyze.textContent(), "Agent 실행");
   assert.equal(await analyze.evaluate(button => getComputedStyle(button).fontSize), "18px");
   assert.equal(await analyze.evaluate(button => button.getBoundingClientRect().height), 42);
   await effectTiming.check();
@@ -539,7 +621,7 @@ try {
   });
   await page.locator("[data-guidance]").fill("Look at the effect shape");
   await modelPicker.selectOption("gemini-4-neon");
-  assert.equal(await analyze.textContent(), "To Agent 재분석");
+  assert.equal(await analyze.textContent(), "Agent 재분석");
   await page.locator("[data-action=analyze]").click();
   const run = await page.evaluate(() => window.commands.at(-1));
   assert.equal(run.action, "analyze");
@@ -638,7 +720,7 @@ try {
   assert.equal(await page.locator(".ha-preview img").getAttribute("src"), "/fixture.png");
   await assertRevisionUpdates(page);
   assert.equal(await page.locator(".ha-interval-header").getByText("분석 프레임 구간", {exact: true}).isVisible(), true,
-    "To Agent keeps the frame header even for an image");
+    "Agent keeps the frame header even for an image");
   assert.equal(await page.locator("[data-action=toggle-range]").isDisabled(), true);
   assert.equal(await page.locator("[data-interval-track]").count(), 0);
   assert.equal(await page.locator("[data-results-only]").isEnabled(), true);
@@ -762,8 +844,8 @@ try {
     return Math.abs(before.width - after.width) <= 1 && Math.abs(before.height - after.height) <= 1 &&
       before.height <= 28;
   }), true, "The before and after choices are equally sized compact controls");
-  const toPrompt = page.getByRole("button", {name: "To Prompt", exact: true});
-  const toAgent = page.getByRole("button", {name: "To Agent", exact: true});
+  const toPrompt = page.getByRole("button", {name: "Prompt", exact: true});
+  const toAgent = page.getByRole("button", {name: "Agent", exact: true});
   const activeAgentFill = await toAgent.evaluate(button => getComputedStyle(button).backgroundColor);
   await page.evaluate(() => {
     const nativeLink = document.createElement("button");
@@ -820,8 +902,8 @@ try {
   assert.equal(await toPrompt.getAttribute("aria-pressed"), "true");
   assert.equal(await toAgent.isDisabled(), true);
   assert.notEqual(await toPrompt.evaluate(button => getComputedStyle(button).backgroundColor), activeAgentFill,
-    "To Prompt and To Agent have distinct active colors");
-  assert.equal(await analyze.textContent(), "To Prompt 실행");
+    "Prompt and Agent have distinct active colors");
+  assert.equal(await analyze.textContent(), "Prompt 실행");
   const audioToggle = page.locator("[data-action=toggle-range]");
   assert.equal(await audioToggle.getAttribute("aria-expanded"), "true");
   await audioToggle.click();
@@ -869,10 +951,11 @@ try {
     window.controller.update(window.props());
   });
   assert.equal(await page.locator(".ha-interval-header").getByText("분석 프레임 구간", {exact: true}).isVisible(), true,
-    "To Prompt keeps the frame header when a source is unavailable");
+    "Prompt keeps the frame header when a source is unavailable");
   assert.equal(await page.locator("[data-action=toggle-range]").isDisabled(), true);
+  await assertExplicitSend(page);
   assert.deepEqual(errors, []);
-  console.log("Analysis Agent widget: full-video default, saved frame ranges, role-specific run buttons, audio timeline, stable shell and saved Prompt fields PASS");
+  console.log("Analysis Agent widget: full-video default, saved frame ranges, role-specific run buttons, audio timeline, stable shell, saved Prompt fields and explicit sends PASS");
 } finally {
   await browser?.close();
   await new Promise(resolve => server.close(resolve));

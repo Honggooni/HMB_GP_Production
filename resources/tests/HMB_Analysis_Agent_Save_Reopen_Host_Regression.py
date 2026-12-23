@@ -115,6 +115,37 @@ async def exercise(engine, phase: str, out: Path) -> None:
         assert current["ack"] == request_id and current["error"] == expected_error, current
         return current
 
+    async def analyze_preview(node, shot_uuid: str, *, reanalyze: bool = False, guidance: str = "") -> None:
+        count = len(calls)
+        pending = command(node, "analyze", shot_uuid, confirmed_paid=True, reanalyze=reanalyze, guidance=guidance)
+        assert pending["running"]
+        async with asyncio.timeout(10):
+            while node.get_parameter_value(analysis.UI)["running"]:
+                await asyncio.sleep(.01)
+        view = node.get_parameter_value(analysis.UI)
+        assert not view["error"], view["status"]
+        assert len(calls) == count + 1 and view["slot"]["result"]["cache_key"] == calls[-1]
+        assert not view["slot"]["sent"]
+
+    def send_preview(node, shot_uuid: str) -> None:
+        view = node.get_parameter_value(analysis.UI)
+        assert view["shot_uuid"] == shot_uuid
+        slot = view["slot"]
+        count = len(calls)
+        sent = command(node, "send", shot_uuid, role=view["role"], source_id=slot["source_id"],
+                       cache_key=slot["result"]["cache_key"], categories=slot["categories"])
+        assert sent["slot"]["sent"] and len(calls) == count
+
+    async def expect_changed_source(prompt, shot_uuid: str, *, for_agent: bool) -> None:
+        count = len(calls)
+        try:
+            await prompt._hmb_prepare_shot_analysis(channel_uuid=CHANNEL, shot_uuid=shot_uuid, for_agent=for_agent)
+        except analysis._AnalysisStateError as error:
+            assert str(error)
+        else:
+            raise AssertionError("A replaced analysis source must require manual reanalysis and send")
+        assert len(calls) == count
+
     def prompt_document(prompt, shot_uuid: str) -> dict:
         state = prompt._current_state()
         key = prompt_module._prompt_document_key({"channel_uuid": CHANNEL, "shot_uuid": shot_uuid})
@@ -232,22 +263,21 @@ async def exercise(engine, phase: str, out: Path) -> None:
                     selected = command(node, "select_source", shot_uuid, kind="image", source_id=media["source_id"])
                     assert selected["slot"]["origin"] == "prompt"
                     assert selected["slot"]["source_id"] == media["source_id"]
-                if index > 1:
+                if index in (2, 3):
                     continue
-                pending = command(node, "analyze", shot_uuid, confirmed_paid=True,
-                    guidance=f"Fixture direction {index}" if index == 0 else "")
-                assert pending["running"]
-                async with asyncio.timeout(10):
-                    while node.get_parameter_value(analysis.UI)["running"]:
-                        await asyncio.sleep(.01)
-                assert not node.get_parameter_value(analysis.UI)["error"], node.get_parameter_value(analysis.UI)["error"]
-                auto = analysis.get_analysis_context(prompt, channel_uuid=CHANNEL, shot_uuid=shot_uuid, destination="agent")
-                assert [item["category"] for item in auto["items"]] == ["composition", "lighting_reference"]
+                await analyze_preview(node, shot_uuid, guidance=f"Fixture direction {index}" if index == 0 else "")
+                assert not analysis.get_analysis_context(prompt, channel_uuid=CHANNEL, shot_uuid=shot_uuid,
+                                                         destination="agent")
                 edits = {"result_text": "Revised lighting from the current shot"} if index == 0 else {}
                 command(node, "delivery", shot_uuid, categories=["lighting_reference" if index == 0 else "composition"],
                     results_only=index == 0, **edits)
+                assert not analysis.get_analysis_context(prompt, channel_uuid=CHANNEL, shot_uuid=shot_uuid,
+                                                         destination="agent")
+                if index == 4:
+                    continue  # An analyzed but unsent result must remain a preview across a cold reopen.
+                send_preview(node, shot_uuid)
                 assert_delivery(prompt, index)
-            assert len(calls) == 2 and calls[0] != calls[1]
+            assert len(calls) == len(set(calls)) == 3
             seed_prompt_documents(prompt)
             active_shot, upstream_shot, dormant_shot = (SHOTS[index]["shot_uuid"] for index in (0, 2, 3))
             active_original = deepcopy(prompt._current_state()["text"])
@@ -255,12 +285,9 @@ async def exercise(engine, phase: str, out: Path) -> None:
             upstream_original = prompt_document(prompt, upstream_shot)["text"]
             command(before, "select_shot", upstream_shot)
             command(before, "select_source", upstream_shot, kind="image", source_id=upstream_shot)
-            command(before, "analyze", upstream_shot, confirmed_paid=True)
-            async with asyncio.timeout(10):
-                while before.get_parameter_value(analysis.UI)["running"]:
-                    await asyncio.sleep(.01)
-            assert not before.get_parameter_value(analysis.UI)["error"]
-            assert len(calls) == len(set(calls)) == 3
+            await analyze_preview(before, upstream_shot)
+            assert prompt_document(prompt, upstream_shot)["text"] == upstream_original
+            send_preview(before, upstream_shot)
             upstream_fields = prompt_document(prompt, upstream_shot)["text"]
             assert upstream_fields["PROJECT_STYLE_LOOK"].startswith(upstream_original["PROJECT_STYLE_LOOK"] + "\n\n"), (
                 upstream_fields, upstream_original, before.get_parameter_value(analysis.UI)["status"],
@@ -272,6 +299,13 @@ async def exercise(engine, phase: str, out: Path) -> None:
             assert prompt_document(prompt, dormant_shot)["text"] == dormant_original
             assert analysis.get_analysis_context(prompt, channel_uuid=CHANNEL, shot_uuid=upstream_shot, destination="agent") == {}
             host.record("upstream_analysis_commits_to_exact_dormant_shot_and_preserves_artist_text_and_other_shots")
+            command(before, "select_shot", dormant_shot)
+            command(before, "select_source", dormant_shot, kind="image", source_id=dormant_shot)
+            await analyze_preview(before, dormant_shot)
+            command(before, "set_field", dormant_shot, field="PROJECT_STYLE_LOOK", text="Unsent style preview")
+            assert prompt_document(prompt, dormant_shot)["text"] == dormant_original
+            assert len(calls) == len(set(calls)) == 5
+            host.record("both_analysis_routes_require_send_and_preserve_unsent_previews")
             state = deepcopy(node.get_parameter_value(analysis.STATE))
             assert len(state["slots"]) == 5 and state["active"] == [CHANNEL, SHOTS[4]["shot_uuid"]]
             view = connections.describe(engine, node.name)
@@ -330,16 +364,33 @@ async def exercise(engine, phase: str, out: Path) -> None:
                 assert_delivery(prompt, index)
                 reused = command(node, "analyze", shot_uuid, confirmed_paid=True, guidance=view["slot"]["guidance"])
                 assert not reused["running"] and "재사용" in reused["status"]
+                assert_delivery(prompt, index)
             else:
                 assert not analysis.get_analysis_context(prompt, channel_uuid=CHANNEL, shot_uuid=shot_uuid, destination="agent")
+        unsent_agent = SHOTS[4]["shot_uuid"]
+        unsent_prompt = SHOTS[3]["shot_uuid"]
+        agent_preview = node.get_parameter_value(analysis.UI)
+        assert agent_preview["shot_uuid"] == unsent_agent
+        assert agent_preview["slot"]["result"] and not agent_preview["slot"]["sent"]
+        upstream_preview = command(before, "select_shot", unsent_prompt)["slot"]
+        assert not upstream_preview["sent"] and upstream_preview["fields"]["PROJECT_STYLE_LOOK"] == "Unsent style preview"
+        await prompt._hmb_prepare_shot_analysis(channel_uuid=CHANNEL, shot_uuid=unsent_agent, for_agent=True)
+        await prompt._hmb_prepare_shot_analysis(channel_uuid=CHANNEL, shot_uuid=unsent_prompt)
+        assert not analysis.get_analysis_context(prompt, channel_uuid=CHANNEL, shot_uuid=unsent_agent, destination="agent")
+        assert prompt_document(prompt, unsent_prompt)["text"] == expected["dormant_fields"]
         assert calls == []
+        host.record("cold_reopen_does_not_send_pending_prompt_or_agent_previews")
         first = SHOTS[0]["shot_uuid"]
         Image.new("RGB", (15, 11), color=(0, 0, 0)).save(source(first)["path"])
         assert analysis.get_analysis_context(prompt, channel_uuid=CHANNEL, shot_uuid=first, destination="agent") == {}
         assert_delivery(prompt, 1)
         host.record("second_process_restored_all_slots_reused_results_and_rejected_replaced_source", mock_analysis_calls=len(calls))
         scope = {"channel_uuid": CHANNEL, "shot_uuid": first}
-        await prompt._hmb_prepare_shot_analysis(**scope, for_agent=True)
+        await expect_changed_source(prompt, first, for_agent=True)
+        command(node, "select_shot", first)
+        await analyze_preview(node, first, reanalyze=True, guidance="Fixture direction 0")
+        assert not analysis.get_analysis_context(prompt, **scope, destination="agent")
+        send_preview(node, first)
         refreshed = analysis.get_analysis_context(prompt, **scope, destination="agent")
         assert len(calls) == 1 and refreshed["cache_key"] == calls[0]
         assert "edited_result" not in refreshed and refreshed["items"][0]["category"] == "lighting_reference"
@@ -348,12 +399,16 @@ async def exercise(engine, phase: str, out: Path) -> None:
         upstream = SHOTS[2]["shot_uuid"]
         old_text = prompt_document(prompt, upstream)["text"]["PROJECT_STYLE_LOOK"]
         Image.new("RGB", (15, 11), color=(20, 30, 40)).save(source(upstream)["path"])
-        await prompt._hmb_prepare_shot_analysis(channel_uuid=CHANNEL, shot_uuid=upstream)
+        await expect_changed_source(prompt, upstream, for_agent=False)
+        command(before, "select_shot", upstream)
+        await analyze_preview(before, upstream, reanalyze=True)
+        assert prompt_document(prompt, upstream)["text"]["PROJECT_STYLE_LOOK"] == old_text
+        send_preview(before, upstream)
         new_text = prompt_document(prompt, upstream)["text"]["PROJECT_STYLE_LOOK"]
         assert len(calls) == 2 and f"Lighting {calls[-1][12:24]}" in new_text
         assert old_text.split("\n\n")[-1] not in new_text
         assert_delivery(prompt, 1)
-        host.record("reopened_downstream_run_refreshes_each_changed_original_once_and_replaces_generated_fields",
+        host.record("reopened_changed_originals_require_explicit_reanalysis_and_send",
                     mock_analysis_calls=len(calls))
 
 

@@ -22,6 +22,8 @@ const promptFields = Object.freeze({
   VIDEO_VFX: ["VFX", "영상 작업 / 립싱크 / VFX"],
 });
 const firstPromptField = Object.keys(promptFields)[0];
+const roleLabels = {before:"Prompt", after:"Agent"};
+const sendLabels = {before:"Fromft 보내기", after:"Agent 보내기"};
 
 const escape = value => String(value ?? "").replace(/[&<>"']/g, char => ({
   "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;",
@@ -101,6 +103,17 @@ function canAnalyze(state, locked, pending, spec, intervals) {
   return state.slot?.kind !== "audio" || Boolean(spec && intervals.length && intervalTotal(intervals, "audio") <= 30);
 }
 
+function canSend(state) {
+  const {slot, source, role} = state;
+  return (role === "before" || role === "after") && !state.role_conflict &&
+    (!state.available_roles || list(state.available_roles).includes(role)) &&
+    !state.busy && !state.running && !renderLocked(state) &&
+    state.channel_uuid && state.shot_uuid && Number.isSafeInteger(state.revision) &&
+    list(state.shots).some(shot => shot?.shot_uuid === state.shot_uuid && !shot.busy) &&
+    source?.source_id && source.source_id === slot?.source_id && !slot.analysis_pending &&
+    slot.result?.cache_key && list(state.categories).some(key => list(slot.result.observations?.[key]).length);
+}
+
 function read(props) {
   let value = props?.value ?? props?.parameterValue ?? props?.data ?? props;
   if (typeof value === "string") {
@@ -173,8 +186,8 @@ const style = `
   .hmb-analysis .ha-header > b { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
   .hmb-analysis .ha-role { margin-inline: auto 14px; display: flex; flex: 0 0 auto; gap: 4px; padding: 2px; border: 1px solid #4b4b65; border-radius: 7px; background: #1b2030; }
   .hmb-analysis .ha-role button { width: 76px; padding: 2px 5px; white-space: nowrap; color: var(--role-ink); background: #131b2c; border-color: var(--role-line); }
-  .hmb-analysis .ha-role [data-role=before] { --role-ink: #ffc7e5; --role-line: #9c5d85; --role-on: #633655; }
-  .hmb-analysis .ha-role [data-role=after] { --role-ink: #b3f1ee; --role-line: #3d8c94; --role-on: #214d58; }
+  .hmb-analysis .ha-role [data-role=before], .hmb-analysis [data-destination=before] { --role-ink: #ffc7e5; --role-line: #9c5d85; --role-on: #633655; }
+  .hmb-analysis .ha-role [data-role=after], .hmb-analysis [data-destination=after] { --role-ink: #b3f1ee; --role-line: #3d8c94; --role-on: #214d58; }
   .hmb-analysis .ha-role [aria-pressed=true] { background: var(--role-on); box-shadow: inset 0 0 0 1px var(--role-line); }
   .hmb-analysis .ha-role-conflict { margin: 6px 8px 0; color: #fda7bd; }
   .hmb-analysis .ha-tabs { padding: 7px 8px 0; display: flex; gap: 5px; }
@@ -306,7 +319,14 @@ const style = `
   .hmb-analysis .ha-field-editor textarea { flex: 1 1 auto; min-height: 104px; }
   .hmb-analysis .ha-bottom { display: flex; justify-content: flex-end; align-items: center; gap: 6px; flex-wrap: wrap; }
   .hmb-analysis .ha-bottom button[data-action=analyze][data-primary] { min-height: 42px; padding: 6px 11px; font-size: 18px; }
-  .hmb-analysis .ha-status { margin-right: auto; color: #9ae2c7; overflow-wrap: anywhere; }
+  .hmb-analysis .ha-bottom button[data-action=send] { min-height: 42px; padding: 6px 10px; white-space: nowrap; font-weight: 700;
+    color: var(--role-ink); border-color: var(--role-line); background: var(--role-on); }
+  .hmb-analysis .ha-status { flex: 1 1 110px; min-width: 0; color: #9ae2c7; overflow-wrap: anywhere; }
+  @container (max-width: 430px) {
+    .hmb-analysis .ha-status { flex-basis: 100%; }
+    .hmb-analysis .ha-bottom button[data-action=analyze][data-primary] { font-size: 14px; padding-inline: 6px; }
+    .hmb-analysis .ha-bottom button[data-action=send] { padding-inline: 6px; }
+  }
   .hmb-analysis .ha-status[data-error=true] { color: #fda7bd; }
   .hmb-analysis [data-hmb-native-identity], .hmb-analysis [data-hmb-native-actions] { display: none; }
   .hmb-analysis[data-hmb-native-header=active] [data-hmb-native-identity],
@@ -317,6 +337,7 @@ const style = `
 `;
 
 function analysisStatus(state) {
+  if (!state.error && !state.status && !state.busy && state.slot?.sent) return "선택한 샷에 전송 완료";
   if (!state.error) return state.status || (state.slot?.result?.cache_hit ? "저장 결과 재사용" : "");
   const detail = state.status || state.error;
   return /[가-힣]/.test(detail) ? detail : "분석을 완료하지 못했습니다. 입력과 연결 상태를 확인하세요.";
@@ -346,7 +367,7 @@ function render(state, view, locked, pending, notice) {
   const editDisabled = locked || renderLocked(state) || pending || busy || !active;
   const sourceLabel = role === "before" ? "샷 참고 소스" : "Prompt 참고 소스";
   const sourceCount = list(state.sources).length;
-  const roles = [["before", "To Prompt"], ["after", "To Agent"]].map(([key, label]) => {
+  const roles = Object.entries(roleLabels).map(([key, label]) => {
     const available = availableRoles.includes(key) && !shots.some(shot => renderLocked(state, shot.shot_uuid));
     return `<button type="button" data-role="${key}" aria-pressed="${role === key}"${disabled(locked || pending || busy || state.running === true || !available)}${available ? "" : ' title="이 위치에 연결된 Analysis Agent가 있습니다."'}>${label}</button>`;
   }).join("");
@@ -418,15 +439,19 @@ function render(state, view, locked, pending, notice) {
     <label class="ha-field-editor" role="tabpanel"><b>${promptFields[field][1]}</b>
       <textarea class="nowheel" data-field-text="${field}" maxlength="${field === "VIDEO_VFX" ? 20000 : 6000}" aria-label="${promptFields[field][1]}" placeholder="분석이 완료되면 입력 문구가 표시됩니다."${disabled(editDisabled || !details)}>
 ${escape(fieldText)}</textarea></label>
-    <small class="ha-result-help">선택된 샷의 Prompt에 반영됩니다. 정확한 문자열은 확인된 원문만 입력하세요.</small>
+    <small class="ha-result-help">‘${sendLabels.before}’를 눌러야 이 샷의 Prompt에 반영됩니다. 정확한 문자열은 확인된 원문만 입력하세요.</small>
     ${categoryGroup}</fieldset>` : `<fieldset class="ha-review" data-ha-key="review"><legend>이 샷에 가져올 결과</legend>${categoryGroup}
     ${usable && !details ? '<div class="ha-subtle" data-analysis-result-hint>분석이 완료되면 결과가 있는 항목을 선택할 수 있습니다.</div>' : ""}
-    <small class="ha-result-help">선택 항목이 없으면 분석 결과 전체를 사용합니다. 아래 내용을 수정하면 해당 샷에 저장됩니다. 내용을 비우면 자동 생성 문구로 복원됩니다.</small>
+    <small class="ha-result-help">‘${sendLabels.after}’를 눌러야 전달됩니다. 선택 항목이 없으면 전체 결과를 사용합니다. 내용을 비우면 분석 문구로 복원됩니다.</small>
     <textarea class="nowheel ha-result-text" data-result-text maxlength="26000" aria-label="분석 결과 편집" placeholder="분석이 완료되면 결과가 표시됩니다."${disabled(editDisabled || !details)}>${escape(resultText)}</textarea>
   </fieldset>`;
+  // Replace the send target if another Shot or result arrives mid-gesture.
+  const sendKey = JSON.stringify([state.channel_uuid, state.shot_uuid, role, slot.source_id, result.cache_key, result.manual_run_id]);
   const actions = `<div class="ha-bottom" data-ha-key="actions"><span class="ha-status" role="status" data-error="${Boolean(notice || state.error)}" title="${escape(state.error ? [state.status,state.error].filter(Boolean).join(" · ") : "")}">${escape(notice || analysisStatus(state))}</span>
     ${busy ? `<button type="button" data-action="cancel"${disabled(locked || pending)}>분석 취소</button>` : ""}
-    <button type="button" data-action="analyze" data-primary${disabled(!canAnalyze(state, locked, pending, spec, intervals))}>${role === "before" ? "To Prompt" : "To Agent"} ${result.cache_key ? "재분석" : "실행"}</button></div>`;
+    <button type="button" data-action="send" data-ha-key="send:${escape(sendKey)}" data-destination="${role}"${disabled(editDisabled || !canSend(state))}
+      title="선택한 샷의 ${roleLabels[role]}에 현재 분석 결과를 ${slot.sent ? "다시 " : ""}보냅니다.">${sendLabels[role]}</button>
+    <button type="button" data-action="analyze" data-primary${disabled(!canAnalyze(state, locked, pending, spec, intervals))}>${roleLabels[role]} ${result.cache_key ? "재분석" : "실행"}</button></div>`;
   return `<style>${style}</style><div class="hmb-analysis nodrag nopan" data-hmb-analysis-widget data-hmb-color-lut-widget
     data-hmb-node-type="HMBAnalysisAgent" data-hmb-native-node-type="HMBAnalysisAgent"${view.nativeHeader ? ' data-hmb-native-header="active"' : ""}>
     <header class="ha-header group"><span class="ha-mark ha-brand">◈</span><b class="ha-brand">HMB Analysis Agent</b>
@@ -497,7 +522,10 @@ function patchPaintNode(current, next, scopeChanged) {
     if (current.getAttribute(attr.name) !== attr.value) current.setAttribute(attr.name, attr.value);
   }
   if (textarea) {
-    if (scopeChanged || current.defaultValue !== next.defaultValue) {
+    // Result editors render their active draft explicitly. Even when the
+    // generated text is identical, a new result must retire the old draft.
+    if (scopeChanged || current.defaultValue !== next.defaultValue ||
+        current.matches("[data-field-text],[data-result-text]")) {
       if (current.defaultValue !== next.defaultValue) current.defaultValue = next.defaultValue;
       if (current.value !== next.value) current.value = next.value;
     }
@@ -809,18 +837,30 @@ function hmbNativeStockSafetyImplementation(container, props = {}) {
     event.preventDefault(); rows[index] = row; setIntervals(rows, index);
   }
 
-  function deliver(includeText = false) {
-    clearTimeout(deliveryTimer);
-    const route = destinations();
-    const fields = {categories: selectedCategories(), ...route};
+  function previewFields(includeText = false) {
+    const fields = {categories: selectedCategories(), ...destinations()};
     const textChanged = matchesDraft(view.resultTextDraft, state) &&
       view.resultTextDraft.value !== String(state.result_text ?? "");
     if (includeText || textChanged) {
       fields.result_text = frame.querySelector("[data-result-text]")?.value ?? "";
       fields.result_text_categories = list(view.resultTextDraft?.categories);
     }
+    return fields;
+  }
+
+  function savePreview(includeText = false) {
+    clearTimeout(deliveryTimer);
+    const fields = previewFields(includeText);
     view.deliveryDraft = {shot_uuid: state.shot_uuid, ...fields};
     command("delivery", fields);
+  }
+
+  function sendPreview() {
+    if (!canSend(state)) return;
+    clearTimeout(deliveryTimer);
+    const draft = dirtyPromptField();
+    command("send", {role: state.role, source_id: state.slot.source_id, cache_key: state.slot.result.cache_key,
+      ...previewFields(), ...(draft ? {field: draft.field, text: draft.value} : {})});
   }
 
   function dirtyPromptField() {
@@ -854,7 +894,7 @@ function hmbNativeStockSafetyImplementation(container, props = {}) {
     } else if (matchesDraft(view.resultTextDraft, state) &&
         view.resultTextDraft.value !== String(state.result_text ?? "")) {
       queuedNavigation = next;
-      deliver(true);
+      savePreview(true);
     } else {
       finishNavigation(next);
     }
@@ -879,6 +919,8 @@ function hmbNativeStockSafetyImplementation(container, props = {}) {
     const action = button.dataset.action;
     if (action === "analyze") {
       command(action, {...configuration(), confirmed_paid: true, reanalyze: Boolean(state.slot?.result?.cache_key)});
+    } else if (action === "send") {
+      sendPreview();
     } else if (action === "toggle-range") {
       rangeDragCleanup?.();
       if (state.slot?.kind === "video") view.videoRangesEnabled = !view.videoRangesEnabled;
@@ -897,17 +939,18 @@ function hmbNativeStockSafetyImplementation(container, props = {}) {
 
   function change(event) {
     const control = event.target;
+    if (pending?.action === "send") return;
     if (control.matches("[data-kind]")) {
       view.kind = control.value;
       paint();
     } else if (control.matches("[data-source]") && control.value) {
       command("select_source", {kind: view.kind, source_id: control.value});
     } else if (control.matches("[data-category],[data-results-only]")) {
-      deliver();
+      savePreview();
     } else if (control.matches("[data-result-text]")) {
       if (control.value !== String(state.result_text ?? "")) {
         clearTimeout(deliveryTimer);
-        deliveryTimer = setTimeout(() => { if (!pending) deliver(true); }, 0);
+        deliveryTimer = setTimeout(() => { if (!pending) savePreview(true); }, 0);
       } else view.resultTextDraft = null;
     } else if (control.matches("[data-field-text]")) {
       clearTimeout(deliveryTimer);
@@ -929,6 +972,12 @@ function hmbNativeStockSafetyImplementation(container, props = {}) {
   function holdCanvasInput(event) {
     if (event.button === 1) return;
     const target = event.target;
+    // Keep the live draft focused until click. A blur-save on a slow mouse
+    // press would disable Send before the pointer is released.
+    if (event.type === "mousedown" && event.button === 0 && target.closest?.("[data-action=send]") &&
+        frame.contains(doc.activeElement) && doc.activeElement.matches("[data-field-text],[data-result-text]")) {
+      event.preventDefault();
+    }
     if (target.closest?.("button,input,select,textarea,video,audio") &&
         !target.closest("[data-hmb-native-actions],[data-hmb-native-identity]")) event.stopPropagation();
   }
@@ -985,8 +1034,10 @@ function hmbNativeStockSafetyImplementation(container, props = {}) {
       const contextChanged = state.channel_uuid !== previous.channel_uuid || state.shot_uuid !== previous.shot_uuid ||
         state.role !== previous.role || state.slot?.kind !== previous.slot?.kind;
       const sourceChanged = contextChanged || state.slot?.source_id !== previous.slot?.source_id;
-      if (sourceChanged) queuedNavigation = null;
-      if (pending && state.ack === pending.id && (pending.action !== "delivery" ||
+      const resultChanged = sourceChanged || state.slot?.result?.cache_key !== previous.slot?.result?.cache_key ||
+        state.slot?.result?.manual_run_id !== previous.slot?.result?.manual_run_id;
+      if (resultChanged) queuedNavigation = null;
+      if (pending && state.ack === pending.id && (!["delivery","send"].includes(pending.action) ||
           (state.channel_uuid === pending.channel_uuid && state.shot_uuid === pending.shot_uuid))) {
         displayPage = null;
         const completedAction = pending.action;
@@ -998,7 +1049,7 @@ function hmbNativeStockSafetyImplementation(container, props = {}) {
           queuedNavigation = null;
         } else {
           view.resultTextDraft = null;
-          if (completedAction === "set_field") view.fieldDraft = null;
+          if (completedAction === "set_field" || completedAction === "send") view.fieldDraft = null;
           if (queuedNavigation) {
             const next = queuedNavigation;
             // A host update in this turn can still replace the Shot or source.
@@ -1012,14 +1063,16 @@ function hmbNativeStockSafetyImplementation(container, props = {}) {
           }
         }
       }
-      if (sourceChanged) {
-        // Late blur and pointer events belong to the previous source.
+      if (resultChanged) {
+        // Late blur and pointer events belong to the previous result.
         clearTimeout(deliveryTimer);
-        rangeDragCleanup?.();
-        if (contextChanged) view.kind = state.slot?.kind || "image";
         view.deliveryDraft = null;
         view.resultTextDraft = null;
         view.fieldDraft = null;
+      }
+      if (sourceChanged) {
+        rangeDragCleanup?.();
+        if (contextChanged) view.kind = state.slot?.kind || "image";
         view.intervalDraft = null;
         view.selectedInterval = 0;
         view.videoRangesEnabled = false;

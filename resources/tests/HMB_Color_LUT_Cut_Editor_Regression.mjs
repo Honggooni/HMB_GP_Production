@@ -291,6 +291,7 @@ try {
   const slider = await scrub.boundingBox();
   await scrub.click({position:{x:Math.floor(slider.width*.63),y:Math.floor(slider.height/2)}});
   await page.waitForFunction(() => document.querySelector(".ct-playing").textContent.includes("e202s002c001"));
+  assert.equal(await el("[data-hmb-cut-playing]").count(),0,"Seeking inside the monitor must not start playback");
   await scrub.press("End");
   await page.waitForFunction(() => document.querySelector(".ct-playing").textContent.includes("e202s003c001"));
   await scrub.press("Home");
@@ -319,6 +320,110 @@ try {
   await trim(".ct-in", -5);
   await trim(".ct-out", 5);
   assert.deepEqual(await timeline(), initial);
+  // Observe the decoded video uploaded to the large monitor, not just the HUD.
+  await page.evaluate(()=>{
+    const canvas=document.querySelector('canvas[aria-label="편집 영상"]');
+    const gl=canvas.getContext("webgl2"), ctx=gl || canvas.getContext("2d");
+    const fn=gl?"texImage2D":"drawImage", draw=ctx[fn];
+    ctx[fn]=function(...args){
+      const result=draw.apply(ctx,args);
+      const media=gl?args.at(-1):args[0];
+      if(media instanceof HTMLVideoElement)window.drawnCut=[new URL(media.src).pathname,1+Math.round(media.currentTime*24)];
+      return result;
+    };
+    window.endTrimCheck=()=>{delete ctx[fn];};
+    window.cutNodes=[...document.querySelectorAll(".ct-item")];
+  });
+  const painted = f => page.waitForFunction(n=>window.drawnCut?.[0]==="/external/1.mp4" && window.drawnCut[1]===n,f);
+  const followingX = async () => (await el(".ct-item").nth(2).boundingBox()).x;
+  const beforeX=await followingX();
+  const inHandle=el(".ct-in").nth(1), outHandle=el(".ct-out").nth(1);
+  const back=el("[data-cut-prev]"), forward=el("[data-cut-next]");
+  await inHandle.click();
+  await forward.click();
+  await painted(3);
+  const oneShorter=structuredClone(initial);
+  oneShorter[1].b++;
+  assert.deepEqual(await timeline(),oneShorter);
+  assert.ok(await followingX()<beforeX);
+  assert.match(await el(".ct-total").textContent(),/75f · 3\.13초/);
+  assert.match(await el(".ct-position").textContent(),/시작 .*0:03\.13 · F3$/);
+  assert.equal(await scrub.getAttribute("max"),"3124999");
+  await page.keyboard.press("ArrowLeft");
+  await painted(2);
+  assert.deepEqual(await timeline(),initial);
+  assert.equal(await followingX(),beforeX);
+  await outHandle.click();
+  await page.keyboard.press("ArrowLeft");
+  await painted(19);
+  assert.deepEqual(await timeline(),initial.map((c,i)=>i===1?{...c,e:19}:c));
+  await forward.click();
+  await painted(20);
+  assert.deepEqual(await timeline(),initial);
+  assert.ok(await page.evaluate(()=>window.cutNodes.every((c,i)=>c===document.querySelectorAll(".ct-item")[i])));
+  // Clamp at a single frame and at the real source edge, with one undo per edit.
+  await outHandle.press("Home");
+  assert.ok(await back.isDisabled());
+  assert.equal((await timeline())[1].e,2);
+  await forward.click();
+  await painted(3);
+  await undo();
+  assert.equal((await timeline())[1].e,2);
+  await undo();
+  assert.deepEqual(await timeline(),initial);
+  await el(".ct-in").first().click();
+  assert.ok(await back.isEnabled(),"The first clip may extend back to the first source frame");
+  await back.click();
+  assert.equal((await timeline())[0].b,1);
+  assert.ok(await back.isDisabled());
+  await page.keyboard.press("ArrowRight");
+  assert.deepEqual(await timeline(),initial);
+  await el(".ct-out").last().click();
+  assert.ok(await forward.isEnabled(),"The last clip may extend to the last source frame");
+  await forward.click();
+  assert.equal((await timeline())[3].e,21);
+  await undo();
+  assert.deepEqual(await timeline(),initial);
+  await inHandle.click();
+  await el(".cl-screen").focus();
+  await page.keyboard.press("ArrowRight");
+  await painted(3);
+  assert.deepEqual(await timeline(),initial,"Monitor stepping leaves every cut unchanged");
+  await page.keyboard.press("Shift+ArrowRight");
+  await painted(8);
+  await page.keyboard.press("ArrowDown");
+  await page.waitForFunction(()=>window.drawnCut?.[0]==="/external/2.mp4");
+  await page.keyboard.press("ArrowUp");
+  await painted(2);
+  await outHandle.click();
+  await back.click();
+  await page.keyboard.press("Shift+ArrowLeft");
+  await painted(14);
+  const shorter=initial.map((c,i)=>i===1?{...c,e:14}:c);
+  assert.deepEqual(await timeline(),shorter,"Shift on the transport adjusts the selected edge without reordering cuts");
+  await page.keyboard.press("Space");
+  await page.waitForFunction(()=>window.drawnCut?.[0]==="/external/2.mp4");
+  assert.equal(await el("[data-cut-review]").count(),1);
+  assert.equal(await outHandle.getAttribute("aria-pressed"),"true");
+  await page.waitForFunction(()=>window.drawnCut?.[0]==="/external/1.mp4");
+  await page.keyboard.press("Space");
+  await painted(14);
+  assert.equal(await el("[data-hmb-cut-playing]").count(),0);
+  assert.deepEqual(await timeline(),shorter);
+  await undo();
+  assert.equal((await timeline())[1].e,19);
+  await page.keyboard.press("Control+Shift+z");
+  assert.deepEqual(await timeline(),shorter);
+  await undo();
+  await undo();
+  assert.deepEqual(await timeline(),initial);
+  await inHandle.click();
+  await page.keyboard.press("Space");
+  await page.waitForFunction(()=>window.drawnCut?.[0]==="/external/0.mp4");
+  await page.keyboard.press("Escape");
+  await painted(2);
+  assert.equal(await el("[data-cut-review],[data-hmb-cut-playing],[data-trim]").count(),0);
+  await page.evaluate(()=>window.endTrimCheck());
   await el(".ct-delete").nth(1).click();
   assert.equal(await count(), 3);
   await undo();
@@ -350,7 +455,16 @@ try {
   await el(".ct-delete").nth(2).click();
   assert.equal(await count(), 5);
 
-  await el(".ct-clip").first().click();
+  // Pause in the click task so transport tests start on an exact frame even on slow GPUs.
+  const selectAndPause = async target => {
+    assert.ok(await target.evaluate(button=>{
+      button.click();
+      if(!document.querySelector("[data-hmb-cut-playing]"))return false;
+      document.querySelector("[data-cut-play]").click();
+      return true;
+    }),"Clicking a source or cut starts playback immediately");
+  };
+  await selectAndPause(el(".ct-clip").first());
   // Advancing within the same clip moves the playhead without re-announcing
   // the same mute state or invalidating the rest of the transport on each frame.
   const stepped = await page.evaluate(() => {
@@ -370,13 +484,42 @@ try {
     return {moved:before!==first && first!==second, restored:before===position.textContent, writes};
   });
   assert.deepEqual(stepped, {moved:true, restored:true, writes:0});
+  const monitor = el(".cl-screen"), toggle = el(".cl-screen [data-preview-toggle]");
   const focusVideo = async () => {
-    await el(".cl-screen").click({position:{x:64,y:72}});
+    await monitor.focus();
     assert.equal(await el(".cl-screen:focus").count(),1);
   };
   const frameNumber = async () => Number((await el(".ct-position").textContent()).match(/F(\d+)$/)[1]);
   const isPlaying = async () => await el("[data-hmb-cut-playing]").count() === 1;
   const beforeKeys = await timeline();
+  const checkToggle = async action => {
+    assert.equal(await toggle.count(),1);
+    assert.equal(await toggle.getAttribute("data-action"),action);
+    assert.ok(await toggle.evaluate(icon => {
+      const area=icon.closest(".cl-screen").getBoundingClientRect(), box=icon.getBoundingClientRect();
+      return !icon.hidden && box.width>0 && box.height>0 &&
+        Math.abs(box.left+box.width/2-area.left-area.width/2)<2 &&
+        Math.abs(box.top+box.height/2-area.top-area.height/2)<2;
+    }),"The playback indicator is centered on the video");
+  };
+  // Both the video surface and its center toggle once, even through a scaled Flow viewport.
+  await el("[data-view=original]").click();
+  await monitor.hover({position:{x:64,y:72}});
+  await checkToggle("play");
+  await monitor.click({position:{x:64,y:72}});
+  assert.ok(await isPlaying());
+  assert.equal(await el(".cl-screen:focus").count(),1);
+  await checkToggle("pause");
+  await page.waitForFunction(() => !document.querySelector(".ct-position").textContent.endsWith("F2"));
+  await monitor.click();
+  assert.ok(!await isPlaying());
+  await checkToggle("play");
+  const pausedFrame = await frameNumber();
+  await page.evaluate(() => new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+  assert.equal(await frameNumber(),pausedFrame);
+  assert.deepEqual(await timeline(),beforeKeys);
+  assert.deepEqual(await page.evaluate(()=>window.commands),[]);
+  await selectAndPause(el(".ct-clip").first());
   await page.evaluate(() => {
     window.leakedKeys = [];
     window.addEventListener("keydown", e => {
@@ -394,11 +537,13 @@ try {
   await page.keyboard.down("Space");
   await page.keyboard.up("Space");
   assert.ok(await isPlaying());
+  await checkToggle("pause");
   await page.waitForFunction(() => !document.querySelector(".ct-position").textContent.endsWith("F2"));
   await page.keyboard.press("Space");
   assert.ok(!await isPlaying());
+  await checkToggle("play");
   assert.deepEqual(await page.evaluate(() => window.leakedKeys), []);
-  await el(".ct-clip").nth(1).click();
+  await selectAndPause(el(".ct-clip").nth(1));
   await focusVideo();
   await page.keyboard.press("ArrowLeft");
   assert.equal(await frameNumber(),20);
@@ -416,12 +561,19 @@ try {
   assert.deepEqual(idleFrames.slice(0,5).map(s => s.frame[0]), [
     "rgb(244, 114, 182)", "rgb(59, 130, 246)", "rgb(16, 185, 129)", "rgb(139, 92, 246)", "rgb(234, 179, 8)"
   ], "All five Generator shot colors remain visible");
+  assert.equal(idleFrames.filter(s=>s.selected).length,0);
+  assert.equal(await el(".ct-selected .ct-marker").count(),1);
   await el(".ct-source").nth(6).click();
+  assert.ok(await isPlaying());
+  await page.keyboard.press("Space");
+  assert.ok(!await isPlaying());
+  await page.keyboard.press("ArrowUp");
   const selectedFrames = await frameStyles();
   assert.ok(!idleFrames[6].selected && selectedFrames[6].selected);
+  assert.equal(selectedFrames.filter(s=>s.selected).length,1);
+  assert.equal(await el(".ct-selected,.ct-marker,.ct-clip[aria-pressed=true]").count(),0);
   assert.deepEqual(selectedFrames.map(s => s.frame), idleFrames.map(s => s.frame), "Keep every Generator border and thumbnail size");
   for (const group of [idleFrames,selectedFrames]) {
-    assert.equal(group.filter(s => s.selected).length,1);
     for (const item of group) {
       assert.equal(item.buttonFilter,"none");
       assert.equal(item.filter,item.selected ? "none" : "brightness(0.6) saturate(0.8)");
@@ -444,21 +596,77 @@ try {
   assert.deepEqual(await timeline(),beforeKeys);
   const parked = await frameNumber();
   await el("[data-view=compare]").click();
-  await el("[data-wipe-handle]").focus();
+  const wipe = el("[data-wipe-handle]");
+  const handleBox = await wipe.boundingBox(), monitorBox = await monitor.boundingBox();
+  const handleY = handleBox.y+handleBox.height/2;
+  await page.mouse.move(handleBox.x+handleBox.width/2,handleY);
+  await page.mouse.down();
+  await page.mouse.move(monitorBox.x+monitorBox.width*.75,handleY,{steps:5});
+  await page.mouse.up();
+  assert.ok(Math.abs(Number(await wipe.getAttribute("aria-valuenow"))-75)<=1);
+  assert.ok(!await isPlaying(),"Dragging the comparison handle must not toggle playback");
+  await wipe.focus();
   await page.keyboard.press("ArrowLeft");
   assert.equal(await frameNumber(),parked);
   await el("[data-view=original]").click();
   await page.keyboard.press("Space");
   assert.ok(!await isPlaying());
+  // Same file, two independent ranges. The hidden cut must never cap source playback.
+  const top = el(".ct-source").nth(1), cut = el(".ct-clip").nth(1);
+  const editMax=String(Math.round(beforeKeys.reduce((n,c)=>n+c.e-c.b+1,0)*1e6/24)-1);
+  await cut.click();
+  assert.ok(await isPlaying());
+  assert.equal(await el(".ct-source[aria-pressed=true]").count(),0);
+  assert.equal(await cut.getAttribute("aria-pressed"),"true");
+  assert.equal(await scrub.getAttribute("max"),editMax);
+  await top.click();
+  assert.ok(await isPlaying());
+  assert.equal(await scrub.getAttribute("max"),"1999999");
+  assert.equal(await top.getAttribute("aria-pressed"),"true");
+  assert.equal(await el(".ct-selected,.ct-marker,.ct-clip[aria-pressed=true]").count(),0);
+  assert.equal(await el("[data-cut-copy]").isDisabled(),true);
+  assert.equal(await el(".cl-grade-body").evaluate(b=>b.inert),true);
+  await page.waitForFunction(()=>Number(document.querySelector(".ct-position").textContent.split("F").pop())>20);
+  assert.match(await el(".ct-playing").textContent(),/원본 전체 · e202s001c001/);
+  await selectAndPause(top);
+  assert.equal(await frameNumber(),1);
+  await top.press("Shift+ArrowRight");
+  assert.equal(await frameNumber(),6);
+  await scrub.press("End");
+  assert.equal(await frameNumber(),48);
+  await el(".ct-out").first().hover();
+  await page.mouse.down();
+  await page.keyboard.press("Escape");
+  await page.mouse.up();
+  assert.equal(await top.getAttribute("aria-pressed"),"true");
+  assert.equal(await frameNumber(),48);
+  await top.click();
+  await page.waitForFunction(()=>document.querySelector(".ct-position").textContent.endsWith("F48") &&
+    !document.querySelector("[data-hmb-cut-playing]"));
+  assert.equal(await top.getAttribute("aria-pressed"),"true");
+  await cut.click();
+  assert.ok(await isPlaying());
+  assert.equal(await el(".ct-source[aria-pressed=true]").count(),0);
+  assert.equal(await el(".ct-selected .ct-marker").count(),1);
+  assert.equal(await el(".cl-grade-body").evaluate(b=>b.inert),false);
+  await page.waitForFunction(()=>document.querySelector(".ct-clip[aria-pressed=true]") === document.querySelectorAll(".ct-clip")[2]);
+  assert.match(await el(".ct-info").textContent(),/e202s002c001 · F1 – F48/);
+  assert.equal(await el(".ct-item").nth(2).locator(".ct-film canvas").first().evaluate(c=>getComputedStyle(c).filter),"none");
+  assert.equal(await el(".ct-item").nth(1).locator(".ct-film canvas").first().evaluate(c=>getComputedStyle(c).filter),"brightness(0.6) saturate(0.8)");
+  await selectAndPause(cut);
+  assert.equal(await frameNumber(),beforeKeys[1].b);
+  assert.equal(await scrub.getAttribute("max"),editMax);
+  assert.deepEqual(await timeline(),beforeKeys);
+  assert.deepEqual(await page.evaluate(()=>window.commands),[]);
   await el(".ct-clip").first().click();
-  await el("[data-cut-play]").click();
+  assert.ok(await isPlaying());
   await page.waitForFunction(() => document.querySelector(".ct-playing").textContent.includes("e202s001c001"));
   await el("[data-cut-play]").click();
   await el("[data-view=boundary]").click();
   await el(".ct-half").nth(1).waitFor({state:"visible"});
   assert.equal(await el(".ct-half").count(), 2);
-  await el("[data-view=graded]").click();
-  await el(".ct-clip").first().click();
+  await selectAndPause(el(".ct-clip").first());
+  assert.equal(await el("[data-view=graded]").getAttribute("aria-pressed"),"true");
   await el("[data-cut-next]").click();
   await el("[data-cut-split]").click();
   const split = await timeline();
@@ -480,7 +688,7 @@ try {
   assert.equal(await el("[data-action=refresh_cut_gallery]").count(),1);
   assert.equal(await el(".ct-refresh").textContent(),"새로고침");
   const beforeRefresh = await timeline();
-  await el(".ct-clip").nth(2).click();
+  await selectAndPause(el(".ct-clip").nth(2));
   await el("[data-cut-next]").click();
   const activeBefore = await frameNumber();
   assert.equal(activeBefore,beforeRefresh[2].b+1);
@@ -519,6 +727,7 @@ try {
   });
   await el(".ct-none").waitFor({state:"visible"});
   assert.equal(await el("button.ct-drop").count(), 0);
+  assert.ok(await toggle.isHidden(),"An empty monitor has no playback action");
   assert.ok(!await el(".cl-seam").isVisible());
   assert.ok(!await el(".cl-label").first().isVisible());
   const hints = await el(".ct-none,.cl-empty,.ct-drop").evaluateAll(items => items.map(item => {
@@ -536,6 +745,16 @@ try {
   assert.deepEqual((await timeline()).map(c=>c.id),["clip1"]);
   await el(".ct-delete").click();
   assert.ok(await el("button.ct-drop").isEnabled());
+  // Each source is quantized separately to at least one output frame.
+  await page.evaluate(()=>window.echo({gallery:window.savedSources.map((s,i)=>i===1?{...s,fps:60,frames:120}:s),
+    timeline:[{id:"clip0",b:1,e:24},{id:"clip1",b:1,e:1},{id:"clip1",b:3,e:3}]}));
+  assert.match(await el(".ct-total").textContent(),/26f · 1\.08초/);
+  await el(".ct-out").first().click();
+  await page.keyboard.press("Space");
+  await page.waitForFunction(()=>document.querySelector(".ct-playing").textContent.includes("e202s001c001"));
+  await page.keyboard.press("Escape");
+  assert.deepEqual((await timeline()).map(c=>[c.b,c.e]),[[1,24],[1,1],[3,3]]);
+  await page.evaluate(()=>window.echo({gallery:window.savedSources,timeline:[]}));
   await el("[data-cut-load]").click();
   assert.deepEqual(await page.evaluate(() => window.commands.map(c=>[c.action,c.gallery===true])),
     [["refresh_cut_gallery",false],["browse_video",true]]);
@@ -544,10 +763,12 @@ try {
   assert.deepEqual(clipped, [], "The status and timeline must fit every supported size");
   assert.deepEqual(errors, []);
   console.log(JSON.stringify({result:"PASS", library, fullGallery:7, pixelScroll:true, overlayScrub:true,
-    wheelPixels:partial.offset-1, dragPixels:released.offset, previewShare:layout.previewShare,
+    wheelPixels:partial.offset-1, dragPixels:released.offset, previewShare:layout.previewShare, fineTrim:true, decodedEdges:true,
+    reviewLoop:true, redo:true, mixedFPS:true, exclusiveSelection:true, fullSourcePlayback:true, clickRestart:true,
     emptyPanels:3, resizeCases:sizes.length, zoom:0.72, ripple:true, undo:true, audio:true,
     duplicateClips:true, playbackBoundary:true, split:true, grade:true, lock:true, cleanup:true,
-    refreshGallery:true, retainedPlayhead:true, unavailableSource:true, startup}));
+    refreshGallery:true, retainedPlayhead:true, unavailableSource:true,
+    monitorClick:true, centeredToggle:true, comparisonDrag:true, startup}));
 } finally {
   await browser.close();
 }

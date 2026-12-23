@@ -20,7 +20,7 @@ from _hmb_node_controls import (
 )
 from _hmb_analysis_delivery import (
     ANALYSIS_RESULT_TEXT_LIMIT, analysis_payload_sha256, invalidate_resolved_analysis_consumer,
-    _ROLES, _AnalysisStateError, _OtherShotAnalyzing, _analysis_role, _edited_result,
+    _ROLES, _AnalysisStateError, _analysis_role, _delivered_slot, _edited_result,
     _find_analysis_node, _live_analysis_nodes, _prompt_analysis_originals, _reference_tokens,
     _registered_node_class, _scope, analysis_render_input_preview, get_analysis_context,
     get_analysis_original, get_analysis_originals, get_analysis_results_only,
@@ -175,7 +175,22 @@ def _default_slot() -> dict:
             "result": {}, "stamp": [], "categories": [], "analysis_pending": False,
             "edited_result": "", "edited_categories": [], "field_overrides": {},
             "applied": False, "prompt_applied": False, "results_only": False,
-            "send_agent": True, "send_original": False, "original_stamp": []}
+            "send_agent": False, "send_original": False, "original_stamp": [], "delivered": {}}
+
+
+# Only the reviewed result is routed. Editing the preview must not silently
+# replace the last delivery, even when a reanalysis reuses the same cache key.
+_DELIVERY_FIELDS = ("source_id", "stamp", "result", "categories", "edited_result", "edited_categories",
+                    "field_overrides", "model", "guidance", "start", "end", "full_video", "frame_ranges", "time_ranges")
+
+
+def _delivery_snapshot(slot: dict, role: str) -> dict:
+    return {"role": role, **{name: copy.deepcopy(slot[name]) for name in _DELIVERY_FIELDS}}
+
+
+def _preview_sent(slot: dict, role: str) -> bool:
+    sent = slot.get("delivered", {})
+    return bool(sent) and sent.get("role") == role and all(sent[name] == slot[name] for name in _DELIVERY_FIELDS)
 
 
 def _selected_result_items(slot: dict) -> list[dict]:
@@ -286,8 +301,7 @@ def _normalize_slot(value: Any) -> dict:
         slot["categories"] = [key for key in ANALYSIS_CATEGORIES[kind] if key in categories]
     if result and _valid_stamp(stamp) and isinstance(categories, list):
         selected = [key for key in result["observations"] if key in categories]
-        slot.update(result=result, stamp=list(stamp), categories=selected,
-                    prompt_applied=value.get("prompt_applied") is True)
+        slot.update(result=result, stamp=list(stamp), categories=selected)
         edited_categories = value.get("edited_categories")
         if isinstance(edited_categories, list):
             slot.update(edited_result=_text(value.get("edited_result"), ANALYSIS_RESULT_TEXT_LIMIT),
@@ -300,10 +314,19 @@ def _normalize_slot(value: Any) -> dict:
     original = (value.get("applied") is True
                 and value.get("send_original", value.get("send_original_to_generator")) is True
                 and _valid_stamp(original_stamp))
-    send_agent = value.get("send_agent", True) is True
-    slot.update(send_agent=send_agent, send_original=original,
-        original_stamp=list(original_stamp) if original else [],
-        applied=original or (bool(slot["result"]) and send_agent))
+    # Legacy saves automatically set applied/send_agent on analysis completion.
+    # Keep their previews and authored Prompt fields, never infer a manual send.
+    sent = value.get("delivered")
+    if (isinstance(sent, dict) and sent.get("role") in _ROLES
+            and sent.get("source_id") == slot["source_id"] and slot["source_id"]
+            and all(name in sent for name in _DELIVERY_FIELDS)):
+        # Reuse the bounded result parser with no nested delivery or source override.
+        clean = _normalize_slot({**slot, **{k: sent[k] for k in _DELIVERY_FIELDS}, "delivered": {}})
+        if clean["result"]:
+            slot["delivered"] = _delivery_snapshot(clean, sent["role"])
+    role = slot["delivered"].get("role")
+    slot.update(send_agent=role=="after", send_original=original, prompt_applied=role=="before",
+        original_stamp=list(original_stamp) if original else [], applied=original or role=="after")
     return slot
 
 
@@ -709,8 +732,7 @@ class HMBAnalysisAgent(DataNode):
                 current["source_binding"] = selected["source_binding"]
             if invalidated and may_invalidate:
                 current.update(result={}, stamp=[], edited_result="", edited_categories=[],
-                               field_overrides={}, prompt_applied=False, applied=slot["send_original"],
-                               analysis_pending=True)
+                               field_overrides={}, analysis_pending=True)
             if original_changed and may_invalidate:
                 current.update(original_stamp=[], send_original=False,
                                applied=current["send_agent"] and bool(current["result"]))
@@ -795,13 +817,14 @@ class HMBAnalysisAgent(DataNode):
     def _hmb_analysis_delivery_token(self, key):
         with self._lock:
             slot = self._slots.get(key)
-            return (analysis_payload_sha256({name: value for name, value in slot.items() if name != "prompt_applied"})
-                    if slot and slot.get("origin") else "")
+            delivered = _delivered_slot(slot, _analysis_role(self))
+            return analysis_payload_sha256(delivered) if delivered else ""
 
     def _hmb_analysis_shot_received(self, role, channel, shot):
         key = _scope(channel, shot)
         receipt = self._hmb_analysis_receipts.get((role, key))
-        if not receipt or receipt[0] != self._hmb_analysis_delivery_token(key):
+        if (not receipt or not _preview_sent(self._slots.get(key, {}), role)
+                or receipt[0] != self._hmb_analysis_delivery_token(key)):
             return False
         if role == "after":
             return any(link.active for link in receipt[2])
@@ -818,7 +841,8 @@ class HMBAnalysisAgent(DataNode):
             slot = self._slots.get(key, _default_slot())
             public = {k: copy.deepcopy(v) for k, v in slot.items()
                       if k not in ("path", "source_role", "source_binding", "stamp", "original_stamp", "edited_result",
-                                   "edited_categories", "field_overrides", "prompt_applied")}
+                                   "edited_categories", "field_overrides", "prompt_applied", "delivered")}
+            public["sent"] = _preview_sent(slot, role)
             if role == "before":
                 public["fields"] = _prompt_result_fields(slot)
             source = copy.deepcopy(self._selected_source) if self._sources_key == self._active else {}
@@ -864,7 +888,8 @@ class HMBAnalysisAgent(DataNode):
                 saved = self._slots.get(_scope(channel, row_id), _default_slot())
                 shown = {k: copy.deepcopy(v) for k, v in saved.items()
                     if k not in ("path", "source_role", "source_binding", "stamp", "original_stamp", "edited_result",
-                                 "edited_categories", "field_overrides", "prompt_applied")}
+                                 "edited_categories", "field_overrides", "prompt_applied", "delivered")}
+                shown["sent"] = _preview_sent(saved, role)
                 if role == "before":
                     shown["fields"] = _prompt_result_fields(saved)
                 page = copy.deepcopy(cached.get(identity, {}))
@@ -982,21 +1007,25 @@ class HMBAnalysisAgent(DataNode):
             current = self._slots.get(key, {})
             slot["results_only"] = current.get("results_only", False)
             slot["source_role"] = _analysis_role(self) or "after"
-            for field in ("origin", "kind", "source_id", "source_binding", "source_role", "path", "start", "end", "frame_ranges",
-                          "time_ranges", "full_video", "model", "guidance"):
-                if current.get(field) != slot[field]:
-                    if current.get("result") or current.get("analysis_pending"):
-                        slot["analysis_pending"] = True
-                        slot["send_agent"] = current["send_agent"]
-                    self._slots[key] = slot
-                    break
+            same_source = all(current.get(field) == slot[field] for field in
+                              ("origin", "kind", "source_id", "source_binding", "source_role", "path"))
+            if not same_source or any(current.get(field) != slot[field] for field in
+                                      ("start", "end", "frame_ranges", "time_ranges", "full_video", "model", "guidance")):
+                if same_source and current.get("delivered"):
+                    # A new prompt, model or analysis range only changes the draft.
+                    for field in ("delivered", "send_agent", "prompt_applied", "applied"):
+                        slot[field] = current[field]
+                else:
+                    slot.update(delivered={}, send_agent=False, prompt_applied=False, applied=slot["send_original"])
+                    self._hmb_analysis_receipts.pop((_analysis_role(self), key), None)
+                self._slots[key] = slot
             self._active = (channel, shot)
             self._status, self._error = "참고 소스 선택 완료", ""
             self._revision += 1
         self._refresh_sources()
         if publish:
             self._publish()
-        if current != slot and (current.get("result") or slot.get("analysis_pending")
+        if not same_source and (current.get("delivered")
                 or (_analysis_role(self) == "after" and (current.get("origin") == "direct" or slot["origin"] == "direct"))):
             owner = self._exact_owner(self._registered_catalogs(), channel, shot)
             invalidate_resolved_analysis_consumer(self)
@@ -1033,14 +1062,15 @@ class HMBAnalysisAgent(DataNode):
         return True
 
     def _verified_delivery(self, prompt_owner: Any, channel_uuid: str, shot_uuid: str, route: str) -> tuple[dict, dict]:
-        role = "before" if route == "prompt_fields" else "after"
         key = _scope(channel_uuid, shot_uuid)
         with self._lock:
-            slot = copy.deepcopy(self._slots.get(key, {}))
-        ready = bool(slot.get("result")) if role == "before" else slot.get("applied") and slot.get(route)
-        if self._hmb_node_deleted or _analysis_role(self) != role or not ready:
+            current = copy.deepcopy(self._slots.get(key, {}))
+        original = route == "send_original"
+        slot = current if original else _delivered_slot(current, "after")
+        if (self._hmb_node_deleted or _analysis_role(self) != "after" or not slot.get("applied")
+                or not slot.get(route)):
             return {}, {}
-        stamp_key = "original_stamp" if route == "send_original" else "stamp"
+        stamp_key = "original_stamp" if original else "stamp"
         if not slot.get(stamp_key):
             return {}, {}
         owner = self._exact_owner(self._registered_catalogs(), channel_uuid, shot_uuid)
@@ -1049,36 +1079,64 @@ class HMBAnalysisAgent(DataNode):
         source = self._resolve_source(owner, channel_uuid, shot_uuid, slot)
         stamp = _source_stamp(source)
         with self._lock:
-            if (self._hmb_node_deleted or _analysis_role(self) != role
-                    or self._slots.get(key) != slot or stamp != slot[stamp_key]
+            if (self._hmb_node_deleted or _analysis_role(self) != "after"
+                    or self._slots.get(key) != current or stamp != slot[stamp_key]
                     or source.get("source_id") != slot["source_id"]):
                 return {}, {}
         return slot, source
 
-    def _apply_prompt_fields(self, owner: Any, channel: str, shot: str) -> bool:
-        slot, _ = self._verified_delivery(owner, channel, shot, "prompt_fields")
-        apply = getattr(owner, "_hmb_apply_analysis_fields", None)
-        accepted = False
-        fields = _prompt_result_fields(slot) if slot else {}
-        try:
-            accepted = bool(slot and callable(apply) and apply(channel, shot, fields) is True)
-        except (RuntimeError, ValueError):
-            _LOG.exception("Unable to apply reference analysis to Prompt Shot")
+    def _send_preview(self, owner, channel, shot, slot, updated, source, command):
+        """Send one reviewed shot. This path never starts inference or a downstream run."""
+        from _hmb_reference_analysis import reference_source_digest
+
+        key = _scope(channel, shot)
+        role = _analysis_role(self)
+        if (role not in _ROLES or command.get("role") != role or not slot["result"]
+                or command.get("source_id") != slot["source_id"] or slot.get("analysis_pending")
+                or command.get("cache_key") != slot["result"]["cache_key"]
+                or source.get("source_id") != slot["source_id"] or _source_stamp(source) != slot["stamp"]):
+            raise _AnalysisStateError("현재 샷의 분석 결과와 전송 대상을 다시 확인하세요.")
+        if reference_source_digest(source["path"], slot["kind"]) != slot["result"]["source_digest"]:
+            raise _AnalysisStateError("분석 원본이 변경되었습니다. 다시 분석한 후 보내세요.")
+        # Hashing a large original may outlive the selection that started the click.
+        fresh = self._resolve_source(owner, channel, shot, slot)
+        self._require_editable_shot(channel, shot)
+        if (self._exact_owner(self._registered_catalogs(), channel, shot) is not owner
+                or self._role_options()[2] or fresh.get("source_id") != slot["source_id"]
+                or _source_stamp(fresh) != slot["stamp"]):
+            raise _AnalysisStateError("원본과 분석기의 샷 연결을 다시 확인하세요.")
         with self._lock:
-            key = _scope(channel, shot)
-            current = self._slots.get(key)
-            if current == slot:
-                current["prompt_applied"] = accepted
-                expected = analysis_payload_sha256({name: value for name, value in fields.items() if value})
-                confirm = getattr(owner, "_hmb_analysis_fields_sha256", None)
-                if accepted and callable(confirm) and confirm(channel, shot) == expected:
-                    self._hmb_analysis_receipts[("before", key)] = (
-                        self._hmb_analysis_delivery_token(key), expected, weakref.ref(owner))
-                else:
-                    self._hmb_analysis_receipts.pop(("before", key), None)
-            self._status = ("선택한 샷의 Prompt 필드에 분석 결과 반영 완료" if accepted
-                            else "분석 결과를 보존했습니다. Prompt 샷 연결과 잠금을 확인하세요.")
-        return accepted
+            if (self._hmb_node_deleted or self._active != (channel, shot) or _analysis_role(self) != role
+                    or self._slots.get(key) != slot or self._revision != command["revision"]
+                    or (self._job and self._job[0] == key)):
+                raise _AnalysisStateError("샷이나 분석 결과가 변경되었습니다. 다시 확인하세요.")
+
+        expected = None
+        if role == "before":
+            fields = _prompt_result_fields(updated)
+            apply = getattr(owner, "_hmb_apply_analysis_fields", None)
+            if not callable(apply) or apply(channel, shot, fields) is not True:
+                raise _AnalysisStateError("Prompt에 보내지 못했습니다. 샷 연결과 잠금을 확인하세요.")
+            expected = analysis_payload_sha256({name: value for name, value in fields.items() if value})
+            confirm = getattr(owner, "_hmb_analysis_fields_sha256", None)
+            if not callable(confirm) or confirm(channel, shot) != expected:
+                expected = None
+
+        updated.update(delivered=_delivery_snapshot(updated, role), prompt_applied=role == "before",
+                       send_agent=role == "after", applied=role == "after" or updated["send_original"])
+        with self._lock:
+            if self._hmb_node_deleted or self._slots.get(key) != slot or _analysis_role(self) != role:
+                raise _AnalysisStateError("전송 중 샷이 변경되었습니다. 해당 샷을 다시 확인하세요.")
+            self._slots[key] = updated
+            if expected:
+                self._hmb_analysis_receipts[(role, key)] = (
+                    self._hmb_analysis_delivery_token(key), expected, weakref.ref(owner))
+            elif role == "before" or updated != slot:
+                self._hmb_analysis_receipts.pop((role, key), None)
+            self._status = ("선택한 샷의 Prompt에 반영했습니다." if role == "before"
+                            else "선택한 샷의 Agent 입력에 반영했습니다. 다음 실행부터 사용됩니다.")
+        if updated != slot:
+            _notify_prompt_media_changed(owner, channel, shot, changed_role=role)
 
     def _hmb_analysis_original_for(self, prompt_owner: Any, *, channel_uuid: str, shot_uuid: str) -> dict:
         slot, source = self._verified_delivery(prompt_owner, channel_uuid, shot_uuid, "send_original")
@@ -1147,57 +1205,30 @@ class HMBAnalysisAgent(DataNode):
         return context
 
     async def _prepare_for_run(self, owner, channel, shot, role, check_live):
+        """Validate the reviewed snapshot without applying a preview or buying a refresh."""
         from _hmb_reference_analysis import reference_source_digest
 
         key = _scope(channel, shot)
         with self._lock:
-            slot = copy.deepcopy(self._slots.get(key, {}))
-            job = self._job
-        if (not slot.get("origin") or (role == "after" and not slot["send_agent"])
-                or not (slot["result"] or slot.get("analysis_pending") or (job and job[0] == key))):
+            slot = copy.deepcopy(_delivered_slot(self._slots.get(key), role))
+        if not slot:
             return
         if self._exact_owner(self._registered_catalogs(), channel, shot) is not owner:
             raise _AnalysisStateError("분석기의 샷 연결을 확인하세요.")
-        with self._lock:
-            job = self._job
-            completion = self._job_completion if job else None
-        if completion is not None:
-            # Manual and inherited Runs share the same in-flight work. Jobs for
-            # a different Shot serialize on this analyzer but keep their own outcomes.
-            if job[0] != key:
-                raise _OtherShotAnalyzing(completion)
-            failure = await asyncio.shield(asyncio.wrap_future(completion))
-            if failure:
-                raise _AnalysisStateError(failure)
-            self._require_run_result(owner, channel, shot, role)
-            return
         source = self._resolve_source(owner, channel, shot, slot, execution=True)
-        if not source:
-            raise _AnalysisStateError("이 샷의 분석 원본을 읽을 수 없습니다.")
-        # Only explicitly executed, previously analyzed media is read. A
-        # same-size overwrite with a restored modification time must be detected.
-        digest = await asyncio.to_thread(reference_source_digest, source["path"], slot["kind"])
+        if (not source or source["source_id"] != slot["source_id"] or _source_stamp(source) != slot["stamp"]
+                or await asyncio.to_thread(reference_source_digest, source["path"], slot["kind"])
+                != slot["result"]["source_digest"]):
+            raise _AnalysisStateError("전송한 분석 원본이 변경되었습니다. 다시 분석한 후 보내세요.")
         if check_live is not None:
             check_live()
-        if (self._hmb_node_deleted or _analysis_role(self) != role
-                or self._exact_owner(self._registered_catalogs(), channel, shot) is not owner):
-            raise _AnalysisStateError("분석기의 샷 연결이 변경되었습니다.")
-        pending = self._start_analysis(owner, channel, shot, slot, source,
-            {"confirmed_paid": True}, execution_digest=digest)
-        if pending is not None:
-            failure = await asyncio.shield(asyncio.wrap_future(pending))
-            if failure:
-                raise _AnalysisStateError(failure)
-        self._require_run_result(owner, channel, shot, role)
-
-    def _require_run_result(self, owner, channel, shot, role):
-        route = "prompt_fields" if role == "before" else "send_agent"
-        slot, _ = self._verified_delivery(owner, channel, shot, route)
-        if not slot or (role == "before" and not slot["prompt_applied"]):
-            raise _AnalysisStateError(self._status or "이 샷의 분석 결과를 적용하지 못했습니다.")
+        if (self._hmb_node_deleted or _analysis_role(self) != role or _source_stamp(source) != slot["stamp"]
+                or self._exact_owner(self._registered_catalogs(), channel, shot) is not owner
+                or self._hmb_analysis_delivery_token(key) != analysis_payload_sha256(slot)):
+            raise _AnalysisStateError("분석기의 샷 연결이나 전송 결과가 변경되었습니다.")
 
     def _start_analysis(self, owner: Any, channel: str, shot: str, slot: dict, source: dict,
-                        command: dict, *, execution_digest: str | None = None) -> Future | None:
+                        command: dict) -> Future | None:
         if command.get("confirmed_paid") is not True:
             raise _AnalysisStateError("유료 분석 실행을 확인하세요.")
         stamp = _source_stamp(source)
@@ -1214,33 +1245,18 @@ class HMBAnalysisAgent(DataNode):
             model = model_config.model
             model_digest = analysis_model_settings_digest(model_config)
         cached = slot["result"]
-        reanalyze = execution_digest is None and command.get("reanalyze") is True
+        reanalyze = command.get("reanalyze") is True
         key = _scope(channel, shot)
-        with self._lock:
-            current = self._slots.get(key)
-            if current != slot:
-                inputs = ("origin", "source_role", "source_id", "kind", "path", "start", "end",
-                          "frame_ranges", "time_ranges", "full_video", "model", "guidance", "send_agent")
-                if execution_digest is None or not current or any(current[f] != slot[f] for f in inputs):
-                    raise _AnalysisStateError("샷이나 소스가 변경되었습니다. 분석 상태를 다시 확인하세요.")
-                # Another waiter may have finished the same exact input during the hash read.
-                slot = copy.deepcopy(current)
-                cached = slot["result"]
         source_revised = source["source_id"] != slot["source_id"]
-        if (cached and not reanalyze and not source_revised and slot["stamp"] == stamp and cached["model"] == model
-                and (execution_digest is None or cached["source_digest"] == execution_digest)
-                and cached.get("model_settings_sha256", "") == model_digest):
-            if source.get("source_binding") and not slot.get("source_binding"):
-                with self._lock:
-                    if self._slots.get(key) == slot:
-                        self._slots[key]["source_binding"] = source["source_binding"]
-            if _analysis_role(self) == "before":
-                if execution_digest is None or not self._hmb_analysis_shot_received("before", channel, shot):
-                    self._apply_prompt_fields(owner, channel, shot)
-            else:
-                with self._lock:
-                    self._status = "저장된 분석 결과 재사용"
-            return
+        with self._lock:
+            if self._slots.get(key) != slot:
+                raise _AnalysisStateError("샷이나 소스가 변경되었습니다. 분석 상태를 다시 확인하세요.")
+            if (cached and not reanalyze and not source_revised and slot["stamp"] == stamp
+                    and cached["model"] == model and cached.get("model_settings_sha256", "") == model_digest):
+                if source.get("source_binding") and not slot.get("source_binding"):
+                    self._slots[key]["source_binding"] = source["source_binding"]
+                self._status = "저장된 분석 결과 재사용 · 확인 후 보내세요."
+                return
         from griptape_nodes.retained_mode.griptape_nodes import GriptapeNodes
         from _hmb_reference_analysis import analyze_reference
 
@@ -1253,10 +1269,6 @@ class HMBAnalysisAgent(DataNode):
             if self._slots.get(key) != slot:
                 raise _AnalysisStateError("샷이나 소스가 변경되었습니다. 분석 상태를 다시 확인하세요.")
             if self._job is not None:
-                if execution_digest is not None:
-                    if self._job[0] == key:
-                        return self._job_completion
-                    raise _OtherShotAnalyzing(self._job_completion)
                 raise _AnalysisStateError("실행 중인 분석이 완료된 뒤 다시 시도하세요.")
             self._job = key, token
             self._job_completion = completion
@@ -1302,8 +1314,7 @@ class HMBAnalysisAgent(DataNode):
                     result["manual_run_id"] = secrets.token_hex(16)
                 current_owner = self._exact_owner(self._registered_catalogs(), channel, shot)
                 fresh = self._resolve_source(owner, channel, shot, slot) if current_owner is owner else {}
-                if (not fresh or _source_stamp(fresh) != stamp or fresh["source_id"] != source["source_id"]
-                        or (execution_digest is not None and result["source_digest"] != execution_digest)):
+                if not fresh or _source_stamp(fresh) != stamp or fresh["source_id"] != source["source_id"]:
                     raise _AnalysisStateError("분석 중 참고 소스가 바뀌었습니다.")
                 committed = False
                 with self._lock:
@@ -1313,19 +1324,16 @@ class HMBAnalysisAgent(DataNode):
                                          else {"categories": [], "edited_result": "", "edited_categories": [], "field_overrides": {}})
                         self._slots[key] = {**slot, "result": result, "stamp": stamp,
                             "source_id": source["source_id"], "source_binding": source.get("source_binding", ""),
-                            **previous_edit,
-                            "analysis_pending": False, "prompt_applied": False,
-                            "applied": slot["send_original"] or slot["send_agent"]}
-                        if reanalyze or (execution_digest is not None and result["cache_key"] != slot["result"].get("cache_key")):
+                            **previous_edit, "analysis_pending": False}
+                        if reanalyze or slot.get("analysis_pending"):
                             self._slots[key]["categories"] = [key for key in slot["categories"]
                                                               if key in result["observations"]]
                         if source_revised and slot["kind"] == "audio" and not slot["time_ranges"]:
                             self._slots[key].update(range_arguments)
                         committed = True
-                        self._status = "저장된 분석 결과 재사용" if result["cache_hit"] else "분석 완료"
+                        self._status = ("저장된 분석 결과 재사용" if result["cache_hit"] else "분석 완료") + " · 확인 후 보내세요."
                 if committed and not token.is_set():
-                    if _analysis_role(self) != "before" or self._apply_prompt_fields(owner, channel, shot):
-                        failure = ""
+                    failure = ""
             except (AnalysisError, _AnalysisStateError) as exc:
                 failure = str(exc)
                 with self._lock:
@@ -1344,11 +1352,8 @@ class HMBAnalysisAgent(DataNode):
                         self._revision += 1
                         if token.is_set():
                             self._status = "분석 취소"
-                try:
-                    _notify_prompt_media_changed(owner, channel, shot, changed_role=_analysis_role(self) if not failure else "")
-                finally:
-                    completion.set_result(failure)
-                    self._publish()
+                completion.set_result(failure)
+                self._publish()
 
         coroutine = run()
         try:
@@ -1359,8 +1364,6 @@ class HMBAnalysisAgent(DataNode):
                 self._job = None
             completion.set_result("엔진에 분석 요청을 전달할 수 없습니다.")
             raise _AnalysisStateError("엔진에 분석 요청을 전달할 수 없습니다.") from None
-        if reanalyze:
-            _notify_prompt_media_changed(owner, channel, shot, changed_role=_analysis_role(self))
         return completion
 
     def _run_command(self, command: dict) -> None:
@@ -1412,7 +1415,7 @@ class HMBAnalysisAgent(DataNode):
                     self._slots.pop(key, None)
             self._refresh_sources()
             self._status = "참고 소스 선택 해제"
-            if slot["result"] or slot.get("analysis_pending") or (_analysis_role(self) == "after" and slot["origin"] == "direct"):
+            if slot["delivered"] or (_analysis_role(self) == "after" and slot["origin"] == "direct"):
                 _notify_prompt_media_changed(owner, channel, shot, changed_role=_analysis_role(self))
             return
         route_only = (action == "delivery" and "results_only" in command and "result_text" not in command
@@ -1420,23 +1423,24 @@ class HMBAnalysisAgent(DataNode):
         source = self._resolve_source(owner, channel, shot, slot) if action != "unapply" and not route_only else {}
         if not source and action != "unapply" and not (action == "delivery" and "results_only" in command):
             raise _AnalysisStateError("현재 샷의 참고 소스를 선택하세요.")
-        if _analysis_role(self) == "before" and action in ("delivery", "set_field"):
+        if _analysis_role(self) == "before" and action in ("delivery", "set_field", "send"):
             if not slot["result"] or _source_stamp(source) != slot["stamp"]:
                 raise _AnalysisStateError("현재 샷의 참고 소스를 분석한 뒤 결과를 수정하세요.")
-            updated = {**slot, "prompt_applied": False}
-            if action == "set_field":
+            updated = {**slot, "categories": _selected_categories(slot, command)}
+            if action == "set_field" or "field" in command or "text" in command:
                 field, value = command.get("field"), command.get("text")
                 limit = _FIELD_LIMITS.get(field) if isinstance(field, str) else None
                 if limit is None or not isinstance(value, str) or len(value) > limit:
                     raise _AnalysisStateError("수정할 Prompt 항목과 입력 길이를 확인하세요.")
                 updated["field_overrides"] = {**slot["field_overrides"], field: value}
-            else:
-                updated["categories"] = _selected_categories(slot, command)
+            if action == "send":
+                self._send_preview(owner, channel, shot, slot, updated, source, command)
+                return
             with self._lock:
                 if self._slots.get(key) != slot or _analysis_role(self) != "before":
                     raise _AnalysisStateError("샷이나 소스가 변경되었습니다. 분석 상태를 다시 확인하세요.")
                 self._slots[key] = updated
-            self._apply_prompt_fields(owner, channel, shot)
+                self._status = "미리보기 저장 · 확인 후 보내세요."
             return
         if action in ("configure", "analyze"):
             if action == "analyze" and command.get("confirmed_paid") is not True:
@@ -1504,23 +1508,25 @@ class HMBAnalysisAgent(DataNode):
             if action == "analyze":
                 self._start_analysis(owner, channel, shot, updated, source, command)
             return
-        if action in ("delivery", "apply", "unapply"):
-            new_delivery = action == "delivery" and "results_only" in command
+        if action in ("delivery", "apply", "unapply", "send"):
+            if _analysis_role(self) != "after":
+                raise _AnalysisStateError("분석기의 전송 대상을 확인하세요.")
             results_only = command.get("results_only", slot["results_only"])
             if type(results_only) is not bool:
                 raise _AnalysisStateError("원본 전달 설정을 다시 확인하세요.")
-            send_agent = new_delivery or (action != "unapply" and command.get("send_agent", slot["send_agent"]) is True)
-            original = (not new_delivery and action != "unapply"
-                        and command.get("send_original", slot["send_original"]) is True)
+            original = action == "apply" and command.get("send_original") is True
             observations = slot["result"].get("observations", {})
             selected = _selected_categories(slot, command)
             editing = "result_text" in command
             stamp = _source_stamp(source) if not route_only and (observations or original) else []
-            if (original and not stamp) or (not route_only and observations and stamp != slot["stamp"] and (send_agent or editing)):
+            if (original and not stamp) or (not route_only and observations and stamp != slot["stamp"] and (action=="send" or editing)):
                 raise _AnalysisStateError("현재 샷의 참고 소스를 확인하세요.")
-            updated = {**slot, "categories": selected, "applied": original or (send_agent and bool(observations)),
-                       "results_only": results_only, "send_agent": send_agent, "send_original": original,
-                       "original_stamp": stamp if original else []}
+            updated = {**slot, "categories": selected, "results_only": results_only}
+            if action in ("apply", "unapply"):
+                updated.update(send_original=original, original_stamp=stamp if original else [])
+                if action == "unapply" or command.get("send_agent") is False:
+                    updated.update(delivered={}, send_agent=False, prompt_applied=False)
+                updated["applied"] = original or updated["send_agent"]
             if editing:
                 edited = command["result_text"]
                 if not observations or not isinstance(edited, str) or len(edited) > ANALYSIS_RESULT_TEXT_LIMIT:
@@ -1531,14 +1537,17 @@ class HMBAnalysisAgent(DataNode):
                     raise _AnalysisStateError("수정할 결과의 분석 항목을 다시 확인하세요.")
                 updated.update(edited_result=edited.strip(),
                                edited_categories=[key for key in observations if key in edit_scope])
+            if action == "send":
+                self._send_preview(owner, channel, shot, slot, updated, source, command)
+                return
             with self._lock:
                 if self._slots.get(key, _default_slot()) != slot:
                     raise _AnalysisStateError("샷이나 소스가 변경되었습니다. 분석 상태를 다시 확인하세요.")
                 if key not in self._slots and len(self._slots) >= 32:
                     raise _AnalysisStateError("분석 작업의 샷 저장 공간이 가득 찼습니다.")
                 self._slots[key] = updated
-                self._status = "분석 결과 수정 저장" if editing else "이 샷의 전달 설정 저장"
-            if updated != slot:
+                self._status = "이 샷의 원본 전달 설정 저장" if route_only else "미리보기 저장 · 확인 후 보내세요."
+            if any(updated[k] != slot[k] for k in ("delivered", "results_only", "send_original", "original_stamp")):
                 _notify_prompt_media_changed(owner, channel, shot, changed_role=_analysis_role(self))
             return
         raise _AnalysisStateError("분석 명령을 확인하세요.")

@@ -98,13 +98,6 @@ class _AnalysisStateError(ValueError):
     code = "ANALYSIS_STATE_INVALID"
 
 
-class _OtherShotAnalyzing(Exception):
-    """An execution must await an already admitted job before its own admission."""
-
-    def __init__(self, completion):
-        self.completion = completion
-
-
 def _scope(channel: str, shot: str) -> str:
     return f"{channel}\x1f{shot}" if channel and shot else ""
 
@@ -135,6 +128,14 @@ def _analysis_role(node: Any) -> str | None:
     return getattr(node, "_role", "after")
 
 
+def _delivered_slot(slot, role):
+    """Project the last explicit send for this role, never the editable preview."""
+    sent = (slot or {}).get("delivered") or {}
+    if not sent or sent.get("role") != role:
+        return {}
+    return {**slot, **sent, "delivered": {}}
+
+
 def _find_analysis_node(nodes: list[Any], *, role: str) -> Any | None:
     live = _live_analysis_nodes(nodes)
     matches = [node for node in live if _analysis_role(node) == role]
@@ -158,18 +159,19 @@ def analysis_render_input_preview(prompt_owner: Any, *, channel_uuid: str, shot_
             slot = node._slots.get(key)
             if not slot:
                 continue
-            contributes = bool(slot["result"] or slot.get("analysis_pending"))
-            if role == "after":
-                contributes = ((contributes and slot["send_agent"]) or slot["results_only"]
-                               or slot["origin"] == "direct")
-            if not contributes:
+            delivered = _delivered_slot(slot, role)
+            if not delivered:
+                # Original-media policy is independent from analysis text.
+                if role == "after" and (slot["results_only"] or slot["origin"] == "direct"):
+                    result[role] = {k: copy.deepcopy(slot[k]) for k in
+                                    ("origin", "kind", "source_id", "path", "start", "end", "results_only")}
                 continue
+            slot = delivered
             row = {field: copy.deepcopy(slot[field]) for field in (
                 "origin", "kind", "source_id", "path", "model", "guidance", "start", "end", "full_video",
                 "frame_ranges", "time_ranges", "categories", "field_overrides", "results_only", "send_agent")}
-            running = node._job is not None and node._job[0] == key
             row.update(cache_key=slot["result"].get("cache_key", ""), edited=_edited_result(slot),
-                       analysis_pending=bool(slot.get("analysis_pending") or running))
+                       analysis_pending=bool(slot.get("analysis_pending")))
             if manual_run := slot["result"].get("manual_run_id"):
                 row["manual_run_id"] = manual_run
             result[role] = row
@@ -193,10 +195,8 @@ def active_analysis_routes(prompt_owner, channel, shot):
             continue
         with node._lock:
             slot = node._slots.get(key) or {}
-            result = bool(slot.get("result") or slot.get("analysis_pending"))
-            if role == "after":
-                result = (result and slot.get("send_agent")) or slot.get("results_only") or slot.get("origin") == "direct"
-            if result:
+            if (_delivered_slot(slot, role) or
+                    (role == "after" and (slot.get("results_only") or slot.get("origin") == "direct"))):
                 routes[role] = node
     return routes
 
@@ -276,8 +276,6 @@ async def prepare_analysis_for_run(owner: Any, *, channel_uuid: str, shot_uuid: 
         try:
             await matching[0]._prepare_for_run(owner, channel_uuid, shot_uuid, role, check_live)
             return
-        except _OtherShotAnalyzing as busy:
-            await asyncio.shield(asyncio.wrap_future(busy.completion))
         except ValueError as exc:
             if not _hmb_source_is_preparing(exc):
                 raise

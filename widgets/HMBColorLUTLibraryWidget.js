@@ -398,6 +398,17 @@ export function hmbRenderColorLUTWidget(input = {}) {
 }
 .hmb-color-lut .cl-screen{aspect-ratio:16/9}
 .hmb-color-lut .cl-screen:focus-visible{outline:2px solid var(--cl-accent,currentColor);outline-offset:-2px}
+.hmb-color-lut [data-preview-toggle]{position:absolute;inset:50% auto auto 50%;transform:translate(-50%,-50%);z-index:3;width:clamp(42px,5cqw,64px);aspect-ratio:1;border:1px solid #ffffff75;border-radius:50%;display:grid;place-items:center;background:#070d19ab;color:#fff;box-shadow:0 2px 10px #0003;pointer-events:none;opacity:0;transition:opacity .12s}
+.hmb-color-lut [data-preview-toggle]:before{content:"";width:36%;height:40%;background:currentColor;clip-path:polygon(10% 0,100% 50%,10% 100%)}
+.hmb-color-lut [data-preview-toggle][data-action=pause]:before{clip-path:polygon(0 0,34% 0,34% 100%,66% 100%,66% 0,100% 0,100% 100%,0 100%)}
+.hmb-color-lut [data-preview-toggle][data-action=play]{opacity:.78}
+.hmb-color-lut .cl-screen:is(:hover,:focus-visible) [data-preview-toggle]{opacity:1}
+.hmb-color-lut:has([data-cut-transport][data-trim]) .cl-screen:not(:hover) [data-preview-toggle]{opacity:0}
+.hmb-color-lut .cl-screen:has(.cl-seam:not([hidden])) [data-preview-toggle]{top:calc(50% + 55px)}
+.hmb-color-lut .cl-screen:has(:is(.cl-seek,.cl-seam):hover) [data-preview-toggle]{opacity:0}
+.hmb-color-lut .cl-screen:has([data-preview-toggle]:not([hidden])){cursor:pointer}
+.hmb-color-lut [data-preview-toggle][data-action=pause]{animation:hmb-lut-hide-pause .22s ease .55s forwards}
+@keyframes hmb-lut-hide-pause{to{opacity:0}}
 .hmb-color-lut .cl-screen .cl-seam,.hmb-color-lut .cl-screen .cl-label{z-index:4}
 .hmb-color-lut .cl-work{grid-template-columns:minmax(0,2fr) minmax(320px,1fr);gap:10px;padding:6px 12px}
 .hmb-color-lut .cl-panel-head,.hmb-color-lut .cl-grade-body{padding:6px 10px}
@@ -435,7 +446,7 @@ export function hmbRenderColorLUTWidget(input = {}) {
 <header class="cl-head group"><div class="cl-mark" aria-hidden="true">CL</div><div class="cl-brand"><strong>HMB Color LUT</strong><small data-text="subtitle">${t.subtitle}</small></div><div class="cl-native-identity" data-hmb-native-identity></div><div class="cl-native-actions nodrag" data-hmb-native-actions></div><label class="cl-shot-shell nodrag"><select data-shot-selector aria-label="${t.shot}">${shotMarkup(s)}</select></label></header>
 <div class="cl-input nodrag"><span class="cl-dot"></span><span class="cl-source" data-source></span><small data-source-revision></small><button data-action="browse_video" type="button" style="display:none">${label("browse")}</button></div>
 <div data-cut-gallery class="nodrag nowheel"></div>
-<main class="cl-work nodrag"><section class="cl-preview"><div class="cl-panel-head">${label("preview")}<div class="cl-mode">${["original", "compare", "graded", "boundary"].map((view) => `<button type="button" data-view="${view}" aria-pressed="${view === "compare"}">${view==="boundary"?(s.language==="ko"?"컷 경계":"Boundary"):label(view)}</button>`).join("")}</div></div><div class="cl-screen"><canvas data-preview width="960" height="540" role="img" aria-label="${t.preview}"></canvas><div data-cut-screen></div><div class="cl-seek"><input data-seek type="range" min="0" max="0" value="0" step="1" aria-label="${t.seek}" disabled><input aria-label="편집본 재생 위치" class="ct-scrub" type="range" min="0" step="1" max="0" value="0"></div><span class="cl-label cl-before" data-text="original">${t.original}</span><span class="cl-label cl-after" data-text="graded">${t.graded}</span><div class="cl-seam"><button type="button" data-wipe-handle role="slider" aria-label="${t.wipe}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50">↔</button></div><div class="cl-empty" data-empty>${cutHint("preview", "영상 미리보기", t.empty)}</div></div><div data-cut-transport></div><div class="cl-transport"><div class="cl-player-row"><button data-play type="button" disabled>${t.play}</button><button data-step type="button" disabled>${label("step")}</button><small data-frame></small></div></div><div class="cl-note"><span data-preview-note></span>${label("live")}</div></section>
+<main class="cl-work nodrag"><section class="cl-preview"><div class="cl-panel-head">${label("preview")}<div class="cl-mode">${["original", "compare", "graded", "boundary"].map((view) => `<button type="button" data-view="${view}" aria-pressed="${view === "compare"}">${view==="boundary"?(s.language==="ko"?"컷 경계":"Boundary"):label(view)}</button>`).join("")}</div></div><div class="cl-screen"><canvas data-preview width="960" height="540" role="img" aria-label="${t.preview}"></canvas><div data-cut-screen></div><span data-preview-toggle hidden aria-hidden="true"></span><div class="cl-seek"><input data-seek type="range" min="0" max="0" value="0" step="1" aria-label="${t.seek}" disabled><input aria-label="편집본 재생 위치" class="ct-scrub" type="range" min="0" step="1" max="0" value="0"></div><span class="cl-label cl-before" data-text="original">${t.original}</span><span class="cl-label cl-after" data-text="graded">${t.graded}</span><div class="cl-seam"><button type="button" data-wipe-handle role="slider" aria-label="${t.wipe}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50">↔</button></div><div class="cl-empty" data-empty>${cutHint("preview", "영상 미리보기", t.empty)}</div></div><div data-cut-transport></div><div class="cl-transport"><div class="cl-player-row"><button data-play type="button" disabled>${t.play}</button><button data-step type="button" disabled>${label("step")}</button><small data-frame></small></div></div><div class="cl-note"><span data-preview-note></span>${label("live")}</div></section>
 <aside class="cl-side"><nav class="cl-tabs"><button type="button" data-cut-tab="color" aria-pressed="true">${s.language==="ko"?"컬러":"Color"}</button><button type="button" data-cut-tab="upload" aria-pressed="false">${s.language==="ko"?"업로더":"Uploader"}</button></nav><div class="cl-panels">
 <section class="cl-grade"><div class="cl-panel-head">${label("grade")}<label class="cl-enable"><input data-enable type="checkbox"${s.settings.enabled ? " checked" : ""}>${label("enable")}</label></div><div class="cl-grade-body"><div class="cl-control-grid">${HMB_COLOR_LUT_CONTROLS.map((key, i) => `<div class="cl-control"><label><span>${label(key)}<output class="cl-value" data-value="${key}">${escape(stageLabel(s, key))}</output></span><input data-adjust="${key}" type="range" min="-${HMB_COLOR_LUT_MAX_STEP}" max="${HMB_COLOR_LUT_MAX_STEP}" step="1" value="${sliderStep(s.settings[key])}" aria-label="${t[key]}" aria-valuetext="${escape(stageLabel(s, key))}"><span class="cl-endpoints"><span data-low="${i}">${t.low[i]}</span><span data-high="${i}">${t.high[i]}</span></span></label></div>`).join("")}</div><div class="cl-grade-actions"><button data-reset type="button">${label("reset")}</button></div></div></section>
 <section class="cl-output nodrag" aria-hidden="true"><div class="cl-output-top"><b>${s.language==="ko"?"출력 설정":"Output settings"}</b><label class="cl-audio-toggle"><input data-audio-enable type="checkbox"${s.audio_mix.enabled ? " checked" : ""}>${label("audioMix")}</label></div>
@@ -612,6 +623,13 @@ function hmbNativeUiImplementation(container, props = {}) {
     localDetail = String(detail || "");
     paintStatus();
   };
+  const indicator = q("[data-preview-toggle]");
+  const showPlayback = (available, playing) => {
+    if (!indicator) return;
+    if (indicator.hidden !== !available) indicator.hidden = !available;
+    const action = playing ? "pause" : "play";
+    if (indicator.getAttribute("data-action") !== action) indicator.setAttribute("data-action",action);
+  };
   const updateFrameLabel = () => {
     const fps = state.source.fps || 24, duration = Number.isFinite(video?.duration) ? video.duration : state.source.duration || 0;
     const total = Math.max(1, Math.ceil(duration * fps)), frame = Math.min(total - 1, Math.max(0, Math.round((video?.currentTime || 0) * fps)));
@@ -620,6 +638,7 @@ function hmbNativeUiImplementation(container, props = {}) {
     if (label) label.textContent = `${textFor(state).frame} ${frame + 1} / ${total} · ${Math.round(fps * 1000) / 1000} FPS`;
     if (q("[data-play]")) { q("[data-play]").textContent = video && !video.paused ? textFor(state).pause : textFor(state).play; q("[data-play]").disabled = !video || video.readyState < 2; }
     if (q("[data-step]")) q("[data-step]").disabled = !video || video.readyState < 2;
+    if (indicator && !root.hasAttribute?.("data-cut-preview-active")) showPlayback(video?.readyState>=2, video && !video.paused);
   };
   const stopLoop = () => { caf(playbackFrame); playbackFrame = 0; if (videoFrame && video?.cancelVideoFrameCallback) video.cancelVideoFrameCallback(videoFrame); videoFrame = 0; };
   const cancelPreviewSettle = () => { if (previewSettleTimer) win.clearTimeout(previewSettleTimer); previewSettleTimer = 0; };
@@ -729,6 +748,15 @@ function hmbNativeUiImplementation(container, props = {}) {
   const outputLocked = () => state.shot_edit_locks.some(lock =>
     lock.channel_uuid === state.shot.channel_uuid && lock.shot_uuid === state.shot.shot_uuid);
   const emptySelection = () => editor && !state.timeline.length && q("[data-cut-scope]").value !== "source";
+  const missingSelectedCut = () => editor?.isAuditioning() && q("[data-cut-scope]").value === "clip";
+  const requestCutSelection = () => say(state.language==="ko" ? "타임라인에서 출력할 컷을 선택하세요." : "Select a cut on the timeline first.");
+  const syncCutSelection = () => {
+    const original = editor.isAuditioning();
+    // The gallery is for preview. Never grade the parked cut behind it.
+    for (const el of all(".cl-grade-body,.cl-enable")) el.inert = original && !!state.timeline.length;
+    q("[data-cut-copy]").disabled = original || outputLocked() || outputBusy() || !state.timeline.length;
+    q('[data-view="boundary"]').disabled = original || state.timeline.length < 2;
+  };
   // FFV1 is local only and uses the footer for the same save action.
   const syncLocalSave = () => {
     const ffv1 = state.output.codec === "ffv1";
@@ -791,12 +819,11 @@ function hmbNativeUiImplementation(container, props = {}) {
       editor.sync(state,renderLocked || busy || !!latestProps.disabled);
       if (!tab) setTab("color");
       const btn=q("[data-cut-copy]");
-      btn.disabled = renderLocked || busy || !state.timeline.length;
+      syncCutSelection();
       btn.textContent = state.language==="ko"?"전체 컷에 색 복사":"Copy color to all";
       q('[data-cut-tab="color"]').textContent=state.language==="ko"?"컬러":"Color";
       q('[data-cut-tab="upload"]').textContent=state.language==="ko"?"업로더":"Uploader";
       const boundary=q('[data-view="boundary"]');
-      boundary.disabled=state.timeline.length<2;
       if(boundary.disabled && mode==="boundary")mode="compare";
     }
     q("[data-audio-enable]").checked = state.audio_mix.enabled; q("[data-audio-enable]").disabled = busy;
@@ -868,6 +895,7 @@ function hmbNativeUiImplementation(container, props = {}) {
   const scheduleCommit = () => { invalidateUpload(); responseRevision++; pendingEdit = true; if (commitTimer) win.clearTimeout(commitTimer); commitTimer = win.setTimeout(publish, 180); };
   const command = (action, extra = {}) => {
     if (state.output.manual_output_enabled && ["upload_web", "export_upload"].includes(action)) return;
+    if ((action==="export" || action==="export_upload") && missingSelectedCut()) return requestCutSelection();
     if (action === "export" && (extra.local_only || state.output.codec === "ffv1")) {
       if (!syncLocalSave()) return;
       const path = q("[data-output-path]");
@@ -920,6 +948,7 @@ function hmbNativeUiImplementation(container, props = {}) {
     if (!editor || state.output.codec==="ffv1") return command("export");
     if (pickerDispose || latestProps.disabled) return;
     if (needsUploadRecovery(state)) return command("upload_web");
+    if (missingSelectedCut()) return requestCutSelection();
     if (pendingEdit && !publish()) return;
     editor.stop(); pause();
     const rows = new Map(state.gallery.map(r=>[r.id,r]));
@@ -1005,28 +1034,60 @@ function hmbNativeUiImplementation(container, props = {}) {
     seekTo(Math.floor(at * fps + .001) + dir);
   };
   bind(q("[data-step]"), "click", () => stepSource(1));
-  bind(q("[data-play]"), "click", () => { if (!video) return; if (!video.paused) pause(); else { if (video.ended) video.currentTime = 0; const owned = video, token = sourceRevision; Promise.resolve(video.play()).then(() => { if (disposed || owned !== video || token !== sourceRevision) { owned.pause(); return; } updateFrameLabel(); playLoop(); }).catch((error) => { if (token === sourceRevision) say(error.message || error); }); } });
+  bind(q("[data-play]"), "click", () => {
+    if (!video) return;
+    if (!video.paused) {pause();return;}
+    if (video.ended) video.currentTime=0;
+    const owned=video, token=sourceRevision;
+    const started=video.play();
+    updateFrameLabel();
+    Promise.resolve(started).then(()=>{
+      if (disposed || owned!==video || token!==sourceRevision) {owned.pause();return;}
+      updateFrameLabel();playLoop();
+    }).catch(error=>{
+      if (disposed || owned!==video || token!==sourceRevision) return;
+      updateFrameLabel();
+      if (error?.name!=="AbortError") say(error.message || error);
+    });
+  });
   // Focus belongs to this monitor only. Keep the wipe and seek controls' own keys.
   const monitor = q(".cl-screen");
   monitor.tabIndex = 0;
   monitor.setAttribute("role", "group");
   monitor.setAttribute("aria-label", canvas.getAttribute("aria-label"));
   monitor.setAttribute("aria-keyshortcuts", "Space ArrowLeft ArrowRight");
+  const videoSurface = event => event.button===0 && !event.target.closest("button,input,select,textarea,a,[contenteditable],.cl-seek,.cl-seam");
+  let press = null;
+  bind(monitor,"focus",()=>editor?.clearTrim());
   bind(monitor, "pointerdown", event => {
-    if (event.button !== 0 || event.target.closest("button,input,select,textarea,a,[contenteditable]")) return;
+    press = null;
+    if (!videoSurface(event)) return;
+    press = [event.clientX,event.clientY];
+    editor?.clearTrim();
     monitor.focus({preventScroll:true});
     event.stopPropagation();
   });
+  bind(monitor,"pointercancel",()=>{press=null;});
+  bind(monitor,"click",event=>{
+    const start=press;press=null;
+    if (!start || event.defaultPrevented || !videoSurface(event) || wipePointer!==null ||
+        Math.hypot(event.clientX-start[0],event.clientY-start[1])>5 || indicator?.hidden) return;
+    event.stopPropagation();
+    q(root.hasAttribute("data-cut-preview-active")?"[data-cut-play]":"[data-play]")?.click();
+  });
   bind(monitor, "keydown", event => {
     if (event.target !== monitor || doc.activeElement !== monitor || event.defaultPrevented ||
-        event.ctrlKey || event.altKey || event.metaKey || event.shiftKey || event.isComposing || wipePointer !== null) return;
+        event.ctrlKey || event.altKey || event.metaKey || event.isComposing || wipePointer !== null) return;
     const toggle = event.key === " " || event.code === "Space";
-    const dir = event.key === "ArrowLeft" ? -1 : event.key === "ArrowRight" ? 1 : 0;
-    if (!toggle && !dir) return;
+    const dir = (event.key === "ArrowLeft" ? -1 : event.key === "ArrowRight" ? 1 : 0)*(event.shiftKey?5:1);
+    const cut = root.hasAttribute("data-cut-preview-active");
+    const jump = cut && !event.shiftKey && ["ArrowUp","ArrowDown","Home","End"].includes(event.key);
+    if ((!toggle && !dir && !jump) || (toggle && event.shiftKey)) return;
     event.preventDefault();
     event.stopPropagation();
     if (toggle && event.repeat) return;
-    if (root.hasAttribute("data-cut-preview-active")) {
+    if(jump) editor.jump(event.key);
+    else if (cut) {
       if (toggle) q("[data-cut-play]").click();
       else editor.stepPreview(dir);
     } else if (toggle) q("[data-play]").click();
@@ -1148,7 +1209,8 @@ function hmbNativeUiImplementation(container, props = {}) {
     editor=hmbMountCutEditor(root,{
       getState:()=>state,browse:()=>command("browse_video",{gallery:true}),
       refresh:()=>{if(!pendingEdit || publish())command("refresh_cut_gallery");},say,
-      getView:()=>({mode,wipe}),pauseSource:pause,canDraw,
+      getView:()=>({mode,wipe}),pauseSource:pause,canDraw,showPlayback,
+      onSelection:syncCutSelection,
       onGrade:g=>{
         state.settings=hmbColorLUTSettings(g);
         syncGradeControls();
@@ -2164,7 +2226,8 @@ function hmbMountCutEditor(root, options) {
 .hmb-color-lut [data-cut-gallery] button.ct-source:focus-visible{outline:2px solid #fff;outline-offset:calc(-1 * var(--ct-inset) - 3px)}
 .hmb-color-lut [data-cut-gallery] .ct-source canvas,.hmb-color-lut [data-cut-timeline] canvas{position:static;object-fit:contain;display:block;width:100%;height:100%;min-width:0;max-height:52px;pointer-events:none}
 .hmb-color-lut [data-cut-gallery] .ct-source canvas{max-height:none;border-radius:4px;background:#050811}
-.hmb-color-lut [data-cut-gallery] .ct-source:not([aria-pressed=true]) canvas{filter:brightness(.6) saturate(.8)}
+.hmb-color-lut [data-cut-gallery] .ct-source:not([aria-pressed=true]) canvas,
+.hmb-color-lut .ct-item:not(.ct-selected) .ct-film canvas{filter:brightness(.6) saturate(.8)}
 .hmb-color-lut .ct-caption b,.hmb-color-lut .ct-playing{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .hmb-color-lut [data-cut-gallery] input.ct-scroll{appearance:none;display:block;height:8px;min-height:0;padding:0;align-self:center;border:none;border-radius:5px;background:var(--cl-line);cursor:ew-resize}
 .hmb-color-lut .ct-scroll::-webkit-slider-thumb{appearance:none;width:var(--ct-thumb,100%);height:7px;background:#8291a8;border-radius:5px}
@@ -2211,6 +2274,9 @@ function hmbMountCutEditor(root, options) {
 .hmb-color-lut .ct-rail button.ct-edge{position:absolute;top:30px;padding:0;height:49px;width:15px;display:grid;place-items:center;background:#08111d9c;cursor:ew-resize;touch-action:none;border-radius:0;border:none}
 .hmb-color-lut .ct-edge:before{content:"";width:3px;height:29px;border-radius:3px;background:#f8fffccc}
 .hmb-color-lut .ct-selected .ct-edge:before,.hmb-color-lut .ct-edge:hover:before{background:#6aebcd}
+.hmb-color-lut .ct-rail button.ct-edge[aria-pressed=true]{background:#6aebcd;box-shadow:inset 0 0 0 1px #071725}
+.hmb-color-lut .ct-rail .ct-edge[aria-pressed=true]:before{background:#071725}
+.hmb-color-lut [data-cut-transport][data-trim] :is([data-cut-prev],[data-cut-next]){color:#6aebcd;border-color:#6aebcd}
 .hmb-color-lut .ct-rail button.ct-in{left:0;border-radius:0 5px 5px 0}
 .hmb-color-lut .ct-rail button.ct-out{right:0;border-radius:5px 0 0 5px}
 .hmb-color-lut .ct-marker,.hmb-color-lut .ct-guide{position:absolute;top:30px;height:49px;background:white;width:2px;box-shadow:0 0 2px #0008;pointer-events:none}
@@ -2294,26 +2360,33 @@ function hmbMountCutEditor(root, options) {
   const stepWidth = 1.25;
   let sources = new Map(), clips = [], history = [], index = 0, frame = 1, picked = "", audition = false;
   let scope = "", galleryKey = "", editKey = "", locked = true, disposed = false, interaction = null;
+  let trimSide = "", trimOrigin = 0, review = null;
   const current = () => clips[index];
   const source = clip => sources.get(clip?.id);
   const frameSeconds = (s, f) => (f - 1) / s.fps;
-  const seconds = c => length(c) / source(c).fps;
   const accent = s => HMB_COLOR_LUT_SHOT_PALETTE[s.number] || "#8e99b0";
   const label = s => {
     const full = s.shot_name || s.name || "영상";
     return full.match(/\be\d{3,}s\d{3,}c\d{3,}/i)?.[0] || full;
   };
   const title = s => `${s.name || s.shot_name} · ${s.frames}f · ${+s.fps.toFixed(3)} fps`;
-  const preview = () => audition ? sources.get(picked) : source(current());
+  // Playback across an edit has its own cursor, never the user's editing target.
+  const viewIndex = () => review ? review.ranges[review.part].i : index;
+  const preview = () => audition ? sources.get(picked) : source(clips[viewIndex()]);
   // A gallery preview has its own playhead. It must never move or edit the cut underneath.
   let auditionFrame = 1;
-  const displayedFrame = () => audition ? auditionFrame : frame;
+  const displayedFrame = () => audition ? auditionFrame : review?.frame ?? frame;
   // Match the native state projection, including its field order. A successful
   // host echo of a local edit must not reset playback or erase the undo stack.
   const normalizedClips = rows => rows.map(c=>({id:c.id,b:c.b,e:c.e,mute:c.mute===true,g:hmbColorLUTSettings(c.g)}));
   const getTimeline = () => normalizedClips(clips);
   const snapshot = () => ({clips:getTimeline(),index,frame});
-  const remember = (old = snapshot()) => { history.push(old); if (history.length > 36) history.shift(); };
+  const redoStack=[];
+  const remember = (old = snapshot()) => {
+    redoStack.length=0;
+    history.push(old);
+    if (history.length > 36) history.shift();
+  };
   const grade = () => { if (current()) options.onGrade?.(copy(current().g)); };
   const sourceUrl = row => {
     try {
@@ -2468,12 +2541,19 @@ function hmbMountCutEditor(root, options) {
   let animation=0, pendingCube=null, drawId=0, lost=false, elapsed=[], totalSeconds=0;
   const view = () => options.getView?.() || {mode:"compare",wipe:.5};
   const isBoundary = () => view().mode==="boundary" && !audition && clips.length>1;
+  const syncPlayback = () => options.showPlayback?.(!!preview()?.url && !isBoundary() && !video?.error,playing);
   const stop = () => {
     playToken++; playing = false;
     if(animation)win.cancelAnimationFrame(animation);animation = 0;
     video?.pause();if(video)video.muted=true;
     play.textContent="▶";play.setAttribute("aria-label","재생");
     root.removeAttribute("data-hmb-cut-playing");
+    if(review){
+      review=null;
+      root.removeAttribute("data-cut-review");
+      if(!disposed && current() && source(current()))previewFrame();
+    }
+    syncPlayback();
   };
   const cancelCube = () => {pendingCube?.cancel();pendingCube=null;};
   function previewCube(g) {
@@ -2543,6 +2623,7 @@ function hmbMountCutEditor(root, options) {
     drawId=0;
     if (disposed || doc.hidden || screen.hidden || options.canDraw?.() === false) return;
     const edge=isBoundary();
+    syncPlayback();
     root.toggleAttribute("data-cut-boundary",edge);
     if (canvas.hidden !== edge) canvas.hidden = edge;
     if (boundary.hidden !== !edge) boundary.hidden = !edge;
@@ -2552,7 +2633,7 @@ function hmbMountCutEditor(root, options) {
     try {
       if(!renderer)renderer=createRenderer(canvas);
       const {mode,wipe} = view();
-      const g = audition ? null : current()?.g;
+      const g = audition ? null : clips[viewIndex()]?.g;
       const gradeVisible = mode!=="original" && g?.enabled;
       // Keep the loading state or the last correct frame while the LUT is
       // built. Drawing an ungraded frame here flashes the wrong colors.
@@ -2571,46 +2652,57 @@ function hmbMountCutEditor(root, options) {
   }
   listen(canvas,"webglcontextlost",e=>{e.preventDefault();stop();lost=true;cancelCube();renderer?.dispose();renderer=null;cubeKey="";});
   listen(canvas,"webglcontextrestored",()=>{lost=false;draw();});
-  const timeLabel = t => `${Math.floor(t/60)}:${String(Math.floor(t%60)).padStart(2,"0")}.${String(Math.floor(100*t % 100)).padStart(2,"0")}`;
+  const timeLabel = t => {
+    const cs=Math.round(t*100);
+    return `${Math.floor(cs/6000)}:${String(Math.floor(cs/100)%60).padStart(2,"0")}.${String(cs%100).padStart(2,"0")}`;
+  };
   const position = q(".ct-position");
   const disableTransport = (button, value) => {
     const disabled = Boolean(value);
     if (button.disabled !== disabled) button.disabled = disabled;
   };
+  const cutSeconds = i => (elapsed[i+1]??totalSeconds)-elapsed[i];
   function timeUI(){
-    const c=current(),s=preview(), at=audition ? frameSeconds(s,auditionFrame) : elapsed[index]+(frame-c.b)/s.fps;
+    const c=current(),s=preview(), i=viewIndex(), shown=clips[i];
+    const at=audition ? frameSeconds(s,auditionFrame) : elapsed[i]+cutSeconds(i)*(displayedFrame()-shown.b)/length(shown);
     const duration=audition ? s.frames/s.fps : totalSeconds;
     const max=String(Math.max(0,Math.round(duration*1000000)-1));
     if (scrub.max!==max) scrub.max=max;
     if (scrub.disabled) scrub.disabled=false;
     const cursor = String(Math.round(at*1000000));
     if (scrub.value !== cursor) scrub.value = cursor;
-    disableTransport(prev,audition ? auditionFrame<=1 : index===0&&frame<=c.b);
-    disableTransport(next,audition ? auditionFrame>=s.frames : index===clips.length-1&&frame>=c.e);
-    disableTransport(split,locked||!c||audition||frame<=c.b);
+    disableTransport(prev,trimSide ? c[trimSide]<=(trimSide==="b"?1:c.b) : audition ? auditionFrame<=1 : index===0&&frame<=c.b);
+    disableTransport(next,trimSide ? c[trimSide]>=(trimSide==="b"?c.e:source(c).frames) : audition ? auditionFrame>=s.frames : index===clips.length-1&&frame>=c.e);
+    disableTransport(split,locked||!c||audition||review||frame<=c.b);
     disableTransport(mute,locked||!c||audition);
-    const muted = String(Boolean(c?.mute));
+    const muted = String(!audition && Boolean(c?.mute));
     if (mute.getAttribute("aria-pressed") !== muted) mute.setAttribute("aria-pressed",muted);
     disableTransport(play,!s.url);
-    const text = `${timeLabel(at)} / ${timeLabel(duration)} · F${displayedFrame()}`;
+    const prefix=review ? "구간 반복 · " : trimSide ? (trimSide==="b"?"시작 · ":"끝 · ") : "";
+    const text = `${prefix}${timeLabel(at)} / ${timeLabel(duration)} · F${displayedFrame()}`;
     if (position.textContent !== text) position.textContent = text;
     const marker=rail.querySelector(".ct-selected .ct-marker");
     if(marker&&c)marker.style.left=`${100*(frame-c.b+.5)/length(c)}%`;
   }
   function summary() {
-    let sum=0;
-    elapsed=clips.map(c=>{const t=sum;sum+=seconds(c);return t;});
-    totalSeconds=sum;
-    const count=clips.length ? Math.round(sum*source(clips[0]).fps) : 0;
-    q(".ct-total").textContent=`${clips.length}컷 · ${count}f · ${sum.toFixed(2)}초`;
-    scrub.max=String(Math.max(0,Math.round(sum*1000000)-1));scrub.disabled=!clips.length;
+    // Match the exporter's per-cut rounding to the first clip's frame rate.
+    const fps=clips.length ? source(clips[0]).fps : 24;
+    let count=0;
+    elapsed=clips.map(c=>{
+      const at=count/fps;
+      count+=Math.max(1,Math.round(length(c)*fps/source(c).fps));
+      return at;
+    });
+    totalSeconds=count/fps;
+    q(".ct-total").textContent=`${clips.length}컷 · ${count}f · ${(Math.round(totalSeconds*100)/100).toFixed(2)}초`;
+    scrub.max=String(Math.max(0,Math.round(totalSeconds*1000000)-1));scrub.disabled=!clips.length;
   }
   function prepareVideo(s,f) {
     const v=createVideo();
     v.onloadedmetadata=()=>{if(v===video||v===spare)v.currentTime=frameSeconds(s,v===video?displayedFrame():f);};
     v.onloadeddata=v.onseeked=()=>{if(v===video)draw();};
-    v.onerror=()=>{if(v===video&&!disposed){stop();showMessage("원본 영상이나 미리보기 경로를 확인하세요.");}};
-    v.onended=()=>{if(v===video&&playing)advance();};
+    v.onerror=()=>{if(v===video&&!disposed){stop();disableTransport(play,true);showMessage("원본 영상이나 미리보기 경로를 확인하세요.");}};
+    v.onended=()=>{if(v===video&&playing&&v.ended)advance();};
     v.src=s.url;
     return v;
   }
@@ -2621,7 +2713,7 @@ function hmbMountCutEditor(root, options) {
     screen.hidden=controls.hidden=!active;
     if (!active) {stop();release(video);release(spare);video=spare=null;root.removeAttribute("data-cut-boundary");return;}
     options.pauseSource?.();
-    q(".ct-playing").textContent=`${audition?"미리보기 · ":""}${label(s)} · ${+s.fps.toFixed(3)} fps`;
+    q(".ct-playing").textContent=`${audition?"원본 전체":"편집본"} · ${label(s)} · ${+s.fps.toFixed(3)} fps`;
     q(".ct-playing").title=title(s);
     timeUI();
     if (!s.url) {stop();release(video);video=null;showMessage("원본 미리보기를 사용할 수 없습니다.");draw();return;}
@@ -2634,25 +2726,49 @@ function hmbMountCutEditor(root, options) {
       release(old);
     }
     if(video.readyState>=1 && Math.abs(video.currentTime-target)>.001) video.currentTime=target;
+    syncPlayback();
     draw();
+  }
+  function reviewEdit() {
+    const right=index+(trimSide==="e"?1:0);
+    const ranges=[];
+    for(const i of [right-1,right]){
+      const clip=clips[i], s=source(clip);
+      if(!s?.url)continue;
+      const span=Math.max(1,Math.round(s.fps))-1;
+      const b=i===right?clip.b:Math.max(clip.b,clip.e-span);
+      const e=i===right?Math.min(clip.e,clip.b+span):clip.e;
+      ranges.push({i,b,e,mute:clip.mute});
+    }
+    if(!ranges.length)return;
+    if(ranges.length===1 && ranges[0].b===ranges[0].e){
+      display("한 프레임 구간입니다.");return;
+    }
+    review={ranges,part:0,frame:ranges[0].b};
+    root.setAttribute("data-cut-review","true");
+    previewFrame();start();
   }
   function start() {
     const active=preview();
-    if (!active || !video || isBoundary()) return;
-    const range=audition ? {b:1,e:active.frames,mute:false} : current();
+    if (!active?.url || !video || isBoundary()) return;
+    const range=audition ? {b:1,e:active.frames,mute:false} : review ? review.ranges[review.part] : current();
     const token=++playToken, v=video;
     playing=true;v.muted=range.mute;
     play.textContent="Ⅱ";play.setAttribute("aria-label","일시 정지");
     root.setAttribute("data-hmb-cut-playing","true");
-    const following=audition ? null : clips[index+1],s=source(following);
-    if (s?.url && s.url!==v.src && spare?.src!==s.url){release(spare);spare=prepareVideo(s,following.b);}
+    syncPlayback();
+    const upcoming=review && review.ranges[(review.part+1)%review.ranges.length];
+    const following=audition ? null : clips[upcoming?.i??(index+1)],s=source(following);
+    if (s?.url && s.url!==v.src && spare?.src!==s.url){release(spare);spare=prepareVideo(s,upcoming?.b??following.b);}
     const tick=()=>{
       if(disposed || !playing || token!==playToken || v!==video)return;
       if(!v.seeking && v.readyState>=2) {
         const f=Math.floor(v.currentTime*active.fps+.0001)+1;
         if (f>range.e || v.ended) {advance();return;}
         if (displayedFrame()!==f && f>=range.b){
-          if(audition)auditionFrame=f;else frame=f;
+          if(audition)auditionFrame=f;
+          else if(review)review.frame=f;
+          else frame=f;
           timeUI();draw();
         }
       }
@@ -2664,6 +2780,13 @@ function hmbMountCutEditor(root, options) {
     }).catch(()=>{if(token===playToken){stop();display("재생할 수 없는 영상입니다.");}});
   }
   function advance() {
+    if(review){
+      if(animation)win.cancelAnimationFrame(animation);
+      video.pause();
+      review.part=(review.part+1)%review.ranges.length;
+      review.frame=review.ranges[review.part].b;
+      previewFrame();start();return;
+    }
     stop();
     if (audition) {auditionFrame=preview().frames;previewFrame();return;}
     if (index+1<clips.length) {select(index+1); start();}
@@ -2738,30 +2861,33 @@ function hmbMountCutEditor(root, options) {
     if(x<parent.scrollLeft)parent.scrollLeft=x;
     else if(x+item.offsetWidth>parent.scrollLeft+parent.clientWidth)parent.scrollLeft=x+item.offsetWidth-parent.clientWidth;
   }
+  const marker=node("i","ct-marker");
   function decorate(follow=false){
-    let selected;
     for (const el of gallery.children) {
-      const on=el.dataset.source===picked;
-      if (on) selected=el;
+      const on=(audition || !clips.length) && el.dataset.source===picked;
       el.setAttribute("aria-pressed",String(on));
     }
-    if (follow) {stopWheel();reveal(gallery,selected);}
-    const marker=rail.querySelector(".ct-marker") || node("i","ct-marker");
+    if(audition)marker.remove();
     for (let i=0;i<clips.length;i++){
-      const el=rail.children[i],on=index===i;
+      const el=rail.children[i],on=!audition && index===i;
       el.classList.toggle("ct-selected",on);
       el.querySelector(".ct-clip").setAttribute("aria-pressed",String(on));
       if(on)el.append(marker);
     }
-    if (follow) reveal(rail,rail.children[index]);
+    if (follow && !audition) reveal(rail,rail.children[index]);
+    options.onSelection?.();
   }
   function select(i,at=clips[i]?.b,follow=true) {
     if (!clips[i])return;
+    setTrimSide("");
     if(i!==index)editTime=-Infinity;
     stop();audition=false;index=i;frame=clamp(at,current().b,current().e);picked=current().id;
     grade();decorate(follow);previewFrame();
+    const c=current();
+    display(`${label(source(c))} · F${c.b} – F${c.e} · ${length(c)}f`);
   }
   function commit(text) {
+    setTrimSide("");
     stop();audition=false;editTime=-Infinity;
     const restoreFocus=rail.contains(doc.activeElement);
     index=clamp(index,0,Math.max(0,clips.length-1));
@@ -2791,9 +2917,14 @@ function hmbMountCutEditor(root, options) {
     if(locked || !clips[from] || !clips[to] || from===to)return;
     remember();clips.splice(to,0,clips.splice(from,1)[0]);index=to;frame=current().b;commit("컷 순서 변경");
   }
-  function undo(){
-    if(!history.length||locked)return;
-    const old=history.pop();clips=old.clips;index=old.index;frame=old.frame;commit("직전 편집 취소");
+  function undo(redo=false){
+    const stack=redo?redoStack:history;
+    if(!stack.length||locked)return;
+    stop();
+    (redo?history:redoStack).push(snapshot());
+    const old=stack.pop();
+    clips=old.clips;index=old.index;frame=old.frame;
+    commit(redo?"편집 다시 실행":"직전 편집 취소");
   }
   function pointer(el,onStart){
     el.onpointerdown=e=>{
@@ -2862,7 +2993,10 @@ function hmbMountCutEditor(root, options) {
     for(const s of sources.values()){
       if (i++<appendFrom || s.timeline_only) continue;
       const el=button("ct-source","",title(s),()=>{
-        stop();picked=s.id;audition=picked!==current()?.id;auditionFrame=1;decorate();previewFrame();
+        // Even a source used in the current cut owns an independent full-range cursor.
+        setTrimSide("");stop();normalView();
+        picked=s.id;audition=true;auditionFrame=1;
+        decorate();previewFrame();start();
         display("두 번 누르거나 타임라인으로 끌어 놓으면 새 컷으로 추가됩니다.");
       });
       el.dataset.source=s.id;el.style.setProperty("--ct-color",accent(s));
@@ -2886,45 +3020,116 @@ function hmbMountCutEditor(root, options) {
     else c.e=clamp(n,c.b,source(c).frames);
     frame=left?c.b:c.e;
   }
+  // Only an explicitly selected handle changes the meaning of the frame buttons.
+  // Never persist this mode to a different clip, source, or workflow.
+  function setTrimSide(side) {
+    if (trimSide===side) return;
+    trimSide=side;
+    trimOrigin=side?current()[side]:0;
+    play.title=side?"편집점 전후 1초 반복 · Space로 복귀":"재생 / 일시 정지";
+    if (side) controls.dataset.trim=side;
+    else controls.removeAttribute("data-trim");
+    const name=side==="b"?"시작점":"끝점";
+    for(const [btn,dir] of [[prev,"이전"],[next,"다음"]]){
+      btn.title=side?`${name}을 ${dir} 프레임으로 이동`:`${dir} 프레임`;
+      btn.setAttribute("aria-label",btn.title);
+    }
+    rail.querySelector('.ct-edge[aria-pressed="true"]')?.setAttribute("aria-pressed","false");
+    if(side) rail.children[index]?.querySelector(side==="b"?".ct-in":".ct-out")?.setAttribute("aria-pressed","true");
+  }
+  function clearTrim() {
+    if (!trimSide || interaction) return;
+    setTrimSide("");
+    if(current()){
+      timeUI();
+      display(`${label(source(current()))} · F${current().b} – F${current().e} · ${length(current())}f`);
+    }
+  }
+  function selectEdge(i,left) {
+    normalView();
+    const c=clips[i], side=left?"b":"e";
+    select(i,c[side],false);
+    setTrimSide(side);
+    timeUI();
+    display(`${left?"시작":"끝"} F${frame} · ← → 1f · Shift 5f · Space 구간 반복`);
+  }
+  function updateTrim(slot,c) {
+    sizeClip(slot,c);
+    slot.querySelector(".ct-caption small").textContent=`${length(c)}f`;
+    wave(slot.querySelector(".ct-wave"),c);
+    summary();previewFrame();
+    const delta=c[trimSide]-trimOrigin;
+    display(`${trimSide==="b"?"시작":"끝"} ${delta>0?"+":""}${delta}f · F${c.b} – F${c.e} · ${length(c)}f`);
+  }
+  // Keep the handle, decoder and other cuts mounted during repeated one-frame edits.
+  function saveTrim(slot,c) {
+    const s=source(c);
+    const setTitle=(el,text)=>{el.title=text;el.setAttribute("aria-label",text);};
+    setTitle(slot.querySelector(".ct-clip"),clipTitle(index,c));
+    for(const left of [true,false])setTitle(slot.querySelector(left?".ct-in":".ct-out"),edgeTitle(c,left));
+    const frames=[c.b,Math.round((c.b+c.e)/2),c.e];
+    slot.querySelectorAll(".ct-film canvas").forEach((image,i)=>{
+      if(image.dataset.frame!==JSON.stringify([s.id,frames[i]]))poster(image,s,frames[i],c.g);
+    });
+    editTime=-Infinity;
+    const timeline=getTimeline();
+    editKey=JSON.stringify(timeline);
+    options.change(timeline);
+  }
+  function nudgeTrim(delta,limit) {
+    const c=current();
+    if(locked||interaction||!trimSide||!c||audition)return;
+    const left=trimSide==="b",old=c[trimSide];
+    const n=clamp(limit??old+delta,left?1:c.b,left?c.e:source(c).frames);
+    if(n===old)return;
+    stop();normalView();remember();
+    trim(c,left,n);
+    const slot=rail.children[index];
+    const focused=doc.activeElement;
+    updateTrim(slot,c);
+    if((focused===prev || focused===next)&&focused.disabled)slot.querySelector(left?".ct-in":".ct-out").focus({preventScroll:true});
+    if(!left)reveal(rail,slot.querySelector(".ct-out"));
+    saveTrim(slot,c);
+  }
+  const clipTitle=(i,c)=>`${i+1}번째 컷 · ${title(source(c))} · F${c.b} – F${c.e}`;
+  const edgeTitle=(c,left)=>`${label(source(c))} · ${left?"시작":"끝"} F${left?c.b:c.e} · 드래그 또는 방향키`;
   function edge(slot,i,left){
-    const cls=left?"ct-in":"ct-out",text=left?"시작":"끝",c=clips[i],s=source(c);
-    const h=button("ct-edge "+cls,"",`${label(s)} · ${text} F${left?c.b:c.e} · 드래그 또는 방향키`);
+    const cls=left?"ct-in":"ct-out",side=left?"b":"e",c=clips[i],s=source(c);
+    const h=button("ct-edge "+cls,"",edgeTitle(c,left),e=>{
+      if(!locked && !interaction && e.detail===0)selectEdge(i,left);
+    });
+    h.setAttribute("aria-pressed","false");
     slot.append(h);h.disabled=locked;
     h.onkeydown=e=>{
-      if(locked || !["ArrowLeft","ArrowRight","Home","End"].includes(e.key))return;
-      e.preventDefault();e.stopPropagation();remember();index=i;
-      const delta=e.key==="ArrowRight"?1:-1;
-      trim(c,left,e.key==="Home"?1:e.key==="End"?s.frames:(left?c.b:c.e)+delta);
-      commit(`${text} F${frame}`);
-      rail.children[i].querySelector("."+cls)?.focus({preventScroll:true});
+      if(locked || interaction || e.altKey || e.ctrlKey || e.metaKey || !["ArrowLeft","ArrowRight","Home","End"].includes(e.key))return;
+      e.preventDefault();e.stopPropagation();
+      if(index!==i || trimSide!==side)selectEdge(i,left);
+      nudgeTrim((e.key==="ArrowRight"?1:-1)*(e.shiftKey?5:1),e.key==="Home"?1:e.key==="End"?s.frames:null);
     };
     pointer(h,(e,scale)=>{
       e.preventDefault();const before=snapshot(),start=left?c.b:c.e, guide=node("i","ct-guide");
-      select(i,start,false);h.setPointerCapture(e.pointerId);rail.append(guide);
+      const previous={picked,audition,auditionFrame};
+      selectEdge(i,left);h.focus({preventScroll:true});h.setPointerCapture(e.pointerId);rail.append(guide);
       const rect=rail.getBoundingClientRect();
       const adjust=p=>{
         const unit=p.shiftKey?5:stepWidth;
         const old=frame;
         trim(c,left,start+Math.round((p.clientX-e.clientX)/(unit*scale)));
-        sizeClip(slot,c);
         guide.style.left=`${rail.scrollLeft+clamp((e.clientX-rect.left)/scale+(frame-start)*unit,0,rail.clientWidth-3)}px`;
         guide.hidden=!left&&!p.shiftKey;
-        slot.querySelector(".ct-caption").textContent=`${text} F${frame}`;
-        if(old!==frame) {
-          wave(slot.querySelector(".ct-wave"),c);summary();previewFrame();
-        }
-        display(`${label(s)} · F${c.b} – F${c.e} · ${length(c)}f`);
+        if(old!==frame)updateTrim(slot,c);
       };
       adjust(e);
       return {adjust,finish(cancel,p){
         if(!cancel)adjust(p);
         guide.remove();
         if(cancel) {
-          clips=before.clips;index=before.index;frame=before.frame;picked=current().id;
+          setTrimSide("");
+          clips=before.clips;index=before.index;frame=before.frame;
+          ({picked,audition,auditionFrame}=previous);
           renderRail();decorate();grade();previewFrame();display("구간 조절 취소");return;
         }
-        if(frame!==start){remember(before);commit(info.textContent);}
-        else {renderRail();decorate();timeUI();}
+        if(frame!==start){remember(before);saveTrim(slot,c);}
       }};
     });
   }
@@ -2942,7 +3147,9 @@ function hmbMountCutEditor(root, options) {
       const s=source(c);
       const slot=node("div","ct-item");sizeClip(slot,c);
       slot.style.setProperty("--ct-color",accent(s));
-      const clip=button("ct-clip","",`${i+1}번째 컷 · ${title(s)} · F${c.b} – F${c.e}`,()=>select(i));
+      const clip=button("ct-clip","",clipTitle(i,c),()=>{
+        normalView();select(i);start();
+      });
       const head=node("span","ct-caption"),film=node("span","ct-film"),shape=node("canvas","ct-wave");
       head.append(node("b","",label(s)),node("small","",`${length(c)}f`));
       shape.width=256;shape.height=36;wave(shape,c);
@@ -2963,20 +3170,35 @@ function hmbMountCutEditor(root, options) {
     if (!preview())return;
     stop();
     if (audition) {auditionFrame=clamp(auditionFrame+dir,1,preview().frames);previewFrame();return;}
-    const n=frame+dir;
-    if(n<current().b) {if(index)select(index-1,clips[index-1].e);}
-    else if(n>current().e) {if(index+1<clips.length)select(index+1);}
-    else {frame=n;previewFrame();}
+    let i=index,n=frame+dir;
+    while(i>0 && n<clips[i].b){n=clips[i-1].e+1-(clips[i].b-n);i--;}
+    while(i+1<clips.length && n>clips[i].e){n=clips[i+1].b+n-clips[i].e-1;i++;}
+    if(i!==index)select(i,n);
+    else {frame=clamp(n,current().b,current().e);previewFrame();}
+  }
+  function jump(key){
+    if(!preview()||interaction)return;
+    stop();clearTrim();normalView();
+    const end=key==="End"||key==="ArrowDown";
+    if(audition){
+      auditionFrame=end?preview().frames:1;previewFrame();return;
+    }
+    if(key==="Home")select(0);
+    else if(key==="ArrowUp")select(frame>current().b?index:Math.max(0,index-1));
+    else if(key==="ArrowDown" && index+1<clips.length)select(index+1);
+    else select(clips.length-1,clips.at(-1).e);
   }
   function normalView() { if(view().mode==="boundary")q('[data-view="graded"]')?.click(); }
   load.onclick=()=>{if(!locked){stop();options.browse();}};
   listen(refreshButton,"click",()=>{if(!refreshButton.disabled)options.refresh();});
-  function stepPreview(dir) {if (!interaction) {normalView();step(dir);}}
-  prev.onclick=()=>stepPreview(-1);next.onclick=()=>stepPreview(1);
+  function stepPreview(dir) {if (!interaction) {clearTrim();normalView();step(dir);}}
+  const stepControl=dir=>trimSide?nudgeTrim(dir):stepPreview(dir);
+  prev.onclick=()=>stepControl(-1);next.onclick=()=>stepControl(1);
   play.onclick=()=>{
     if(playing){stop();return;}
     if(!preview()||interaction)return;
     normalView();
+    if(trimSide){reviewEdit();return;}
     if (audition) {
       if (auditionFrame===preview().frames)auditionFrame=1;
       previewFrame();start();return;
@@ -2997,13 +3219,14 @@ function hmbMountCutEditor(root, options) {
   };
   scrub.oninput=()=>{
     if(!preview())return;
-    normalView();const secondsAt=scrub.valueAsNumber/1000000;
+    const secondsAt=scrub.valueAsNumber/1000000;
+    clearTrim();normalView();
     if (audition) {
       stop();auditionFrame=clamp(1+Math.floor((secondsAt+.0000005)*preview().fps),1,preview().frames);
       previewFrame();return;
     }
     const i=elapsed.findLastIndex(t=>t<=secondsAt+.0000005);
-    const f=clips[i].b+Math.floor((secondsAt-elapsed[i]+.0000005)*source(clips[i]).fps);
+    const f=clips[i].b+Math.floor((secondsAt-elapsed[i]+.0000005)*length(clips[i])/cutSeconds(i));
     if (index===i && !audition) {stop();frame=clamp(f,clips[i].b,clips[i].e);previewFrame();}
     else select(i,f);
   };
@@ -3012,15 +3235,24 @@ function hmbMountCutEditor(root, options) {
     const inEditor=e.target.closest("[data-cut-gallery],[data-cut-transport],[data-cut-timeline],.ct-scrub");
     const key=e.key.toLowerCase();
     if(e.ctrlKey||e.metaKey) {
-      if(key!=="z"||e.shiftKey||(!inEditor&&!e.target.closest("[data-cut-copy],.cl-grade")))return;
-      undo();
+      if(key!=="z"||(!inEditor&&!e.target.closest("[data-cut-copy],.cl-grade,.cl-screen"))||
+         e.target.closest("textarea,input:not([type=range]),[contenteditable=true]"))return;
+      undo(e.shiftKey);
     }
     else if(!inEditor||e.target.closest("input,select,textarea,[contenteditable=true]"))return;
+    else if(key==="escape"&&(trimSide||review)){
+      stop();clearTrim();
+      rail.querySelector(".ct-selected .ct-clip")?.focus({preventScroll:true});
+    }
+    else if((key===" "||e.code==="Space") && (trimSide||e.target.closest(".ct-clip,.ct-source[aria-pressed=true]"))){
+      if(!e.repeat)play.click();
+    }
+    else if(key==="arrowup"||key==="arrowdown")jump(e.key);
     else if(key==="delete"&&current()&&!audition)remove(index);
     else if(key==="s")split.click();
     else if(key==="arrowleft"||key==="arrowright"){
       const dir=key==="arrowleft"?-1:1;
-      if (e.shiftKey)move(index,index+dir);else stepPreview(dir);
+      if (e.shiftKey&&!trimSide&&!audition)move(index,index+dir);else stepControl(dir*(e.shiftKey?5:1));
     }
     else if((key==="i"||key==="o")&&!locked&&current()&&!audition){
       remember();trim(current(),key==="i",frame);commit(`${length(current())}f · 원본 유지`);
@@ -3035,21 +3267,20 @@ function hmbMountCutEditor(root, options) {
   }
   let editTime=-Infinity;
   function setGrade(g){
-    if (!locked && current()){
+    if (!locked && !audition && current()){
       const value=hmbColorLUTSettings(g);
       if (JSON.stringify(value)!==JSON.stringify(current().g)){
         stop();
         const now=win.performance.now();
         if (now-editTime>450)remember();
         editTime=now;current().g=value;editKey=JSON.stringify(clips);
-        if(audition)select(index,frame);
         draw();
       }
     }
     return getTimeline();
   }
   function copyGrade(){
-    if(locked || !current())return;
+    if(locked || audition || !current())return;
     remember();for(const c of clips)c.g=copy(current().g);
     commit(`${clips.length}컷에 색 복사 · 이후 컷별 조정 가능`);
   }
@@ -3068,7 +3299,7 @@ function hmbMountCutEditor(root, options) {
       sources.size>0 && rows.length>sources.size && JSON.stringify(rows.slice(0,sources.size))===galleryKey
       ? sources.size : 0;
     const adopt=(refresh&&!appendFrom)||editKey!==nextEdit;
-    if (adopt||disabled)interaction?.cancel();
+    if (adopt||disabled){interaction?.cancel();setTrimSide("");}
     if (refresh){
       const old=sources;
       if (!appendFrom) {resetMedia();sources=new Map();}
@@ -3096,6 +3327,7 @@ function hmbMountCutEditor(root, options) {
       const sameEdit=!changed && !invalid && editKey===nextEdit && clips.length===edits.length;
       stop();editTime=-Infinity;
       history=sameEdit ? history.filter(snapshot=>!snapshot.clips.some(invalidClip)) : [];
+      if(!sameEdit||redoStack.some(entry=>entry.clips.some(invalidClip)))redoStack.length=0;
       audition=Boolean(sameEdit && audition && sources.has(picked) && !sources.get(picked).timeline_only);
       if (audition) auditionFrame=clamp(auditionFrame,1,sources.get(picked).frames);
       clips=invalid ? [] : copy(edits);editKey=nextEdit;
@@ -3116,8 +3348,8 @@ function hmbMountCutEditor(root, options) {
     interaction?.cancel();disposed=true;life.abort();resize?.disconnect();resetMedia();
     stopWheel();
     if(drawId)win.cancelAnimationFrame(drawId);
-    renderer?.dispose();grades.clear();sources.clear();history=[];clips=[];
+    renderer?.dispose();grades.clear();sources.clear();history=[];redoStack.length=0;clips=[];
     root.removeAttribute("data-cut-preview-active");root.removeAttribute("data-cut-boundary");
   }
-  return {sync,restoreSelectedGrade,setGrade,copyGrade,stop,draw,stepPreview,cleanup,getTimeline,getIndex:()=>index};
+  return {sync,restoreSelectedGrade,setGrade,copyGrade,stop,draw,stepPreview,jump,clearTrim,cleanup,getTimeline,getIndex:()=>index,isAuditioning:()=>audition};
 }

@@ -126,13 +126,21 @@ class AnalysisNodeRegression(unittest.TestCase):
         self.node._run_command({"action": action, "channel_uuid": "channel", "shot_uuid": "shot-1",
             "revision": self.node._revision, **fields})
 
+    def send(self, node=None, *, shot="shot-1", **fields):
+        node = self.node if node is None else node
+        slot = node._slots[analysis._scope("channel", shot)]
+        node._run_command({"action": "send", "channel_uuid": "channel", "shot_uuid": shot,
+            "revision": node._revision, "role": analysis._analysis_role(node), "source_id": slot["source_id"],
+            "cache_key": slot["result"]["cache_key"], "categories": slot["categories"], **fields})
+
     def context(self, destination, shot="shot-1"):
         return analysis.get_analysis_context(self.prompt, channel_uuid="channel", shot_uuid=shot, destination=destination)
 
     def set_fixture_result(self, node=None):
         key = analysis._scope("channel", "shot-1")
         node = self.node if node is None else node
-        node._slots[key].update(result=analysis._result({"kind": "video", "cache_key": "a" * 64, "source_digest": "b" * 64,
+        node._slots[key].update(result=analysis._result({"kind": "video", "cache_key": "a" * 64,
+            "source_digest": hashlib.sha256(self.path.read_bytes()).hexdigest(),
             "model": "gemini-2.5-flash", "range": {"start": 0, "end": 1},
             "observations": {
                 "camera": [{"observation": "Fixture camera", "start": 0}],
@@ -140,8 +148,103 @@ class AnalysisNodeRegression(unittest.TestCase):
                 "effect_timing": [{"observation": "Fixture timing", "start": 0.1, "end": 0.8}],
             }}, "video"),
             stamp=analysis._source_stamp(self.prompt._hmb_analysis_reference_for(channel_uuid="channel",
-                shot_uuid="shot-1", kind="video", source_id=self.prompt.source_id)),
-            applied=True)
+                shot_uuid="shot-1", kind="video", source_id=self.prompt.source_id)))
+
+    def test_unsent_preview_cannot_be_delivered_by_stage_reopen_or_stale_button(self):
+        from HMBPromptLibrary import HMBPromptLibrary
+
+        scope = dict(channel_uuid="channel", shot_uuid="shot-1")
+        key = analysis._scope("channel", "shot-1")
+        before = self.make_node()
+        before._role = "before"
+        self.nodes.append(before)
+        for node in (before, self.node):
+            self.assertTrue(node._hmb_pick_prompt_reference(self.prompt, **scope, kind="video",
+                source_id=self.prompt.source_id))
+            self.set_fixture_result(node)
+            role = analysis._analysis_role(node)
+            node._run_command(dict(action="delivery", **scope, revision=node._revision, categories=["camera"]))
+            slot = node._slots[key] = analysis._normalize_slot(node._slots[key])
+            self.assertFalse(slot["applied"] or slot["prompt_applied"] or slot["send_agent"])
+            self.assertTrue(slot["result"])
+            sent = dict(action="send", **scope, revision=node._revision, role=role,
+                        source_id=slot["source_id"], cache_key=slot["result"]["cache_key"])
+            saved = copy.deepcopy(slot)
+            for field, value in (("role", "after" if role == "before" else "before"),
+                                 ("source_id", "video:other"), ("cache_key", "0" * 64),
+                                 ("shot_uuid", "shot-2"), ("channel_uuid", "other"), ("revision", -1)):
+                with self.subTest(role=role, stale=field), self.assertRaises(analysis._AnalysisStateError):
+                    node._run_command({**sent, field: value})
+            for field in ("role", "source_id", "cache_key"):
+                with self.subTest(role=role, missing=field), self.assertRaises(analysis._AnalysisStateError):
+                    node._run_command({k: v for k, v in sent.items() if k != field})
+            self.assertEqual(node._slots[key], saved)
+        self.assertEqual(self.context("agent"), {})
+        self.assertEqual(delivery.active_analysis_routes(self.prompt, "channel", "shot-1"), {})
+        self.assertEqual(delivery.analysis_render_input_preview(self.prompt, **scope), {})
+        with mock.patch("_hmb_reference_analysis.reference_source_digest") as read, \
+             mock.patch("_hmb_reference_analysis.analyze_reference") as analyze:
+            asyncio.run(HMBPromptLibrary._hmb_prepare_shot_analysis(self.prompt, **scope, for_agent=True))
+            read.assert_not_called()
+            analyze.assert_not_called()
+        self.prompt._hmb_apply_analysis_fields.assert_not_called()
+
+    def test_rejected_send_preserves_preview_and_previous_delivery(self):
+        self.node._role = "before"
+        self.assertTrue(self.pick())
+        self.set_fixture_result()
+        key = analysis._scope("channel", "shot-1")
+        self.send()
+        self.command("set_field", field="PRESERVED_TEXT", text="New line")
+        snapshot = copy.deepcopy(self.node._slots[key])
+        self.prompt._hmb_apply_analysis_fields.reset_mock()
+        self.prompt._hmb_apply_analysis_fields.return_value = False
+        with self.assertRaises(analysis._AnalysisStateError):
+            self.send()
+        self.prompt._hmb_apply_analysis_fields.assert_called_once()
+        self.assertEqual(self.node._slots[key], snapshot)
+        self.assertNotEqual(snapshot["field_overrides"], snapshot["delivered"]["field_overrides"])
+        self.prompt._hmb_apply_analysis_fields.return_value = True
+        self.path.write_bytes(self.path.read_bytes()[::-1])
+        with mock.patch.object(analysis, "_source_stamp", return_value=snapshot["stamp"]), \
+             self.assertRaises(analysis._AnalysisStateError):
+            self.send()
+        self.prompt._hmb_apply_analysis_fields.assert_called_once()
+        self.assertEqual(self.node._slots[key], snapshot)
+
+    def test_send_rechecks_picker_binding_after_reading_original(self):
+        self.assertTrue(self.pick())
+        self.set_fixture_result()
+        previous = copy.deepcopy(self.node._slots)
+
+        def replace_binding(path, kind):
+            self.prompt.source_id = "video:replacement"
+            return hashlib.sha256(self.path.read_bytes()).hexdigest()
+
+        with mock.patch("_hmb_reference_analysis.reference_source_digest", side_effect=replace_binding), \
+             self.assertRaises(analysis._AnalysisStateError):
+            self.send()
+        self.assertEqual(self.node._slots, previous)
+        self.assertEqual(self.context("agent"), {})
+
+    def test_new_guidance_or_range_keeps_last_sent_result_until_reviewed(self):
+        self.assertTrue(self.pick(guidance="first"))
+        self.set_fixture_result()
+        self.send(categories=["camera"])
+        scope = dict(channel_uuid="channel", shot_uuid="shot-1")
+        key = analysis._scope("channel", "shot-1")
+        sent = self.context("agent")
+        preview = analysis.analysis_render_input_preview(self.prompt, **scope)
+        self.command("configure", guidance="second", frame_ranges=[{"start": 3, "end": 7}])
+        self.assertFalse(self.node._slots[key]["result"])
+        self.node._slots[key] = analysis._normalize_slot(self.node._slots[key])
+        self.assertEqual(self.context("agent"), sent)
+        self.assertEqual(analysis.analysis_render_input_preview(self.prompt, **scope), preview)
+        self.set_fixture_result()
+        self.assertFalse(analysis._preview_sent(self.node._slots[key], "after"))
+        self.assertEqual(self.context("agent"), sent)
+        self.send(categories=["effect_shape"])
+        self.assertEqual(self.context("agent")["items"][0]["category"], "effect_shape")
 
     def test_pair_assigns_free_role_and_rejects_duplicate_role_change(self):
         self.node._role = None
@@ -159,7 +262,7 @@ class AnalysisNodeRegression(unittest.TestCase):
     def test_after_analysis_check_requires_current_text_and_rejects_originals(self):
         self.assertTrue(self.pick())
         self.set_fixture_result()
-        self.command("delivery", send_agent=True, categories=["camera"], results_only=False)
+        self.send(categories=["camera"], results_only=False)
         scope = {"channel_uuid": "channel", "shot_uuid": "shot-1"}
         agent = mock.Mock()
         agent._hmb_manager_prompt_owner.return_value = self.prompt
@@ -181,7 +284,9 @@ class AnalysisNodeRegression(unittest.TestCase):
         self.assertEqual(self.node._publish.call_count, before)
         self.assertTrue(self.node._hmb_analysis_shot_received("after","channel","shot-1"))
         self.assertFalse(self.node._hmb_analysis_shot_received("after","channel","shot-2"))
-        self.node._slots[analysis._scope("channel", "shot-1")]["guidance"] = "Changed"
+        self.command("delivery", categories=["effect_shape"])
+        self.assertEqual(self.context("agent")["items"][0]["category"], "camera")
+        self.send()
         self.assertFalse(delivery.acknowledge_analysis_for_agent(self.prompt, **request))
         self.assertFalse(self.node._hmb_analysis_shot_received("after","channel","shot-1"))
 
@@ -241,10 +346,10 @@ class AnalysisNodeRegression(unittest.TestCase):
                 self.command("analyze", confirmed_paid=True)
             start.assert_not_called()
 
-    def test_before_cached_analysis_fills_exact_shot_without_changing_after_delivery(self):
+    def test_before_cached_analysis_and_field_edits_require_send_and_keep_after_delivery(self):
         self.assertTrue(self.pick())
         self.set_fixture_result()
-        self.command("delivery", results_only=True, categories=["camera"])
+        self.send(results_only=True, categories=["camera"])
         before = self.make_node()
         before._role = "before"
         self.nodes.append(before)
@@ -256,6 +361,9 @@ class AnalysisNodeRegression(unittest.TestCase):
         slot["model"] = slot["result"]["model"] = "gemini-4-argon"
         before._start_analysis(self.prompt, "channel", "shot-1", copy.deepcopy(slot),
             before._resolve_source(self.prompt, "channel", "shot-1", slot), {"confirmed_paid": True})
+        self.prompt._hmb_apply_analysis_fields.assert_not_called()
+        self.assertFalse(before._slots[key]["prompt_applied"])
+        self.send(before)
         channel, shot, fields = self.prompt._hmb_apply_analysis_fields.call_args.args
         self.assertEqual((channel, shot), ("channel", "shot-1"))
         self.assertIn("Fixture camera", fields["VIDEO_VFX"])
@@ -265,16 +373,21 @@ class AnalysisNodeRegression(unittest.TestCase):
         self.assertFalse(before._hmb_analysis_shot_received("before", channel, shot))
         self.prompt._hmb_analysis_fields_sha256 = mock.Mock(
             return_value=delivery.analysis_payload_sha256({k: v for k, v in fields.items() if v}))
-        self.assertTrue(before._apply_prompt_fields(self.prompt, channel, shot))
+        self.send(before)
         self.assertTrue(before._hmb_analysis_shot_received("before", channel, shot))
         self.prompt._hmb_analysis_fields_sha256.return_value = "changed"
         self.assertFalse(before._hmb_analysis_shot_received("before", channel, shot))
         authored = "[Dialogue]  Exact punctuation!  "
+        prior_calls = self.prompt._hmb_apply_analysis_fields.call_count
         before._run_command({"action": "set_field", "field": "PRESERVED_TEXT", "text": authored,
             "channel_uuid": channel, "shot_uuid": shot, "revision": before._revision})
+        self.assertEqual(self.prompt._hmb_apply_analysis_fields.call_count, prior_calls)
+        self.send(before)
         self.assertEqual(self.prompt._hmb_apply_analysis_fields.call_args.args[-1]["PRESERVED_TEXT"], authored)
         restored = analysis._normalize_slot(before._slots[key])
         self.assertEqual(restored["field_overrides"]["PRESERVED_TEXT"], authored)
+        self.send(before, field="PRESERVED_TEXT", text=authored + "edited")
+        self.assertEqual(self.prompt._hmb_apply_analysis_fields.call_args.args[-1]["PRESERVED_TEXT"], authored + "edited")
         self.assertEqual([row["category"] for row in self.context("agent")["items"]], ["camera"])
         self.assertEqual(analysis.get_analysis_originals(self.prompt, channel_uuid=channel, shot_uuid=shot), [])
         self.nodes.remove(self.node)
@@ -284,13 +397,18 @@ class AnalysisNodeRegression(unittest.TestCase):
     def test_legacy_hydration_and_conflict_recovery_preserve_saved_slots(self):
         self.assertTrue(self.pick())
         self.set_fixture_result()
+        self.send()
         legacy = self.make_node()
         legacy._role = "before"
         payload = {"schema": analysis._SCHEMA, "version": 1, "active": ["channel", "shot-1"],
                    "slots": copy.deepcopy(self.node._slots)}
+        key = analysis._scope("channel", "shot-1")
+        payload["slots"][key].pop("delivered")
         with mock.patch.object(analysis.DataNode, "set_parameter_value"):
             legacy.set_parameter_value(analysis.STATE, payload, initial_setup=True)
         self.assertEqual(legacy._role, "after")
+        self.assertTrue(legacy._slots[key]["result"])
+        self.assertFalse(legacy._slots[key]["send_agent"] or legacy._slots[key]["applied"])
         self.nodes.append(legacy)
         self.assertEqual(legacy._role_options(), ("after", ["after", "before"], True))
         self.assertEqual(self.context("agent"), {})
@@ -321,14 +439,18 @@ class AnalysisNodeRegression(unittest.TestCase):
         self.assertEqual(normalized["result"], slot["result"])
         self.assertEqual(normalized["stamp"], slot["stamp"])
         self.assertEqual(normalized["guidance"], "Saved instructions")
-        self.assertTrue(normalized["applied"])
+        self.assertFalse(normalized["applied"])
 
     def test_exact_shot_and_selected_destinations(self):
         self.assertTrue(self.pick(guidance="Use only the effect cues"))
         self.set_fixture_result()
+        self.assertEqual(self.context("agent"), {})
+        self.send()
         self.assertEqual([item["category"] for item in self.context("agent")["items"]],
                          ["camera", "effect_shape", "effect_timing"])
         self.command("delivery", categories=["effect_shape", "effect_timing"])
+        self.assertEqual(len(self.context("agent")["items"]), 3)
+        self.send()
         agent = self.context("agent")
         self.assertEqual([item["category"] for item in agent["items"]], ["effect_shape", "effect_timing"])
         self.assertEqual(agent["items"][1]["start"], 0.1)
@@ -339,16 +461,18 @@ class AnalysisNodeRegression(unittest.TestCase):
         self.assertEqual(agent["analysis_status"], "completed")
         self.assertEqual(self.context("generator"), {})
         self.assertEqual(self.context("agent", "shot-2"), {})
-        self.command("delivery", categories=["camera"], send_original=True)
+        self.send(categories=["camera"])
         self.assertEqual(self.context("agent")["items"][0]["start"], 0)
         self.assertEqual(self.context("generator"), {})
+        self.command("apply", send_original=True, send_agent=False)
         self.assertTrue(analysis.get_analysis_original(self.prompt, channel_uuid="channel", shot_uuid="shot-1"))
         slot = self.node._slots[analysis._scope("channel", "shot-1")]
         old_generator_only = dict(slot, send_agent=False, send_original=False, send_generator=True)
+        old_generator_only.pop("delivered", None)
         migrated = analysis._normalize_slot(old_generator_only)
         self.assertFalse(migrated["applied"])
         self.assertEqual(migrated["result"], slot["result"])
-        self.command("delivery", categories=["camera"], send_agent=False, send_original=False)
+        self.command("unapply")
         self.assertEqual(self.context("agent"), {})
         self.assertFalse(analysis.get_analysis_original(self.prompt, channel_uuid="channel", shot_uuid="shot-1"))
 
@@ -359,34 +483,40 @@ class AnalysisNodeRegression(unittest.TestCase):
         self.set_fixture_result()
         self.command("delivery", categories=["camera"], result_text_categories=["effect_shape"],
                      result_text="Revised effect\nSecond line")
+        self.assertEqual(self.context("agent"), {})
+        self.send()
         self.assertEqual(self.context("agent")["items"][0]["category"], "camera")
         self.command("delivery", categories=["effect_shape"])
         slot = self.node._slots[analysis._scope("channel", "shot-1")]
         self.assertEqual(analysis._normalize_slot(slot), slot)
         self.assertEqual(analysis._result_editor_text(slot), "Revised effect\nSecond line")
+        self.assertNotIn("edited_result", self.context("agent"))
+        self.send()
         context = analysis_delivery_context(self.prompt, channel_uuid="channel", shot_uuid="shot-1", destination="agent")
         self.assertEqual(context["edited_result"], "Revised effect\nSecond line")
         self.assertNotIn("items", context)
-        self.command("delivery", categories=[])
+        self.send(categories=[])
         self.assertEqual(len(self.context("agent")["items"]), 3)
-        self.command("delivery", categories=["effect_shape"])
+        self.send(categories=["effect_shape"])
         self.assertEqual(self.context("agent")["edited_result"], "Revised effect\nSecond line")
-        self.command("delivery", categories=["effect_shape"], result_text="")
+        self.send(categories=["effect_shape"], result_text="", result_text_categories=["effect_shape"])
         self.assertEqual(self.context("agent")["items"][0]["observation"], "Fixture effect")
+        self.send(categories=["camera"], result_text_categories=["camera"], result_text="Final on click")
+        self.assertEqual(self.context("agent")["edited_result"], "Final on click")
 
     def test_analysis_source_reference_follows_reorder_and_results_only(self):
         from _hmb_analysis_delivery import analysis_delivery_context
 
         self.assertTrue(self.pick())
         self.set_fixture_result()
-        self.command("delivery", categories=["camera"])
+        self.send(categories=["camera"])
         self.prompt.reference = "@video1"
         context = analysis_delivery_context(self.prompt, channel_uuid="channel", shot_uuid="shot-1", destination="agent")
         self.assertEqual(context["source_reference"], "@video1")
         self.assertEqual(context["source_id"], self.prompt.source_id)
         self.assertEqual(context["reference_usage"], "analysis_evidence")
         self.assertTrue(context["original_requested"])
-        self.command("delivery", results_only=True, categories=["camera"])
+        self.send(results_only=True, categories=["camera"])
         context = analysis_delivery_context(self.prompt, channel_uuid="channel", shot_uuid="shot-1", destination="agent")
         self.assertFalse(context["original_requested"])
         self.assertEqual(context["analysis_status"], "completed")
@@ -414,6 +544,8 @@ class AnalysisNodeRegression(unittest.TestCase):
         self.assertTrue(analysis._normalize_slot(self.node._slots[key])["results_only"])
         self.assertTrue(self.pick())
         self.set_fixture_result()
+        self.assertEqual(self.context("agent"), {})
+        self.send()
         self.assertEqual(len(self.context("agent")["items"]), 3)
         self.assertEqual(originals("shot-1"), [])
         self.command("clear")
@@ -444,6 +576,11 @@ class AnalysisNodeRegression(unittest.TestCase):
             with mock.patch.object(self.prompt, "_hmb_notify_analysis_delivery_changed", create=True) as notify:
                 self.command("delivery", categories=[], results_only=True)
         notify.assert_called_once_with(channel_uuid="channel", shot_uuid="shot-1")
+        self.assertEqual(self.context("agent"), {})
+        projected = analysis.analysis_render_input_preview(self.prompt, channel_uuid="channel", shot_uuid="shot-1")
+        self.assertTrue(projected["after"]["results_only"])
+        self.assertFalse({"edited", "cache_key", "manual_run_id", "categories"} & projected["after"].keys())
+        self.send()
         self.assertEqual(len(self.context("agent")["items"]), 3)
 
     def test_video_frame_ranges_survive_restore_and_reach_agent(self):
@@ -459,6 +596,7 @@ class AnalysisNodeRegression(unittest.TestCase):
         self.set_fixture_result()
         slot["result"]["frame_ranges"] = ranges
         slot["result"]["observations"]["camera"][0].update(start_frame=0, end_frame=2)
+        self.send()
         context = analysis_delivery_context(self.prompt, channel_uuid="channel", shot_uuid="shot-1", destination="agent")
         self.assertEqual(context["source_frame_ranges"], ranges)
         self.assertNotIn("source_range_seconds", context)
@@ -536,7 +674,7 @@ class AnalysisNodeRegression(unittest.TestCase):
     def test_stale_sources_and_duplicates_fail_closed(self):
         self.assertTrue(self.pick())
         self.set_fixture_result()
-        self.command("apply", categories=["effect_shape"])
+        self.send(categories=["effect_shape"])
         self.assertTrue(self.context("agent"))
         duplicate = object.__new__(analysis.HMBAnalysisAgent)
         duplicate._hmb_node_deleted = False
@@ -569,9 +707,10 @@ class AnalysisNodeRegression(unittest.TestCase):
             self.command("analyze", confirmed_paid=True, guidance="Keep this guidance")
         resolve.assert_called_once_with(self.prompt, channel_uuid="channel", shot_uuid="shot-1", kind="video")
         self.assertEqual(self.node._slots, previous)
-        self.assertEqual(self.node._status, "저장된 분석 결과 재사용")
+        self.assertIn("재사용", self.node._status)
+        self.assertEqual(self.context("agent"), {})
 
-    def test_downstream_runs_refresh_changed_bytes_in_order_and_share_inflight_work(self):
+    def test_downstream_detects_changed_bytes_but_each_role_needs_manual_reanalysis_and_send(self):
         from HMBPromptLibrary import HMBPromptLibrary
         from _hmb_analysis_delivery import cached_file_sha256
 
@@ -581,15 +720,14 @@ class AnalysisNodeRegression(unittest.TestCase):
         scope = {"channel_uuid": "channel", "shot_uuid": "shot-1"}
         key = analysis._scope("channel", "shot-1")
         original = self.path.read_bytes()
-        original_digest = hashlib.sha256(original).hexdigest()
         for node in (before, self.node):
             self.assertTrue(node._hmb_pick_prompt_reference(self.prompt, **scope,
                 kind="video", source_id=self.prompt.source_id))
             self.set_fixture_result(node)
             slot = node._slots[key]
             slot["model"] = slot["result"]["model"] = "gemini-4-argon"
-            slot["result"]["source_digest"] = original_digest
-            slot["prompt_applied"] = node is before
+            self.send(node)
+        self.prompt._hmb_apply_analysis_fields.reset_mock()
         initial_stamp = before._slots[key]["stamp"]
         template = copy.deepcopy(before._slots[key]["result"])
         calls = []
@@ -603,9 +741,7 @@ class AnalysisNodeRegression(unittest.TestCase):
 
         def analyze(node, **kwargs):
             role = analysis._analysis_role(node)
-            if role == "after":
-                self.assertTrue(before._slots[key]["prompt_applied"])
-                self.assertNotEqual(before._slots[key]["result"]["source_digest"], original_digest)
+            self.assertTrue(kwargs["force_refresh"])
             calls.append(role)
             digest = hashlib.sha256(Path(kwargs["source"]).read_bytes()).hexdigest()
             return {**template, "source_digest": digest, "cache_key": digest,
@@ -621,6 +757,11 @@ class AnalysisNodeRegression(unittest.TestCase):
                 async def prepare(for_agent):
                     await HMBPromptLibrary._hmb_prepare_shot_analysis(self.prompt, **scope, for_agent=for_agent)
 
+                async def reanalyze(node):
+                    node._run_command(dict(action="analyze", **scope, model="gemini-4-argon", full_video=True,
+                                           confirmed_paid=True, reanalyze=True, revision=node._revision))
+                    return await asyncio.wrap_future(node._job_completion)
+
                 class PickerPreparing(ValueError):
                     hmb_picker_media_preparing = True
                 getter = self.prompt._hmb_analysis_upstream_reference_for
@@ -632,8 +773,9 @@ class AnalysisNodeRegression(unittest.TestCase):
                     return getter(**kwargs)
                 with mock.patch.object(self.prompt, "_hmb_analysis_upstream_reference_for", side_effect=delayed):
                     await prepare(True)
+                self.assertGreaterEqual(len(reads), 2)
                 self.assertEqual(calls, [])
-                self.assertEqual(full_reads, [self.path])
+                self.prompt._hmb_apply_analysis_fields.assert_not_called()
                 for suffix in (".png", ".wav"):
                     self.path.with_suffix(suffix).write_bytes(b"updated unrelated source")
                     self.node._refresh_sources()
@@ -642,25 +784,44 @@ class AnalysisNodeRegression(unittest.TestCase):
                 await HMBPromptLibrary._hmb_prepare_shot_analysis(
                     self.prompt, channel_uuid="channel", shot_uuid="shot-2", for_agent=True)
                 self.assertEqual(calls, [])
-                self.assertEqual(full_reads, [self.path])
+                self.prompt._hmb_apply_analysis_fields.assert_not_called()
+                full_reads.clear()
                 original_stat = self.path.stat()
                 self.path.write_bytes(original[::-1])  # previous stat identity deliberately retained
                 os.utime(self.path, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
-                await asyncio.gather(prepare(True), prepare(True))
-                self.assertEqual(calls, ["before", "after"])
-                self.assertEqual(full_reads, [self.path, self.path])
+                failures = await asyncio.gather(prepare(True), prepare(True), return_exceptions=True)
+                self.assertTrue(all(isinstance(exc, analysis._AnalysisStateError) for exc in failures), failures)
+                self.assertTrue(full_reads)
+                self.assertEqual(calls, [])
+                self.prompt._hmb_apply_analysis_fields.assert_not_called()
+                with mock.patch("_hmb_reference_analysis.analyze_reference", side_effect=analysis.AnalysisError(
+                        "ANALYSIS_FAILED", "fixture upstream failure")):
+                    self.assertIn("fixture upstream failure", await reanalyze(before))
+                with self.assertRaises(analysis._AnalysisStateError):
+                    await prepare(False)
+                self.assertEqual(await reanalyze(before), "")
+                self.prompt._hmb_apply_analysis_fields.assert_not_called()
+                with self.assertRaises(analysis._AnalysisStateError):
+                    await prepare(False)
+                self.send(before)
+                self.prompt._hmb_apply_analysis_fields.assert_called_once()
+                await prepare(False)
+                with self.assertRaises(analysis._AnalysisStateError):
+                    await prepare(True)
+                self.assertEqual(calls, ["before"])
+                self.assertEqual(await reanalyze(self.node), "")
+                with self.assertRaises(analysis._AnalysisStateError):
+                    await prepare(True)
+                self.send()
                 self.assertEqual(self.context("agent")["items"][0]["observation"], "refreshed after")
                 self.assertIn("refreshed before", self.prompt._hmb_apply_analysis_fields.call_args.args[2]["VIDEO_VFX"])
                 await prepare(True)
                 self.assertEqual(calls, ["before", "after"])
-                self.assertEqual(full_reads, [self.path, self.path])
+                self.prompt._hmb_apply_analysis_fields.assert_called_once()
                 self.path.write_bytes(original)
-                await prepare(False)
-                self.assertEqual(calls, ["before", "after", "before"])
-                with mock.patch("_hmb_reference_analysis.analyze_reference", side_effect=analysis.AnalysisError(
-                        "ANALYSIS_FAILED", "fixture upstream failure")):
-                    with self.assertRaisesRegex(analysis._AnalysisStateError, "fixture upstream failure"):
-                        await prepare(True)
+                with self.assertRaises(analysis._AnalysisStateError):
+                    await prepare(False)
+                self.assertEqual(calls, ["before", "after"])
         asyncio.run(run())
 
     def test_manual_reanalysis_forces_one_new_result_on_its_selected_route(self):
@@ -686,13 +847,22 @@ class AnalysisNodeRegression(unittest.TestCase):
                         source_id=self.prompt.source_id))
                     self.set_fixture_result(node)
                     node._slots[key]["model"] = node._slots[key]["result"]["model"] = "gemini-4-argon"
+                    self.send(node)
+                    role = analysis._analysis_role(node)
+                    prior = analysis.analysis_render_input_preview(self.prompt, **scope)[role]
+                    applied = self.prompt._hmb_apply_analysis_fields.call_count
                     node._run_command(dict(action="analyze", **scope, model="gemini-4-argon", full_video=True,
                         confirmed_paid=True, reanalyze=True, revision=node._revision))
-                    role = analysis._analysis_role(node)
-                    self.assertTrue(analysis.analysis_render_input_preview(self.prompt, **scope)[role]["analysis_pending"])
+                    self.assertEqual(analysis.analysis_render_input_preview(self.prompt, **scope)[role], prior)
                     self.assertEqual(await asyncio.wrap_future(node._job_completion), "")
                     result = node._slots[key]["result"]
-                    self.assertEqual(analysis._normalize_slot(node._slots[key])["result"], result)
+                    node._slots[key] = analysis._normalize_slot(node._slots[key])
+                    self.assertEqual(node._slots[key]["result"], result)
+                    self.assertEqual(analysis.analysis_render_input_preview(self.prompt, **scope)[role], prior)
+                    self.assertEqual(self.prompt._hmb_apply_analysis_fields.call_count, applied)
+                    if role == "after":
+                        self.assertEqual(self.context("agent")["items"][0]["observation"], "Fixture camera")
+                    self.send(node)
                     preview = analysis.analysis_render_input_preview(self.prompt, **scope)[role]
                     self.assertEqual(preview["manual_run_id"], result["manual_run_id"])
                     self.assertFalse(preview["analysis_pending"])
@@ -766,16 +936,23 @@ class AnalysisNodeRegression(unittest.TestCase):
                     self.assertEqual(delivery.cached_file_sha256(self.path), expected)
             self.assertEqual(reads.call_count, 3)
 
-    def test_passive_invalidation_persists_pending_and_original_only_never_starts_analysis(self):
+    def test_passive_invalidation_persists_send_guard_and_original_only_never_starts_analysis(self):
         scope = {"channel_uuid": "channel", "shot_uuid": "shot-1"}
         self.assertTrue(self.pick())
         self.set_fixture_result()
+        self.send()
         self.path.write_bytes(b"changed")
         self.node._refresh_sources()
         key = analysis._scope("channel", "shot-1")
-        slot = self.node._slots[key]
-        self.assertTrue(analysis._normalize_slot(slot)["analysis_pending"])
+        slot = self.node._slots[key] = analysis._normalize_slot(self.node._slots[key])
+        self.assertTrue(slot["analysis_pending"])
         self.assertTrue(analysis.analysis_render_input_preview(self.prompt, **scope)["after"]["analysis_pending"])
+        self.assertEqual(self.context("agent"), {})
+        with mock.patch("_hmb_reference_analysis.analyze_reference") as analyze:
+            with self.assertRaises(analysis._AnalysisStateError):
+                asyncio.run(analysis.prepare_analysis_for_run(self.prompt, **scope, role="after"))
+            analyze.assert_not_called()
+        self.command("unapply")
         self.command("apply", send_agent=False, send_original=True)
         with mock.patch("_hmb_reference_analysis.reference_source_digest", side_effect=AssertionError("read original")):
             asyncio.run(analysis.prepare_analysis_for_run(self.prompt, **scope, role="after"))
@@ -791,6 +968,7 @@ class AnalysisNodeRegression(unittest.TestCase):
         with mock.patch.object(self.prompt, "_hmb_analysis_reference_for", side_effect=lookup):
             self.assertTrue(self.pick())
             self.set_fixture_result()
+            self.send()
             slot = self.node._slots[analysis._scope("channel", "shot-1")]
             binding = slot["source_binding"]
             row["source_id"] = "updated-media"
@@ -803,38 +981,54 @@ class AnalysisNodeRegression(unittest.TestCase):
             row["selector"] = "different-picker-item"
             self.assertEqual(self.node._resolve_source(self.prompt, "channel", "shot-1", restored), {})
 
-    def test_two_shots_wait_for_their_own_analysis_results(self):
+    def test_two_shots_do_not_join_or_send_manual_work_in_flight(self):
         self.assertTrue(self.pick())
         self.set_fixture_result()
         key = analysis._scope("channel", "shot-1")
         self.node._slots[key]["model"] = "gemini-4-argon"
         self.node._slots[analysis._scope("channel", "shot-2")] = copy.deepcopy(self.node._slots[key])
-        template = self.node._slots[key]["result"]
-        digest = hashlib.sha256(self.path.read_bytes()).hexdigest()
+        template = copy.deepcopy(self.node._slots[key]["result"])
         entered, release = threading.Event(), threading.Event()
         calls = []
 
         def analyze(node, *, analysis_context, **kwargs):
-            calls.append(analysis_context["shot_uuid"])
+            shot = analysis_context["shot_uuid"]
+            calls.append(shot)
             entered.set()
             self.assertTrue(release.wait(5))
-            return {**template, "model": kwargs["model"], "source_digest": digest, "cache_key": digest}
+            return {**template, "model": kwargs["model"], "observations": {"camera": [{"observation": shot}]}}
 
         async def run():
             runtime = SimpleNamespace(GriptapeNodes=SimpleNamespace(
                 EventManager=lambda: SimpleNamespace(event_loop=asyncio.get_running_loop())))
             with mock.patch.dict(sys.modules, {"griptape_nodes.retained_mode.griptape_nodes": runtime}), \
                  mock.patch("_hmb_reference_analysis.analyze_reference", side_effect=analyze):
-                tasks = [asyncio.create_task(analysis.prepare_analysis_for_run(
-                    self.prompt, channel_uuid="channel", shot_uuid=shot, role="after")) for shot in ("shot-1", "shot-2")]
+                self.command("analyze", model="gemini-4-argon", reanalyze=True, confirmed_paid=True)
                 try:
                     self.assertTrue(await asyncio.to_thread(entered.wait, 5))
+                    with self.assertRaises(analysis._AnalysisStateError):
+                        self.send()
+                    self.command("select_shot", shot_uuid="shot-2")
+                    await asyncio.wait_for(asyncio.gather(*(analysis.prepare_analysis_for_run(
+                        self.prompt, channel_uuid="channel", shot_uuid=shot, role="after")
+                        for shot in ("shot-1", "shot-2"))), timeout=2)
+                    self.assertEqual(calls, ["shot-1"])
                 finally:
                     release.set()
-                await asyncio.gather(*tasks)
-                self.assertCountEqual(calls, ["shot-1", "shot-2"])
+                self.assertEqual(await asyncio.wrap_future(self.node._job_completion), "")
+                self.assertEqual(self.context("agent"), {})
+                with self.assertRaises(analysis._AnalysisStateError):
+                    self.send()  # Shot 1 is not the active page anymore.
+                self.command("analyze", shot_uuid="shot-2", model="gemini-4-argon", reanalyze=True, confirmed_paid=True)
+                self.assertEqual(await asyncio.wrap_future(self.node._job_completion), "")
+                self.assertEqual(self.context("agent", "shot-2"), {})
+                self.send(shot="shot-2")
+                self.assertEqual(self.context("agent"), {})
+                self.command("select_shot")
+                self.send()
+                self.assertEqual(calls, ["shot-1", "shot-2"])
                 for shot in calls:
-                    self.assertEqual(self.context("agent", shot)["cache_key"], digest)
+                    self.assertEqual(self.context("agent", shot)["items"][0]["observation"], shot)
         asyncio.run(run())
 
 

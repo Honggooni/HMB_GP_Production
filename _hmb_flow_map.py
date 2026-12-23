@@ -210,8 +210,8 @@ def node_view_key(node, flow, shots):
     analysis = ()
     if kind in {"pre", "post"}:
         with node._lock:
-            analysis = tuple((slot.get("origin"), slot.get("kind"), bool(slot.get("result") or slot.get("analysis_pending")),
-                              bool(slot.get("send_agent")), bool(slot.get("results_only"))) for channel, shot in shots
+            analysis = tuple((slot.get("origin"), slot.get("kind"), slot.get("delivered", {}).get("role"),
+                              bool(slot.get("results_only"))) for channel, shot in shots
                              for slot in [node._slots.get(channel + "\x1f" + shot) or {}])
     media = tuple(getattr(node, "_hmb_flow_media_reads", {}).items())
     metadata = getattr(node, "metadata", {}) or {}

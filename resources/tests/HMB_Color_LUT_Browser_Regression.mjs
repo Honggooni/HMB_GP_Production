@@ -190,7 +190,16 @@ try {
   await page.waitForFunction(() => !window.media[0].seeking && Math.abs(window.media[0].currentTime - 1) < .005);
   await page.locator("[data-step]").click();
   await page.waitForFunction(() => !window.media[0].seeking && Math.abs(window.media[0].currentTime - 25 / 24) < .005);
-  await page.locator(".cl-screen").click({position:{x:74,y:85}});
+  const preview=page.locator(".cl-screen");
+  await preview.click({position:{x:74,y:85}});
+  await page.waitForFunction(() => !window.media[0].paused);
+  assert.equal(await preview.locator("[data-preview-toggle]").getAttribute("data-action"),"pause");
+  await preview.click({position:{x:74,y:85}});
+  await page.waitForFunction(() => window.media[0].paused);
+  assert.equal(await preview.locator("[data-preview-toggle]").getAttribute("data-action"),"play");
+  await page.locator("[data-seek]").evaluate(el=>{el.value="25";el.dispatchEvent(new Event("input",{bubbles:true}));});
+  await page.waitForFunction(() => !window.media[0].seeking && Math.abs(window.media[0].currentTime - 25 / 24) < .005);
+  await preview.focus();
   await page.keyboard.press("ArrowLeft");
   await page.waitForFunction(() => !window.media[0].seeking && Math.abs(window.media[0].currentTime - 1) < .005);
   await page.keyboard.press("ArrowRight");
