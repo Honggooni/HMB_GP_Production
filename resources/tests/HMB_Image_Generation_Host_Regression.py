@@ -296,8 +296,10 @@ async def exercise(engine, directory):
         details = send(engine, GetNodeElementDetailsRequest(node_name=node.name)).element_details
         snapshot = send(engine, GetAllNodeInfoRequest(node_name=node.name))
         values = details["element_id_to_value"]
-        header_id = node.get_parameter_by_name("HMB_IMAGE_GENERATION_UI").element_id
-        gallery_id = node.get_parameter_by_name("HMB_IMAGE_GENERATION_GALLERY").element_id
+        header = node.get_parameter_by_name("HMB_IMAGE_GENERATION_UI")
+        gallery_param = node.get_parameter_by_name("HMB_IMAGE_GENERATION_GALLERY")
+        assert header.ui_options["widget"] == gallery_param.ui_options["widget"] == "HMBImageGenerationWidget"
+        header_id, gallery_id = header.element_id, gallery_param.element_id
         assert snapshot.element_id_to_value[header_id] == values[header_id]
         assert snapshot.element_id_to_value[gallery_id] == values[gallery_id]
         assert json.loads(values[header_id])["busy"] is busy

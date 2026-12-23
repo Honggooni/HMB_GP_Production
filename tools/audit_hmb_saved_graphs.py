@@ -1,9 +1,13 @@
-"""Offline saved-graph checks for the verified 1.0.94 / Desktop 0.34 reference.
+"""Offline saved-graph checks for the reviewed Windows Desktop pair.
 
 Supply HMB_AUDIT_INPUTS as process-local JSON, an array of approved absolute
 workflow filenames or {"path": ..., "required_shots": [...]} objects. There
 is no default save or directory discovery. Use the task wrapper, for example
 python -B tools/run_hmb_task.py python -B tools/audit_hmb_saved_graphs.py layout
+
+The default target is the Local installation and the SDK selected by Start-HMB.
+Use --source for the repository candidate, or --current-desktop for the stock
+SDK verified against the cached official Stable package during an upgrade.
 
 Use layout for data-only checks, functional for SDK save/reopen, timing and
 persist for warm load and save costs, assets and candidate for the palette
@@ -29,7 +33,6 @@ import sys
 import time
 
 BASE = Path(__file__).resolve().parents[1]
-MANIFEST = "6c19c6bb1e1c3ee498a41e0a2bee7adcaa67dc144a6b8b5720be771106a49c5c"
 LIBRARIES = {"Griptape Nodes Library", "HMB_GP_Production"}
 STANDARD = {"LoadImage", "LoadVideo", "SeedreamImageGeneration"}
 NODES = STANDARD | {"HMBImageAssetLibrary", "HMBVideoPickerLibrary", "HMBPromptLibrary",
@@ -209,30 +212,80 @@ def stage(folder, samples):
 
 
 def verify(root):
-    receipt = json.loads((root / ".hmb-install-receipt.json").read_bytes())
-    check(receipt["release_version"] == "1.0.94" and receipt["source_manifest_sha256"] == MANIFEST,
+    from set_hmb_local_launcher import (APPROVALS, PRODUCT, approved_manifest_path, check_manifest_install,
+                                       manifest_selection, read_receipt)
+
+    receipt = read_receipt(root)
+    proof = json.loads((BASE / ".github/hmb-release-parity.json").read_bytes())
+    check(proof["schema"] == "hmb-source-release-pair-parity" and proof["version"] == 1
+          and receipt["release_version"] == proof["local_version"]
+          and receipt["source_manifest_sha256"] == proof["local_manifest_sha256"]
+          and receipt["runtime_fingerprint_sha256"] == proof["local_runtime_fingerprint_sha256"],
           "unexpected_installation")
-    files = receipt["runtime_files"] + receipt["editor_support_files"]
-    for entry in files:
-        p = (root / entry["path"]).resolve(strict=True)
-        check(p.is_relative_to(root) and digest(p.read_bytes()) == entry["sha256"], "mismatch")
-    return dict(version=receipt["release_version"], sha256=MANIFEST, verified_files=len(files))
+    approvals = Path(os.environ["LOCALAPPDATA"]) / PRODUCT / APPROVALS
+    raw = approved_manifest_path(approvals, proof["local_manifest_sha256"]).read_bytes()
+    check(digest(raw) == proof["local_manifest_sha256"], "unexpected_manifest")
+    manifest = json.loads(raw)
+    check(all(receipt[key] == manifest[key] for key in
+              ("runtime_fingerprint_sha256", "build_fingerprint_sha256", "policy_identity")), "unexpected_receipt")
+    selection = manifest_selection(raw, root)
+    check_manifest_install(selection, receipt)
+    return dict(version=receipt["release_version"], sha256=digest(raw), verified_files=len(selection["files"]))
 
 
-def sdk_check(folder, samples, mode):
-    live = (Path.home() / "Documents/GriptapeNodes/libraries/HMB_GP_Production").resolve(strict=True)
-    standard = live.parent / "griptape-nodes-library-standard"
-    local = Path(os.environ["LOCALAPPDATA"]) / "HMB_GP_Production"
-    launcher = (local / "Start-HMB.cmd").read_text(encoding="utf-8-sig")
-    profile = re.findall(r'(?i)hosts[\\/](desktop-0\.34\.0-[a-f0-9]{8}-[a-f0-9]{8})[\\/]resources', launcher)
-    check(len(profile) == 1, "unexpected_launcher")
-    host = local / "hosts" / profile[0]
-    sdk = host / "resources/engine-bundle/python/python.exe"
-    check(sdk.is_file() and (sdk.parent / "Lib/site-packages/griptape_nodes-0.110.0.dist-info").is_dir(),
+def reviewed_sdk(current):
+    import hmb_griptape_update_preflight as preflight
+    from hmb_review_upstream import REVIEWED_DESKTOP_COMPONENTS, REVIEWED_DESKTOP_SHA256
+    from hmb_team_desktop_compatibility import CHANNEL, CORE, PACKAGE_ID, _verify_package
+    from prepare_hmb_local_host import EDITOR, RECEIPT, verified_host
+
+    local = Path(os.environ["LOCALAPPDATA"])
+    if current:
+        host = local / PACKAGE_ID / "current"
+    else:
+        product = local / "HMB_GP_Production"
+        launcher = (product / "Start-HMB.cmd").read_text(encoding="utf-8-sig")
+        profile = re.findall(r'(?i)hosts[\\/](desktop-\d+\.\d+\.\d+-[a-f0-9]{8}-[a-f0-9]{8})[\\/]resources', launcher)
+        check(len(profile) == 1, "unexpected_launcher")
+        host = product / "hosts" / profile[0]
+    python = host / preflight.PYTHON_ROOT / "python.exe"
+    check(python.resolve(strict=True) == python, "redirected_sdk")
+    metadata = preflight.desktop_distribution(host)
+    desktop = metadata["version"]
+    site = python.parent / "Lib/site-packages"
+    sdk, engine, editor = (preflight.version(site, name) for name in
+                           ("griptape_nodes", "griptape_nodes_engine", "griptape_nodes_editor_dist"))
+    check(metadata["channel"] == CHANNEL and REVIEWED_DESKTOP_COMPONENTS.get(desktop) == (sdk, engine, editor),
           "unexpected_sdk")
-    installed = verify(live)
-    report = dict(installed=installed, sdk="0.110.0", desktop="0.34.0", isolation="declarative-sdk-replay",
+    fingerprint = REVIEWED_DESKTOP_SHA256[desktop]
+    fixtures = preflight.inspect_editor_fixtures(host / EDITOR / "assets", preflight.REVIEWED_HOSTS[sdk, editor][1])
+    if current:
+        package = host.parent / "packages" / f"{PACKAGE_ID}-{desktop}-{CHANNEL}-full.nupkg"
+        _verify_package(package, dict(desktop_package_sha256=fingerprint, desktop_metadata_sha256=metadata["metadata_sha256"],
+                                      application_sha256={name: preflight.digest(host / name) for name in CORE},
+                                      editor_fixture_sha256=fixtures,
+                                      sdk_source_sha256=preflight.source_tree_digest(site / "griptape_nodes")))
+    else:
+        record = json.loads((host / RECEIPT).read_bytes())
+        check(host.name.startswith(f"desktop-{desktop}-") and record["package_sha256"] == fingerprint and
+              (record["sdk"], record["engine"], record["editor"]) == (sdk, engine, editor), "unexpected_host")
+        verified_host(host, record)
+    return python, dict(desktop=desktop, sdk=sdk, engine=engine, editor=editor, current_desktop=current)
+
+
+def sdk_check(folder, samples, mode, *, source=False, current=False):
+    from hmb_griptape_update_preflight import runtime_source_digest
+
+    libraries = Path.home() / "Documents/GriptapeNodes/libraries"
+    live = BASE if source else libraries / "HMB_GP_Production"
+    standard = libraries / "griptape-nodes-library-standard"
+    sdk, identity = reviewed_sdk(current)
+    target = "source" if source else "installed"
+    evidence = runtime_source_digest if source else verify
+    before = evidence(live)
+    report = dict(**identity, isolation="declarative-sdk-replay",
                   direct_save_execution=False, current_session=False, phases=[])
+    report[target] = before
     phases = ("open",) if mode == "assets" else ("open", "reopen")
     for phase in phases:
         dest = folder / phase
@@ -253,6 +306,7 @@ def sdk_check(folder, samples, mode):
             p.mkdir()
             env[name] = str(p)
         env.update(HMB_RUN_TEMP=str(dest), HMB_MODE_TEST_LIBRARY_ROOT=str(live),
+                   HMB_AUDIT_DESKTOP=identity["desktop"],
                    HMB_GRIPTAPE_STANDARD_LIBRARY_PATH=str(standard), HMB_STANDARD_LIBRARY_ROOT=str(standard),
                    OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1", OMP_NUM_THREADS="1", NUMEXPR_NUM_THREADS="1",
                    PYTHONDONTWRITEBYTECODE="1", PYTHONIOENCODING="utf-8", OTEL_SDK_DISABLED="true", DO_NOT_TRACK="1")
@@ -270,8 +324,8 @@ def sdk_check(folder, samples, mode):
             print("SDK error", row.get("error", "unknown"), row.get("context"), row.get("denials"), flush=True)
             break
         print(phase, row["seconds"], [(k, value.get("status")) for k, value in row["cases"].items()], flush=True)
-    report["installed_unchanged"] = verify(live) == installed
-    report["passed"] = (report["installed_unchanged"] and len(report["phases"]) == len(phases)
+    report[target + "_unchanged"] = evidence(live) == before
+    report["passed"] = (report[target + "_unchanged"] and len(report["phases"]) == len(phases)
                         and all(v.get("passed") and not v["code"] for v in report["phases"]))
     return report
 
@@ -279,6 +333,8 @@ def sdk_check(folder, samples, mode):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=["layout", "pilot", "functional", "profile", "timing", "assets", "candidate", "persist", "picker", "picker_ab"])
+    parser.add_argument("--source", action="store_true", help="Exercise the checkout instead of the installed Local library")
+    parser.add_argument("--current-desktop", action="store_true", help="Use the official current SDK instead of the private launcher host")
     args = parser.parse_args()
     samples = inputs()
     folder = Path(os.environ["HMB_RUN_TEMP"]).resolve(strict=True)
@@ -288,7 +344,7 @@ def main():
     table = stage(copies, samples)
     report = dict(schema="hmb-declarative-saves/v1", samples=table, mode=args.mode)
     if args.mode != "layout":
-        report["sdk"] = sdk_check(folder, list(samples), args.mode)
+        report["sdk"] = sdk_check(folder, list(samples), args.mode, source=args.source, current=args.current_desktop)
     for key, row in table.items():
         path, _ = samples[key]
         row["original_unchanged"] = (stamp(path) == (row.pop("mtime_ns"), row["size"])

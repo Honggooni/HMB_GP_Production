@@ -286,15 +286,17 @@ class HMBImageGeneration(SuccessFailureNode):
                 "hide_handles": False, "hmb_blue_image_output": True},
             tooltip="Original image selected in the gallery."))
         if Widget is not None:
-            self.add_parameter(ParameterString(name=_IMAGE_GALLERY, hide_label=True,
+            gallery = ParameterString(name=_IMAGE_GALLERY, hide_label=True,
                 # The SDK compares element defaults to a fresh node even when
                 # the parameter value itself is excluded from serialization.
                 default_value=self._gallery_value(active_job_count=0, include_runtime=False), serializable=False,
                 allowed_modes={ParameterMode.PROPERTY},
-                traits={Widget(name="HMBImageGenerationWidget", library="HMB_GP_Production")},
                 ui_options={"display_name": "", "hide_label": True, "hide_handles": True, "is_full_width": True,
                     "height": 200, "min_height": 200, "max_height": 200, "widget_height": 200,
-                    "expandable": False, "resizable": False}))
+                    "expandable": False, "resizable": False})
+            self.add_parameter(gallery)
+            # The header and gallery share a widget module, not a parameter.
+            gallery.add_trait(Widget(name="HMBImageGenerationWidget", library="HMB_GP_Production"))
         self.add_parameter(ParameterDict(name=_IMAGE_HISTORY, default_value={}, settable=False,
             allowed_modes={ParameterMode.PROPERTY}, hide=True, hide_property=True,
             ui_options={"hide": True, "hide_handles": True}))

@@ -738,6 +738,8 @@ def _release_sdk_preflight() -> dict:
 
     metadata_bytes = read_file(metadata[0])
     metadata_text = metadata_bytes.decode("utf-8-sig")
+    if re.search(r"^Version: 0\.109\.0\s*$", metadata_text, re.MULTILINE):
+        raise ValueError(prefix + "Desktop 0.33 is retired. Use Desktop 0.34 or 0.35.")
     names = re.findall(r"^Name: (.+)$", metadata_text, re.MULTILINE)
     if len(names) != 1 or names[0].strip().lower().replace("_", "-") != "griptape-nodes":
         raise ValueError(prefix + "Invalid griptape-nodes package metadata.")
@@ -1292,9 +1294,9 @@ def _git_override_apply_active_unlocked() -> dict:
 
 
 EDITOR_0130_OVERLAY_INPUTS = {
-    "tools/hmb_editor_0130_header.py": "a8b31e5f7656be6a7775253842817500ec079a6f28734576782ff4980c5588b5",
-    "tools/restore_rodong_local_editor.py": "767abb7e67f59d69893822cc6702c71cfebc3ff18e42916d073e1b29fa1371a6",
-    "tools/hmb_rodong_editor_0130.py": "a0b2f8d6c74e0efd0bbe6ba0079933efbbce69b48a3d683ad4a29c85db8a3dde",
+    "tools/hmb_editor_0130_header.py": "4ab4bb0dfda2ce4f72a50daf899cdbe77f5c6c83351d2b9a152a463522f1e12a",
+    "tools/restore_rodong_local_editor.py": "107a790ae6182a55062d453a8558cf84e18d82434ece5e1f72fb2a0239c14a05",
+    "tools/hmb_rodong_editor_0130.py": "bc83d7d1574c14fd75989134a41619728d44da787464392d57403fb1fc018b1b",
     "tools/hmb_editor_0130_override.py": "9d9cc2d4004ad8bb2b8322036fbb700c72e5d035f158f23e7aa7303bb3f72058",
     "resources/editor/hmb-header-0130.js": "8e78aa113dd6dfe8896ebfd6423383acfb19c5469c778c78b98ab1121cd88f61",
     "resources/editor/hmb-rodong-editor-0130.js": "e60dad90fe5ce9aff13a235631f3b951f14d7fb6035a1a7480577ed5e95efcec",

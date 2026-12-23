@@ -521,8 +521,11 @@ class NativeEditorCoordinator(unittest.TestCase):
              'b14bd4ebe92f533c976351582a64815077e957212301c5a4d912f4ce62efbcc4'),
         )
         current_entry_sha256 = {
+            'EDITOR_1360': 'ba597f222815ffce377f59a5072b4bbf0e539ccc9ee4799ac2a5720d75145676',
             'EDITOR_1350': '37714038c6fa86bfda0c05896c1cd4af86742d6aa6790d8faa83bb75668e592e',
         }
+        self.assertEqual(adapter['EDITOR_1360'].overlay_digest,
+            'ce0c0778a2bef8af6a68faa66401ca352b390d3b06a8c6a21f0ed893eb577960')
         self.assertEqual(adapter['EDITOR_1350'].overlay_digest,
             '275eaeace74db9cea743f634d551f3d359d3d368ad397edbcd44996327ca7edc')
         expected = historical + tuple((name, entry, adapter[name].overlay_digest)

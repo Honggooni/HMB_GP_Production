@@ -488,12 +488,14 @@ class HMBImageBash(DataNode):
         for name in ("canvas_size", "width", "height", "background_color", "comp_on_run", "output_file", "HMB_BASH_STATUS"):
             parameter = self.get_parameter_by_name(name)
             parameter.ui_options = {**parameter.ui_options, "hide_handles": True}
-        self.add_parameter(Parameter(name=HEADER_PARAMETER, type="dict", default_value={},
+        header = Parameter(name=HEADER_PARAMETER, type="dict", default_value={},
             serializable=False, allowed_modes={ParameterMode.PROPERTY},
-            traits={Widget(name="HMBImageBashWidget", library="HMB_GP_Production")},
             ui_options={"display_name": "", "hide_label": True, "hide_handles": True,
                 "is_full_width": True, "height": 64, "min_height": 64, "max_height": 64,
-                "widget_height": 64, "expandable": False, "resizable": False, "compact": True}))
+                "widget_height": 64, "expandable": False, "resizable": False, "compact": True})
+        self.add_parameter(header)
+        # The canvas already uses this widget module on its own parameter.
+        header.add_trait(Widget(name="HMBImageBashWidget", library="HMB_GP_Production"))
         self.move_element_to_position(HEADER_PARAMETER, "first")
         self._hmb_header_publishing = False
         self._hmb_last_output = None

@@ -6,7 +6,7 @@ from typing import Any
 
 from _hmb_native_agent.llm.model_config import ModelConfig, cloud_model_config
 
-DEFAULT_CLOUD_MODEL = "claude-sonnet-5"
+DEFAULT_CLOUD_MODEL = "claude-haiku-5-5"
 
 
 def default_cloud_model_config() -> ModelConfig:

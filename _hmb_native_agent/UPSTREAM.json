@@ -15,7 +15,7 @@
     },
     "griptape_nodes_library/__init__.py": {
       "original_sha256": "750a25b8106ee12c35a63452807738068f1a44e6df3d6532c271523efed936a4",
-      "local_sha256": "abac14f57d375c4cc48f937e6607a5ab39d37c871e7c40b8926e0e3d064ea51d"
+      "local_sha256": "78b0e8df372d0ee523add889a5ac098415dbbe16229ccaa7c9673a8d44322b4c"
     },
     "griptape_nodes_library/agents/__init__.py": {
       "original_sha256": "c2dfa0c85276214ca43c1d25366b7767bc884de3d97664ae188da543f64d063d",
@@ -23,15 +23,18 @@
     },
     "griptape_nodes_library/agents/agent.py": {
       "original_sha256": "55873e3539626559f301b25085079d33c78cf6bee805e42eaecf16cded3330dc",
-      "local_sha256": "c7adeed3f40a7d0840cfb479a5927534dea76b34b17db800b66792b62bd4f24c"
+      "local_sha256": "73bc459b51d4f3a62c32f4860cf2ea832bb55e773b5177d78235619f95f82172"
     },
     "griptape_nodes_library/llm/__init__.py": {
       "original_sha256": "d052b09392a16330ff74b64d227558bd73a9f0384e52be960501a61c499ebb62",
       "local_sha256": "18d4e9d1d7bb082087bafec8536d25dec2721e5b267b7105fca02b0be6d7c191"
     },
     "griptape_nodes_library/llm/agent_node_support.py": {
-      "original_sha256": "0c3095b7ba21e9e388b980f8d6fa5a451923f023df2297c01b7e6b353a66d9f6",
-      "local_sha256": "e800e1811502972877e7dadae5f77a5e1902c810d1ee8bd76901bce0e66438d4"
+      "revision": "2dd6063930d1df69d2723164e1c47f1c3a151935",
+      "upstream_library_version": "0.94.0",
+      "upstream_engine_version": "0.116.0",
+      "original_sha256": "8d965816743404e4c787f60db3f24cfa4c9378f562d5d539e8efc7e06f6ea11c",
+      "local_sha256": "5e74513c8e4a0bad8a98913521444c6398c9c83a60842b446ac8a0eb94651cfc"
     },
     "griptape_nodes_library/llm/agent_state.py": {
       "original_sha256": "e2ee49f34f0d1b592af132c72b30cbf8aadb9d5f64837e63cf3f36696b5908c4",
@@ -50,12 +53,18 @@
       "local_sha256": "51e29e889ac7fa735f064713c6d9559e9c09d21cdd99023095ff91187b9c32ce"
     },
     "griptape_nodes_library/llm/model_config.py": {
-      "original_sha256": "39e7a78b7193699a025a25a2a38757ed07a27a5588a55e94a7959eae9453089f",
-      "local_sha256": "bd755879c3950bd364e0c038905cc6c0f711f4e59160228d84aabfba98c6db5d"
+      "revision": "2dd6063930d1df69d2723164e1c47f1c3a151935",
+      "upstream_library_version": "0.94.0",
+      "upstream_engine_version": "0.116.0",
+      "original_sha256": "36b1df6e1986253ff4474b2179051dff8ecf60391cb2905fea5a2f925e60cca8",
+      "local_sha256": "f54ad685bb4f1fea65b3f2dd3931dcf1e5367a35a81cd29b36efe1d47a1f68c9"
     },
     "griptape_nodes_library/llm/models.py": {
-      "original_sha256": "ced697dc86e76e3fd52ad74e9eb6b53f23209104c1bb4acc2657dbbf60ee7e01",
-      "local_sha256": "fe917171800fcaeda68b35ccfb8ef0331591768bee12207738eb74fcfb8e2874"
+      "revision": "2dd6063930d1df69d2723164e1c47f1c3a151935",
+      "upstream_library_version": "0.94.0",
+      "upstream_engine_version": "0.116.0",
+      "original_sha256": "8f018790b4387c0996f606868eac5779048134761d9b6023cc7b3cf134a1382d",
+      "local_sha256": "21bc2e535319379542ce04e9efe3f655e5a973d97b90f0fecacc74ed3bda41ef"
     },
     "griptape_nodes_library/llm/rulesets.py": {
       "original_sha256": "fea5eb134ce357a38c1320f5af6e27b82ca679404d9cddf73105e1c041dda20c",

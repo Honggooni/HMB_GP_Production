@@ -119,7 +119,7 @@ def _approved_source(gold: Path, expected: dict[str, str]) -> tuple[dict[str, st
     version = _stock_version(manifest)
     # This module also runs standalone from a private host. Older versions can
     # still be inspected and backed up, but must not be recovery targets.
-    if version not in ("0.33.0", "0.34.0"):
+    if version not in ("0.34.0", "0.35.0"):
         raise ValueError("The recovery target is not a supported Desktop release.")
     return files, stock, version, helper_code
 

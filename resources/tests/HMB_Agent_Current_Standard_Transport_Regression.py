@@ -40,7 +40,9 @@ from griptape_nodes.drivers.cloud_models import VISION_MODEL_CHOICES
 from griptape_nodes.retained_mode.engine import engine_scope
 from _hmb_native_agent.llm import models as native_models
 from _hmb_native_agent.llm.agent_state import AgentState
-from _hmb_native_agent.llm.model_config import ModelConfig, ModelProvider
+from _hmb_native_agent.llm.model_config import (
+    ModelConfig, ModelProvider, model_config_for_engine_provider, model_config_from_legacy_driver,
+)
 import HMBAgentLibrary as hmb
 import HMBAnalysisAgent
 import HMBImageAssetLibrary as asset_module
@@ -476,6 +478,50 @@ class NativeTransport(unittest.TestCase):
         self.assertIn("Direct native input", body)
         self.assertIn("Keep caller-owned rule.", body)
         self.assertNotIn("private-project-scope", body)
+
+    def test_anthropic_provider_uses_native_endpoint_and_saved_provider_key_name(self):
+        provider = SimpleNamespace(type="anthropic", name="test-provider", base_url="https://offline.invalid/proxy/v1/",
+                                   api_key_secret_name="SYNTHETIC_PROVIDER_KEY")
+        config = model_config_for_engine_provider(provider, "claude-haiku-5-5")
+        self.assertEqual(config.provider, ModelProvider.ANTHROPIC)
+        self.assertEqual(native_models._anthropic_base_url(config.base_url), "https://offline.invalid/proxy")
+        self.assertEqual(native_models._anthropic_base_url("https://offline.invalid/v10/"), "https://offline.invalid/v10")
+        self.assertEqual(native_models._api_key_secret_name(config), "SYNTHETIC_PROVIDER_KEY")
+        with mock.patch.object(native_models, "_anthropic_model", return_value=mock.sentinel.model) as build:
+            self.assertIs(native_models.build_model(config), mock.sentinel.model)
+            build.assert_called_once_with(config)
+        legacy = model_config_from_legacy_driver({"model": config.model}, vars(provider))
+        self.assertEqual(legacy.provider, ModelProvider.ANTHROPIC)
+        with mock.patch.object(native_models, "_engine_provider_secret", return_value="SYNTHETIC_PROVIDER_KEY") as lookup:
+            self.assertEqual(native_models._api_key_secret_name(legacy), "SYNTHETIC_PROVIDER_KEY")
+            lookup.assert_called_once_with(provider.name)
+        provider.type = "custom"
+        self.assertEqual(model_config_for_engine_provider(provider, config.model).provider, ModelProvider.OPENAI_COMPATIBLE)
+
+    def test_each_agent_widget_keeps_its_own_trait_and_saved_state_after_restore(self):
+        rows = [f"HMB_AGENT_SHOT_ROW_{index}" for index in range(1, 6)]
+        names = ["HMB_AGENT_UI", "output_language", *rows]
+        for restoring in (False, True):
+            if restoring:
+                self.node._prepare_hmb_node_surface()
+            widgets = []
+            for name in names:
+                with self.subTest(parameter=name, restoring=restoring):
+                    parameter = self.node.get_parameter_by_name(name)
+                    self.assertIsNotNone(parameter)
+                    traits = parameter.find_elements_by_type(hmb.Widget)
+                    self.assertEqual(len(traits), 1)
+                    widgets.append(traits[0])
+                    synced = ["prompt", "additional_context", "output"] if name in rows else []
+                    options = parameter.ui_options
+                    self.assertEqual(options["widget"], "HMBAgentLibraryWidget")
+                    self.assertEqual(options["library"], "HMB_GP_Production")
+                    self.assertEqual(options.get("synced_parameters", []), synced)
+                    saved = [entry["trait_state"] for entry in parameter.trait_states()
+                             if entry["trait_name"] == "Widget"]
+                    self.assertEqual(saved, [{"name": options["widget"], "library": options["library"],
+                                              "synced_parameters": synced}])
+            self.assertEqual(len({id(widget) for widget in widgets}), len(names))
 
     def test_only_output_language_reaches_native_request_without_changing_the_prompt(self):
         self.node._clear_hmb_runtime_policy()

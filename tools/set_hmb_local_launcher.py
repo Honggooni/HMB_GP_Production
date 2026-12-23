@@ -21,6 +21,7 @@ from xml.etree import ElementTree
 from zipfile import BadZipFile, ZipFile
 
 PRODUCT = "HMB_GP_Production"
+REVIEWED_LOCAL_DESKTOPS = ("0.34.0", "0.35.0")
 RECEIPT = ".hmb-install-receipt.json"
 STABLE = "Start-HMB.cmd"
 RESET_UPDATE = "Reset-Desktop-Download.cmd"
@@ -340,6 +341,8 @@ def verify_updated_local_stock(binding: dict) -> Path:
             or tuple(map(int, active.split("."))) <= tuple(map(int, approved.split(".")))):
         raise ValueError("The installed Desktop is not a newer Stable version.")
 
+    if active not in REVIEWED_LOCAL_DESKTOPS:
+        raise ValueError(f"Desktop {active} needs HMB node creation, save/reopen and render checks.")
     package = vendor / "packages" / f"ai.griptape.nodes.desktop-{active}-win-x64-stable-full.nupkg"
     if package.resolve() != package or not package.is_file() or current.resolve() != current:
         raise ValueError("The newer Stable Desktop's local update package is unavailable.")
@@ -746,7 +749,7 @@ def launch_current(current, helper, editor_dist=None, *, local_updates=False, re
         with tools["ensure_hmb_registration"](library, manifest_sha, confirm=confirm_library_registration) as status:
             if status["status"] == "cancelled":
                 return 0
-            use_auth = local_updates and desktop_version(current) == "0.34.0"
+            use_auth = local_updates and desktop_version(current) in REVIEWED_LOCAL_DESKTOPS
             if use_auth:
                 token = _desktop_mcp_token(env, tools)
             started_at = datetime.now(timezone.utc)

@@ -3,7 +3,7 @@ name: release-audit
 on:
   workflow_dispatch:
   schedule:
-    - cron: "17 22 * * *"
+    - cron: "17 */6 * * *"
   push:
   pull_request:
 
@@ -141,11 +141,11 @@ jobs:
             griptape_nodes_library/utils
             griptape_nodes_library/video
           persist-credentials: false
-      - name: Check out the reviewed Standard nodes for Desktop 0.33.0 and 0.34.0
+      - name: Check out the reviewed Standard nodes for Desktop 0.34.0 and 0.35.0
         uses: actions/checkout@v4
         with:
           repository: griptape-ai/griptape-nodes-library-standard
-          ref: 4d369eb2f5431e3fc76583fe1e692d9da5f7e306
+          ref: 2dd6063930d1df69d2723164e1c47f1c3a151935
           path: .tmp/standard-library-reviewed
           sparse-checkout: |
             griptape_nodes_library/agents
@@ -167,8 +167,8 @@ jobs:
           & $sdkPython -m pip install "griptape-nodes==0.104.3" "griptape-nodes-engine==0.108.1" "griptape==1.13.0" "Pillow==13.0.0" "numpy==2.5.5" "dateparser==1.4.1"
           if ($LASTEXITCODE -ne 0) { throw 'Could not install the tested Desktop SDK.' }
           # The Standard Agent imports dateparser. Keep its missing dependencies separate from the official bundled SDK.
-          $standardDependencies = Join-Path $env:RUNNER_TEMP 'hmb-reviewed-standard-dependencies'
-          python -m pip install --target $standardDependencies --no-deps "dateparser==1.4.1" "python-dateutil==4.0.0" "pytz==2026.6" "tzlocal==5.4.5" "tzdata==2026.6"
+          $standardDependencies = Join-Path $PWD '.hmb-agent-deps'
+          python -m pip install --target $standardDependencies --no-deps "asteval==1.0.9" "dateparser==1.4.1" "python-dateutil==4.0.0" "pytz==2026.6" "tzlocal==5.4.5" "tzdata==2026.6"
           if ($LASTEXITCODE -ne 0) { throw 'Could not stage the Standard Library regression dependencies.' }
           Add-Content -LiteralPath $env:GITHUB_ENV -Encoding utf8 -Value "HMB_RELEASE_SDK_PYTHON=$sdkPython"
           Add-Content -LiteralPath $env:GITHUB_ENV -Encoding utf8 -Value "HMB_STANDARD_LIBRARY_ROOT=$(Join-Path $PWD '.tmp/standard-library')"
@@ -283,14 +283,14 @@ jobs:
             node resources/tests/HMB_Widget_Selected_Wheel_Browser_Regression.mjs --evidence-path "${{ runner.temp }}/hmb-coverage/stock-editor/wheel-$($editor.version).json"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
-      - name: Check Windows Desktop 0.33.0 and 0.34.0 editors and prepare their engines
+      - name: Check Windows Desktop 0.34.0 and 0.35.0 editors and prepare their engines
         # The Python SDK regressions use the engines unpacked by this step.
         if: matrix.suite == 'python'
         shell: pwsh
         run: |
           $desktopProfiles = @(
-            @{ desktop='0.33.0'; sdk='0.109.0'; editor='0.135.0'; sha='e81db7559046b59d32738cd9a7fa30381fdb17dbd5e7183233feea95064b28c6'; bundle='index-z_ZCd69v.js' }
             @{ desktop='0.34.0'; sdk='0.110.0'; editor='0.135.0'; sha='9b89b999c18a409580e9cf08e15296712220b62e82bf40c58ed74c26947c6f02'; bundle='index-z_ZCd69v.js' }
+            @{ desktop='0.35.0'; sdk='0.111.0'; editor='0.136.0'; sha='963117794d0d9766a04660c966553a2aba1615d080d77c9df70143a44c72a687'; bundle='index-ClPzKR-f.js' }
           )
           $testedEditors = [System.Collections.Generic.HashSet[string]]::new()
           foreach ($profile in $desktopProfiles) {
@@ -307,6 +307,8 @@ jobs:
             $env:HMB_LIFECYCLE_REPORT_DIR = Join-Path $env:RUNNER_TEMP "hmb-coverage/rodong/desktop-$($profile.desktop)"
             $env:HMB_REVIEWED_SDK_VERSION = $profile.sdk
             node resources/tests/HMB_Editor_0132_Rodong_Launch_Regression.mjs
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            node resources/tests/HMB_Editor_Media_Resize_Regression.mjs
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             Remove-Item Env:HMB_LIFECYCLE_REPORT_DIR, Env:HMB_REVIEWED_SDK_VERSION
             # The two verified Desktop packages can share an identical stock editor.

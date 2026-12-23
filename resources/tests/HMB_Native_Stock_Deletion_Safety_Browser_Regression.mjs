@@ -35,16 +35,17 @@ const patch2=report.editor_source_sha256==='8433f4e108e2416707c6877354234607aaa2
 const patch3=report.editor_source_sha256==='b0c4f9d4c8d78243b5f1d505187d1c5e49119854912a2e516be03170590fc4fc';
 const editor132=report.editor_source_sha256==='547cd4cc14430531d96b865d2d45f1263f32b260f0108300acd0f6ed4cd4a1b4';
 const editor133=['c06b426316c86a235f8e5408f7383422b1c87bc0c6fefb987c530a01917c93a9','0d0dd0eb02ca48cc097a401338fabd6f9308e97342c298aacae1d808593a012a'].includes(report.editor_source_sha256);
-const scopedEditor=editor132||editor133;
+const editor136=report.editor_source_sha256==='4aea7c639833fbaa7ce14447ae9b94ac8ace6f585b59416a969332971f950ab3';
+const scopedEditor=editor132||editor133||editor136;
 if(newEditor&&!patch2&&!patch3&&!scopedEditor)assert.equal(report.editor_source_sha256,'841b879c94cd6bb18601f5b360daf094508bdfbfa0ec88b830a1caaf0df5871e');
 const stock=bytes.toString('utf8');
-const startAnchor=scopedEditor?'(C=e=>{let t=s.current;if(t)for(let n of e.getByType(`select`))':newEditor?'(S=e=>{let t=c.current,a=t?e.map':'bn=(0,S.useCallback)(e=>{let t=E.current,r=t?e.map';
+const startAnchor=scopedEditor?(editor136?'(w=':'(C=')+'e=>{let t=s.current;if(t)for(let n of e.getByType(`select`))':newEditor?'(S=e=>{let t=c.current,a=t?e.map':'bn=(0,S.useCallback)(e=>{let t=E.current,r=t?e.map';
 const endAnchor=scopedEditor?',t[2]=h,t[3]=m,t[4]=_,t[5]=g':newEditor?',t[0]=g,t[1]=h,t[2]=v,t[3]=_':',xn=(0,S.useCallback)';
 const start=stock.indexOf(startAnchor),end=stock.indexOf(endAnchor,start);
 assert.ok(start>0&&end>start&&stock.indexOf(startAnchor,start+1)<0);
 const callback=stock.slice(start+3,end);
-const fa=stock.indexOf(editor133?'E=r(`DeleteNodeResultFailure`,':editor132?'D=i(`DeleteNodeResultFailure`,':patch3?'I=r(`DeleteNodeResultFailure`,':newEditor?'L=r(`DeleteNodeResultFailure`,':'o=m(`DeleteNodeResultFailure`,');
-const fb=stock.indexOf(editor133?',D=r(`SetNodeMetadataResultSuccess`':editor132?',O=i(`SetNodeMetadataResultSuccess`':patch3?',L=r(`SetNodeMetadataResultSuccess`':newEditor?',R=r(`SetNodeMetadataResultSuccess`':',s=m(`DeleteConnectionResultSuccess`',fa);
+const fa=stock.indexOf(editor136?'D=r(`DeleteNodeResultFailure`,':editor133?'E=r(`DeleteNodeResultFailure`,':editor132?'D=i(`DeleteNodeResultFailure`,':patch3?'I=r(`DeleteNodeResultFailure`,':newEditor?'L=r(`DeleteNodeResultFailure`,':'o=m(`DeleteNodeResultFailure`,');
+const fb=stock.indexOf(editor136?',O=r(`SetNodeMetadataResultSuccess`':editor133?',D=r(`SetNodeMetadataResultSuccess`':editor132?',O=i(`SetNodeMetadataResultSuccess`':patch3?',L=r(`SetNodeMetadataResultSuccess`':newEditor?',R=r(`SetNodeMetadataResultSuccess`':',s=m(`DeleteConnectionResultSuccess`',fa);
 assert.ok(fa>0&&fb>fa);const failure=stock.slice(fa+2,fb);
 try{
  const page=await browser.newPage();page.on('pageerror',e=>errors.push(e.message));await page.route('**/*',r=>{report.external_requests++;return r.abort();});
@@ -211,7 +212,7 @@ try{
   assert.deepEqual(applied,[{type:'remove',id:'saved-HMB'}]);
  });
  await check('exact_pristine_stock_callback_reproduces_optimistic_remove_before_failure',async()=>{
-  const actual=await page.evaluate(({callback,failure,newEditor,patch2,patch3,scopedEditor,editor133})=>{
+  const actual=await page.evaluate(({callback,failure,newEditor,patch2,patch3,scopedEditor,editor133,editor136})=>{
    window.makeStock=()=>{
     const nodes=[{id:'ExactHMB',type:'CustomNode',data:{metadata:{library:'HMB_GP_Production'}}}],calls=[],clears=[];
     const env={console:{error(){}},S:{useCallback:fn=>fn},E:{current:null},w:{current:nodes},b:nodes,N:{showHelperLines:false},Ct:{current:{}},
@@ -235,13 +236,16 @@ try{
       r:Object.assign((_name,fn)=>fn,{current:nodes}), $Zt:row=>row.id,t$t:row=>row.id,
       Gh:()=>false,Hh:()=>false,Kh:()=>false,Uh:()=>false,
     });
+    if(editor136)Object.assign(env,{
+      r:Object.assign((_name,fn)=>fn,{current:nodes}),ggn:row=>row.id,f3:()=>false,l3:()=>false,
+    });
     const nativeCallback=Function('env',`with(env){return (${callback});}`)(env);
     const handler=scopedEditor?rows=>nativeCallback({getByType:type=>rows.filter(row=>row.type===type)}):nativeCallback;
     return{nodes,calls,clears,handler,failure:Function('env',`with(env){return (${failure});}`)(env)};
    };
    const f=makeStock();f.handler([{type:'remove',id:'ExactHMB'}]);f.failure({result_details:'HMB_DELETE_CONNECTED'},{node_name:'ExactHMB'});
    return{removed:f.nodes.length===0,sent:f.calls[0][0],clears:f.clears};
-  },{callback,failure,newEditor,patch2,patch3,scopedEditor,editor133});
+  },{callback,failure,newEditor,patch2,patch3,scopedEditor,editor133,editor136});
   assert.deepEqual(actual,{removed:true,sent:'DeleteNodeRequest',clears:['ExactHMB','pending-edits']});
  });
  await check('local_standalone_wrappers_preserve_props_handle_identity_final_flush_and_hot_mount',async()=>{

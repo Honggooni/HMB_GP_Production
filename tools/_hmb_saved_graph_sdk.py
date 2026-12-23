@@ -5,6 +5,7 @@ import asyncio
 import collections
 from contextlib import ExitStack, nullcontext
 import importlib
+from importlib.metadata import version
 import json
 import ntpath
 import os
@@ -19,6 +20,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from audit_hmb_saved_graphs import BASE, REQUESTS, STANDARD, ast_plan, check, digest, write_json
+from hmb_review_upstream import REVIEWED_DESKTOP_COMPONENTS
 
 WORK = Path(os.environ["HMB_RUN_TEMP"]).resolve(strict=True)
 ROOT = Path(os.environ["HMB_MODE_TEST_LIBRARY_ROOT"]).resolve(strict=True)
@@ -28,6 +30,10 @@ check(WORK.parent.name.startswith("hmb-qa-") and WORK == Path.cwd() and WORK.nam
       and PHASE in ("open", "reopen") and sys.flags.isolated and sys.dont_write_bytecode, "private_profile")
 check(all(Path(os.environ[k]).is_relative_to(WORK) for k in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA",
                                                              "GTN_CONFIG_WORKSPACE_DIRECTORY")), "live_profile")
+check(ROOT in (BASE, STD.parent / "HMB_GP_Production"), "unexpected_library")
+check(REVIEWED_DESKTOP_COMPONENTS.get(os.environ["HMB_AUDIT_DESKTOP"]) == tuple(
+    version(name) for name in ("griptape_nodes", "griptape_nodes_engine", "griptape_nodes_editor_dist")),
+    "unexpected_sdk")
 sys.path.insert(0, str(BASE / "resources/tests"))
 sys.path.insert(0, str(ROOT))
 sys.path.append(str(ROOT / ".venv/Lib/site-packages"))
@@ -59,7 +65,7 @@ def offline_path(p, write=False):
     if write and not path.startswith(os.path.normcase(str(WORK.parent)) + os.sep):
         fail("write_outside_temp")
     if (not path.startswith("c:\\") or
-            path.startswith(os.path.normcase(str(ROOT.parent.parent)) + os.sep)
+            path.startswith(os.path.normcase(str(STD.parent.parent)) + os.sep)
             and not any(path == d or path.startswith(d + os.sep) for d in (str(ROOT).lower(), str(STD).lower()))):
         state["offline_path_checks"] += 1
         raise FileNotFoundError("offline")

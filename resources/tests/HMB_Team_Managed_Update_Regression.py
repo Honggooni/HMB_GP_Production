@@ -25,9 +25,9 @@ import hmb_team_desktop_compatibility as compat
 
 CORE = (update.recovery.EXECUTABLE, "resources/app.asar", "resources/engine-bundle/python/python.exe")
 NAME = "griptape-nodes-library.json"
-OLD = "0.33.0"
-CAP = "0.34.0"
-FUTURE = "0.35.0"
+OLD = "0.34.0"
+CAP = "0.35.0"
+FUTURE = "0.36.0"
 ACTIVE_ENTRY = b"reviewed HMB editor"
 
 
@@ -263,7 +263,7 @@ class ManagedTeamUpdate(unittest.TestCase):
         fixture.approval.update(schema=compat.SCHEMA, channel=compat.CHANNEL)
         fixture.approval["release"].update(local_runtime_fingerprint_sha256="6"*64, runtime_source_sha256="7"*64)
         profiles = fixture.approval["profiles"]
-        for role, key in zip(compat.ROLES, (("0.109.0", "0.135.0"), ("0.110.0", "0.135.0")), strict=True):
+        for role, key in zip(compat.ROLES, (("0.110.0", "0.135.0"), ("0.111.0", "0.136.0")), strict=True):
             engine, editor_hashes = compat.REVIEWED_HOSTS[key]
             profiles[role].update(sdk=key[0], editor=key[1], engine=engine, editor_fixture_sha256=editor_hashes,
                                   preflight_sha256="8"*64, desktop_evidence_sha256="9"*64)

@@ -9,6 +9,7 @@ import asyncio
 from contextlib import ExitStack
 from copy import deepcopy
 import hashlib
+import inspect
 import io
 import logging
 import os
@@ -59,8 +60,10 @@ async def exercise(engine, temporary):
         saved = {}
         for slot in range(1, 6):
             created = send(engine, CreateNodeRequest(node_type='HMBSeedanceGeneration',
-                node_name=f'Synthetic Native Preview {slot}', specific_library_name=schema.name, initial_setup=True))
+                node_name=f'Synthetic Native Preview {slot}', specific_library_name=schema.name,
+                initial_setup=True, create_error_proxy_on_failure=False))
             node = engine.node_manager.get_node_by_name(created.node_name)
+            assert_widget_bindings(node, target)
             path = temporary / f'slot {slot} # 75%-original.mov'
             path.write_bytes(b'synthetic immutable original movie fixture ' + bytes([slot]))
             original = target.VideoUrlArtifact(value=str(path), name=path.name, meta={'slot': slot})
@@ -87,7 +90,9 @@ async def exercise(engine, temporary):
             native = assert_snapshot(engine, node, original)
             native_frame = assert_last_frame_snapshot(engine, node, original_frame)
             assert ('/workspace/' if slot % 2 else '/external/') in native_frame.value
-            app = _create_app(driver.base_url)
+            # Desktop 0.35 requires the server binding even for the in-process ASGI transport.
+            binding = {'bound_host': '127.0.0.1'} if 'bound_host' in inspect.signature(_create_app).parameters else {}
+            app = _create_app(driver.base_url, **binding)
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app)) as browser:
                 response = await browser.get(native_frame.value)
             assert response.status_code == 200 and response.headers['content-type'] == 'image/png'
@@ -106,6 +111,7 @@ async def exercise(engine, temporary):
         flow = engine.flow_manager.get_flow_by_name(restored.flow_name)
         for name, (path, originals, task_id, frame_path) in saved.items():
             node = flow.nodes[name]
+            assert_widget_bindings(node, target)
             canonical = node.parameter_output_values['VIDEO_OUT']
             assert canonical.value == path
             assert node.parameter_output_values['video_url'].value == path
@@ -123,6 +129,21 @@ async def exercise(engine, temporary):
         print('HMB_NATIVE_PREVIEW_REPLAY_HOST=PASS (5 nodes; native snapshots and serialize/delete/reopen; browser local routes return exact PNGs; canonical MOV/PNG/Task unchanged; render/network/user-save0)')
     finally:
         LibraryRegistry.unregister_library(schema.name, event_manager=engine.event_manager)
+
+def assert_widget_bindings(node, target):
+    # All six distinct fields must retain their widget after native replay.
+    fields = (target.SEEDANCE_SHOT_WIDGET_PARAMETER, target.SEEDANCE_REFRESH_COMMAND_PARAMETER,
+              target.BROKER_SERVER_URL_PARAMETER, target.SEEDANCE_ONLY_SHOT_PARAMETER,
+              'kling_audio_source', target.VIDEO_GALLERY)
+    widgets = []
+    for field in fields:
+        parameter = node.get_parameter_by_name(field)
+        assert parameter.ui_options['widget'] == target.SEEDANCE_SHOT_WIDGET_NAME, field
+        assert parameter.ui_options['library'] == target.SEEDANCE_SHOT_WIDGET_LIBRARY_NAME, field
+        trait, = parameter.find_elements_by_type(target.Widget)
+        widgets.append(trait)
+    assert len({id(widget) for widget in widgets}) == len(fields)
+
 
 def assert_snapshot(engine, node, canonical, *, expected_id=None):
     from griptape_nodes.retained_mode.events.node_events import GetAllNodeInfoRequest

@@ -1,6 +1,6 @@
 # HMB GP Production
 
-HMB GP Production은 Griptape Desktop **0.33.0과 0.34.0**을 지원하는 노드 라이브러리입니다. 설치된 버전은 Griptape의 라이브러리 목록에서 확인하세요.
+HMB GP Production은 Griptape Desktop **0.34.0과 0.35.0**을 지원하는 노드 라이브러리입니다. 설치된 버전은 Griptape의 라이브러리 목록에서 확인하세요.
 
 - Color LUT의 **업로드**는 전체 편집본, 선택 컷, 원본 모두 MOV 본편을 보냅니다. HEVC 10-bit 또는 ProRes 422 HQ를 선택하세요. FFV1은 **출력 경로 직접 지정**을 켜고 MKV 파일로 저장할 수 있습니다.
 - ImageAsset Library에서 **새로고침**을 누르면 **현재 폴더**와 **전체 폴더** 중 하나를 선택할 수 있습니다. 현재 폴더에는 하위 폴더도 포함됩니다. 폴더를 선택하지 않은 상태에서는 전체 폴더를 사용할 수 있습니다.
@@ -56,10 +56,10 @@ Agent와 Video Generation 상단에서 **바인딩** 또는 **Only**를 선택�
 
 ## 팀원용 최초 설치
 
-Desktop 0.32 지원은 종료했습니다. 기존 파일은 보존하고 [Desktop 0.34 변경 내역](docs/HMB_GRIPTAPE_RELEASE_HISTORY_KO.md)을 확인하세요.
+Desktop 0.33 지원은 종료했습니다. 기존 파일은 보존하고 [Desktop 0.35 변경 내역](docs/HMB_GRIPTAPE_RELEASE_HISTORY_KO.md)을 확인하세요.
 
 1. 팀 PC 관리자는 Griptape Desktop을 열기 전에 `tools/Set-GriptapeUpdateHold.ps1`을 실행합니다. 이미 내려받은 대기 패키지는 시작 캐시 밖에 보관합니다. [팀 PC 설정](docs/GRIPTAPE_UPGRADE_ROLLOUT.md#team-pc-설정과-업데이트)
-2. Griptape Desktop 0.33.0 또는 0.34.0과 Standard 라이브러리를 준비합니다. Griptape에서 HMB Git 라이브러리를 등록한 뒤 작업을 저장하고 Griptape를 완전히 종료·재시작합니다.
+2. Griptape Desktop 0.34.0 또는 0.35.0과 Standard 라이브러리를 준비합니다. Griptape에서 HMB Git 라이브러리를 등록한 뒤 작업을 저장하고 Griptape를 완전히 종료·재시작합니다.
 3. 재시작 후 통합 헤더, 연결 관리, 로동마트 및 ‘로동 작업 계속’ 이미지가 표시되는지 확인합니다. 운영 서버를 사용하는 기능에는 팀원 본인의 인증이 필요합니다.
 
 ## 팀 PC 업데이트 안내
@@ -68,7 +68,7 @@ Desktop 0.32 지원은 종료했습니다. 기존 파일은 보존하고 [Deskto
 
 Team 업데이트는 Git으로 배포합니다. GitHub Releases의 기존 v1.0.31은 마지막 Runtime ZIP입니다.
 
-팀 PC는 Griptape의 공식 자동 업데이트를 계속 보류합니다. 업데이트를 등록한 Team PC에서 설치된 HMB의 `main` 커밋이 배포 감사를 통과하고 관리자 승인과 일치하면 공식 Desktop 0.34.0 설치를 제안합니다. 설치 확인을 누르면 해당 패키지만 다운로드하고 SHA-256을 대조해 설치합니다.
+팀 PC는 Griptape의 공식 자동 업데이트를 계속 보류합니다. 업데이트를 등록한 Team PC에서 설치된 HMB의 `main` 커밋이 배포 감사를 통과하고 관리자 승인과 일치하면 공식 Desktop 0.35.0 설치를 제안합니다. 설치 확인을 누르면 해당 패키지만 다운로드하고 SHA-256을 대조해 설치합니다.
 
 관리자가 해당 릴리스의 승인 파일과 고정 해시를 배치한 Team PC에서는 HMB의 Git Update가 성공한 뒤 승인된 Griptape 설치 안내가 뜹니다. 예를 선택하고 작업을 저장한 뒤 15분 안에 Quit하면 공식 패키지를 검증하고 설치합니다. Local 검증 PC는 Griptape 공식 업데이트를 사용합니다. [Team PC 설정과 업데이트](docs/GRIPTAPE_UPGRADE_ROLLOUT.md#team-pc-설정과-업데이트)
 

@@ -47,7 +47,10 @@ def send(engine, request):
 
 def exercise(engine, folder):
     import HMBAgentLibrary as hmb
+    import _hmb_agent_media as media
+    from _hmb_native_agent.llm.agent_state import AgentState
     from _hmb_native_agent.utils import cloud_legacy_models
+    from griptape_nodes.drivers.cloud_models import MODEL_CHOICES, VISION_MODEL_CHOICES
     from griptape_nodes.node_library.library_registry import LibraryRegistry, LibrarySchema
     from griptape_nodes.retained_mode.events.context_events import EnsureWorkflowAndFlowRequest
     from griptape_nodes.retained_mode.events.node_events import CreateNodeRequest
@@ -92,7 +95,20 @@ def exercise(engine, folder):
         supported = node._model_access.model_choices[0]
         old = "claude-sonnet-4-6"
         check(node.get_parameter_value("model") in node._model_access.model_choices, "new Agent retains native supported default")
+        check(list(node._model_access.model_choices) == list(MODEL_CHOICES), "Agent uses the complete SDK model order")
+        check(native.DEFAULT_MODEL == "claude-haiku-5-5", "matches Standard 0.94 Agent default")
+        check(node.get_parameter_value("model") == (node._model_access.pick_permitted_default() or native.DEFAULT_MODEL),
+              "new Agent respects the permitted default")
+        for model in MODEL_CHOICES:
+            config = node._resolve_model_config(model, "griptape_cloud")
+            check(config.model == model and media.driver_accepts_images(AgentState(model=config))
+                  == (model in VISION_MODEL_CHOICES), "SDK model and image permission: " + model)
+            custom = config.model_copy(update={"base_url": "https://offline.invalid"})
+            check(not media.driver_accepts_images(AgentState(model=custom)), "custom endpoint keeps text path: " + model)
         set_value(node, "model_provider", "griptape_cloud")
+        set_value(node, "model", "claude-sonnet-5")
+        node.after_deserialize()
+        check(node.parameter_values["model"] == "claude-sonnet-5", "original saved Sonnet selection survives new default")
         set_value(node, "model", old)
         check(selection(node) == {"model_provider": "griptape_cloud", "model": old}, "initial saved model preserved exactly")
         check(old not in node._model_access.model_choices, "preserved model is not admitted to supported models")

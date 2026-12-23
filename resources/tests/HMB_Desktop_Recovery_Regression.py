@@ -19,27 +19,35 @@ import restore_rodong_local_editor as editor
 
 
 def verify_reviewed_packages():
-    pairs = {"0.33.0": ("0.109.0", "0.117.0", "0.135.0"), "0.34.0": ("0.110.0", "0.119.0", "0.135.0")}
-    assert upstream.DESKTOP == "0.34.0"
+    pairs = {"0.34.0": ("0.110.0", "0.119.0", "0.135.0"), "0.35.0": ("0.111.0", "0.121.0", "0.136.0")}
+    profiles = {"0.34.0": editor.EDITOR_1350, "0.35.0": editor.EDITOR_1360}
+    assert upstream.DESKTOP == "0.35.0"
     assert upstream.REVIEWED_DESKTOP_COMPONENTS == pairs
     assert upstream.REVIEWED_DESKTOP_SHA256.keys() == pairs.keys()
+    with (mock.patch.object(host, "prepare") as prepare, mock.patch("builtins.print"),
+          mock.patch.dict(os.environ, LOCALAPPDATA="fixture"), mock.patch.object(sys, "argv", ["prepare"])):
+        host.main()
+        prepare.assert_called_once_with(
+            Path("fixture") / recovery.VENDOR / "packages" / f"{recovery.VENDOR}-0.35.0-win-x64-stable-full.nupkg",
+            Path("fixture") / "HMB_GP_Production/hosts")
     rows = []
     for desktop, expected in pairs.items():
         fingerprint = upstream.REVIEWED_DESKTOP_SHA256[desktop]
         with mock.patch.object(host, "digest", return_value=fingerprint):
-            assert host.reviewed_package(Path("fixture")) == (desktop, *expected, fingerprint, editor.EDITOR_1350)
+            assert host.reviewed_package(Path("fixture")) == (desktop, *expected, fingerprint, profiles[desktop])
         rows.append({"Type": "Full", "PackageId": recovery.VENDOR, "Version": desktop,
                      "FileName": f"{recovery.VENDOR}-{desktop}-win-x64-stable-full.nupkg", "SHA256": fingerprint.upper()})
     standard = [{"tag_name": "v" + upstream.STANDARD}]
     assert upstream.review({"Assets": rows}, standard)["candidates"] == []
     changed = [dict(row, SHA256="0" * 64) for row in rows]
-    changed.append(dict(rows[-1], Version="0.35.0"))
+    changed.append(dict(rows[-1], Version="0.36.0"))
     candidates = upstream.review({"Assets": changed}, standard)["candidates"]
     assert [(row["version"], row["reissued"]) for row in candidates] == [
-        ("0.33.0", True), ("0.34.0", True), ("0.35.0", False),
+        ("0.34.0", True), ("0.35.0", True), ("0.36.0", False),
     ]
-    retired = "a5f8a565afdaf2d71aaa877909faf84ba47833790608cf4263cc9f5c8ecd5e04"
-    for fingerprint in (retired, "0" * 64):
+    retired = ("a5f8a565afdaf2d71aaa877909faf84ba47833790608cf4263cc9f5c8ecd5e04",
+               "e81db7559046b59d32738cd9a7fa30381fdb17dbd5e7183233feea95064b28c6")
+    for fingerprint in (*retired, "0" * 64):
         with mock.patch.object(host, "digest", return_value=fingerprint):
             try:
                 host.reviewed_package(Path("fixture"))
@@ -47,8 +55,10 @@ def verify_reviewed_packages():
                 continue
             raise AssertionError("Unreviewed or retired Desktop accepted")
 
-    # A shared editor version alone must never authorize a mismatched engine.
-    for sdk, engine, dist in (*pairs.values(), ("0.109.0", "0.119.0", "0.135.0"), ("0.107.0", "0.115.0", "0.133.0")):
+    # A known editor version alone must never authorize a mismatched or retired engine.
+    for sdk, engine, dist in (*pairs.values(), ("0.110.0", "0.121.0", "0.135.0"),
+                              ("0.111.0", "0.119.0", "0.136.0"), ("0.111.0", "0.121.0", "0.135.0"),
+                              ("0.109.0", "0.117.0", "0.135.0"), ("0.107.0", "0.115.0", "0.133.0")):
         with (mock.patch.object(editor, "distribution") as package_info,
               mock.patch.object(editor, "version", side_effect={"griptape-nodes": sdk, "griptape-nodes-engine": engine}.__getitem__),
               mock.patch.object(editor, "restore", return_value="already active") as apply,
@@ -84,7 +94,7 @@ def package(parent, name, version):
     return path
 
 
-def fixture(local, *, previous=True, target="0.33.0"):
+def fixture(local, *, previous=True, target="0.34.0"):
     gold = local / "HMB_GP_Production" / "hosts" / f"desktop-{target}-11111111-22222222"
     old = local / recovery.VENDOR / "current"
     core = {
@@ -110,11 +120,11 @@ def fixture(local, *, previous=True, target="0.33.0"):
     checked_write(old.parent / "Update.exe", b"original updater")
     checked_write(local / "workspace.py", b"user workflow stays")
     if previous:
-        checked_write(old / "sq.version", manifest("0.34.0"))
+        checked_write(old / "sq.version", manifest("0.35.0"))
         checked_write(old / "unsaved-build-marker", b"current version stays available in backup")
     cache = old.parent / "packages"
-    lower = package(cache, "healthy-0.33", "0.33.0")
-    pending = package(cache, "unknown-name", "0.34.0")
+    lower = package(cache, "healthy-0.34", "0.34.0")
+    pending = package(cache, "unknown-name", "0.35.0")
     return gold, old, lower, pending, expected, core
 
 
@@ -128,7 +138,7 @@ def assert_uncopied(local, current, lower):
 def exercise():
     verify_reviewed_packages()
     successes = ["reviewed-packages", "reissued-builds", "retired-and-unknown-blocked", "editor-component-checks"]
-    for target in ("0.32.0", "0.35.0"):
+    for target in ("0.33.0", "0.36.0"):
         with TemporaryDirectory(prefix="hmb-desktop-blocked-source-") as base:
             gold, current, lower, pending, expected, _ = fixture(Path(base).resolve(), target=target)
             for action, args in ((recovery._approved_source, (gold, expected)), (host.verified_host, (gold, {"desktop": target}))):
@@ -138,7 +148,7 @@ def exercise():
                     assert "not a supported Desktop" in str(error)
                 else:
                     raise AssertionError(f"Unsupported Desktop {target} accepted")
-            assert pending.exists() and lower.exists() and (current / "sq.version").read_bytes() == manifest("0.34.0")
+            assert pending.exists() and lower.exists() and (current / "sq.version").read_bytes() == manifest("0.35.0")
             successes.append(f"blocked-host-and-recovery-{target}")
     for had_current in (True, False):
         with TemporaryDirectory(prefix="hmb-desktop-recovery-success-") as base:
@@ -198,7 +208,7 @@ def exercise():
                     pass
                 else:
                     raise AssertionError(f"Unsafe recovery accepted: {failure}")
-            assert (current / "sq.version").read_bytes() == manifest("0.34.0")
+            assert (current / "sq.version").read_bytes() == manifest("0.35.0")
             assert (current / "unsaved-build-marker").is_file()
             assert pending.read_bytes() == old_bytes
             assert_uncopied(local, current, lower)

@@ -2,8 +2,8 @@
   "SPDXID": "SPDXRef-DOCUMENT",
   "spdxVersion": "SPDX-2.3",
   "dataLicense": "CC0-1.0",
-  "name": "HMB_GP_Production-1.0.97",
-  "documentNamespace": "https://hmb.local/spdx/HMB_GP_Production/1.0.97",
+  "name": "HMB_GP_Production-1.1.1",
+  "documentNamespace": "https://hmb.local/spdx/HMB_GP_Production/1.1.1",
   "creationInfo": {
     "created": "2026-08-05T00:00:00Z",
     "creators": [
@@ -15,7 +15,7 @@
     {
       "SPDXID": "SPDXRef-HMB-GP-Production",
       "name": "hmb-gp-production",
-      "versionInfo": "1.0.97",
+      "versionInfo": "1.1.1",
       "downloadLocation": "NOASSERTION",
       "filesAnalyzed": false,
       "licenseConcluded": "LicenseRef-HMB-Internal-1.0",
@@ -117,7 +117,7 @@
       "licenseConcluded": "Apache-2.0",
       "licenseDeclared": "Apache-2.0",
       "copyrightText": "NOASSERTION",
-      "comment": "The HMB private namespace contains the reviewed Agent subset. Original and modified file digests are listed in _hmb_native_agent/UPSTREAM.json."
+      "comment": "The HMB private namespace contains the reviewed Agent subset. The llm/agent_node_support.py, llm/model_config.py and llm/models.py updates are from Standard 0.94.0 at 2dd6063930d1df69d2723164e1c47f1c3a151935. Original and modified file digests are listed in _hmb_native_agent/UPSTREAM.json."
     }
   ],
   "relationships": [

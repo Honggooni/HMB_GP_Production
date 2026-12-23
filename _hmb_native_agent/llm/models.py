@@ -31,7 +31,7 @@ from _hmb_native_agent.utils.secret_utils import get_secret
 
 if TYPE_CHECKING:
     from cohere import AsyncClientV2
-    from pydantic_ai.models import Model
+    from pydantic_ai.models import Model, ModelRequestParameters
     from pydantic_ai.profiles import ModelProfile
     from pydantic_ai.settings import ModelSettings
 
@@ -58,10 +58,14 @@ def resolve_api_key(config: ModelConfig) -> str | None:
         return config.api_key or resolve_cloud_api_key() or None
     if config.api_key:
         return config.api_key
-    secret_name = config.api_key_secret or DEFAULT_API_KEY_SECRETS.get(config.provider)
+    return _secret(_api_key_secret_name(config))
+
+
+def _api_key_secret_name(config: ModelConfig) -> str | None:
+    secret_name = config.api_key_secret
     if secret_name is None and config.options.get(ENGINE_PROVIDER_OPTION):
         secret_name = _engine_provider_secret(str(config.options[ENGINE_PROVIDER_OPTION]))
-    return _secret(secret_name)
+    return secret_name or DEFAULT_API_KEY_SECRETS.get(config.provider)
 
 
 def _engine_provider_secret(provider_name: str) -> str | None:
@@ -88,6 +92,26 @@ def _anthropic_settings(config: ModelConfig) -> ModelSettings | None:
     return settings
 
 
+class _CloudChatModel(OpenAIChatModel):
+    """Keep Griptape Cloud tool requests compatible with the SDK chat profile."""
+
+    def prepare_request(
+        self, model_settings: ModelSettings | None, model_request_parameters: ModelRequestParameters
+    ) -> tuple[ModelSettings | None, ModelRequestParameters]:
+        settings, params = super().prepare_request(model_settings, model_request_parameters)
+        # Some Chat Completions models reject tools with their default reasoning.
+        # Preserve explicit choices and leave ordinary text requests untouched.
+        if (
+            (params.function_tools or params.output_tools)
+            and self.profile.get("openai_chat_function_tools_require_reasoning_off", False)
+            and self.profile.get("openai_supports_reasoning_effort_none", False)
+            and "thinking" not in (settings or {})
+            and "openai_reasoning_effort" not in (settings or {})
+        ):
+            settings = cast("ModelSettings", {**(settings or {}), "openai_reasoning_effort": "none"})
+        return settings, params
+
+
 def _openai_compatible(config: ModelConfig, *, base_url: str, api_key: str, headers: dict[str, str] | None = None):
     client_kwargs: dict[str, Any] = {"base_url": base_url.rstrip("/"), "api_key": api_key}
     if headers:
@@ -95,7 +119,8 @@ def _openai_compatible(config: ModelConfig, *, base_url: str, api_key: str, head
     if config.max_retries is not None:
         client_kwargs["max_retries"] = config.max_retries
     provider = OpenAIProvider(openai_client=AsyncOpenAI(**client_kwargs))
-    return OpenAIChatModel(config.model, provider=provider, settings=_settings(config), profile=_profile(config))
+    model_class = _CloudChatModel if config.provider == ModelProvider.GRIPTAPE_CLOUD and not config.base_url else OpenAIChatModel
+    return model_class(config.model, provider=provider, settings=_settings(config), profile=_profile(config))
 
 
 # Non-OpenAI hosts get `max_tokens`, as griptape's drivers sent; some reject `max_completion_tokens`.
@@ -173,13 +198,20 @@ def build_model(config: ModelConfig) -> Model:
             raise ValueError(msg)
 
 
+def _anthropic_base_url(base_url: str | None) -> str | None:
+    if not base_url:
+        return None
+    # Anthropic's SDK adds /v1/messages to the provider root.
+    return base_url.rstrip("/").removesuffix("/v1") or None
+
+
 def _anthropic_model(config: ModelConfig) -> Model:
     check_tool_dependency("anthropic", "anthropic")
     from anthropic import AsyncAnthropic
     from pydantic_ai.models.anthropic import AnthropicModel
     from pydantic_ai.providers.anthropic import AnthropicProvider
 
-    client_kwargs: dict[str, Any] = {"api_key": _require_key(config), "base_url": config.base_url}
+    client_kwargs: dict[str, Any] = {"api_key": _require_key(config), "base_url": _anthropic_base_url(config.base_url)}
     if config.max_retries is not None:
         client_kwargs["max_retries"] = config.max_retries
     provider = AnthropicProvider(anthropic_client=AsyncAnthropic(**client_kwargs))
@@ -242,7 +274,7 @@ def _bedrock_client(config: ModelConfig) -> Any:
 def _require_key(config: ModelConfig) -> str:
     api_key = resolve_api_key(config)
     if not api_key:
-        secret = config.api_key_secret or DEFAULT_API_KEY_SECRETS.get(config.provider, "API key")
+        secret = _api_key_secret_name(config) or "API key"
         msg = (
             f"{secret} is not set. Model '{config.model}' on provider '{config.provider}' needs it. "
             "Add it in Settings → API Keys & Secrets, then run the node again."

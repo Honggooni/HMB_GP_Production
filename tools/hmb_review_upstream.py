@@ -7,16 +7,16 @@ import re
 from pathlib import Path
 
 
-DESKTOP = "0.34.0"
-STANDARD = "0.91.1"
+DESKTOP = "0.35.0"
+STANDARD = "0.94.0"
 # SDK, Engine and Editor versions from each reviewed Windows package.
 REVIEWED_DESKTOP_COMPONENTS = {
-    "0.33.0": ("0.109.0", "0.117.0", "0.135.0"),
     "0.34.0": ("0.110.0", "0.119.0", "0.135.0"),
+    "0.35.0": ("0.111.0", "0.121.0", "0.136.0"),
 }
 REVIEWED_DESKTOP_SHA256 = {
-    "0.33.0": "e81db7559046b59d32738cd9a7fa30381fdb17dbd5e7183233feea95064b28c6",
     "0.34.0": "9b89b999c18a409580e9cf08e15296712220b62e82bf40c58ed74c26947c6f02",
+    "0.35.0": "963117794d0d9766a04660c966553a2aba1615d080d77c9df70143a44c72a687",
 }
 
 

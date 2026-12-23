@@ -616,7 +616,7 @@ def _ensure_agent_output_language(node: Any) -> None:
     if _parameter_exists(node, _AGENT_OUTPUT_LANGUAGE) or Widget is None:
         return
     height = _AGENT_OUTPUT_LANGUAGE_HEIGHT
-    node.add_parameter(Parameter(
+    parameter = Parameter(
         name=_AGENT_OUTPUT_LANGUAGE,
         type="str",
         default_value="",
@@ -627,8 +627,11 @@ def _ensure_agent_output_language(node: Any) -> None:
                     "widget_height": height, "default_height": height,
                     "preferred_height": height, "initial_height": height,
                     "expandable": False, "resizable": False, "compact": True},
-        traits={Widget(name=_AGENT_WIDGET_NAME, library=_AGENT_WIDGET_LIBRARY_NAME)},
-    ))
+    )
+    # SDK 0.111 checks all descendants during registration, including the
+    # shared widget name. Bind each local trait to its own registered parameter.
+    node.add_parameter(parameter)
+    parameter.add_trait(Widget(name=_AGENT_WIDGET_NAME, library=_AGENT_WIDGET_LIBRARY_NAME))
     if callable(getattr(node, "move_element_to_position", None)):
         for schema_name in ("output_schema", "schema", "output"):
             try:
@@ -1105,27 +1108,9 @@ def _ensure_agent_widget(node: Any) -> None:
                 "allow_property": True,
             }
         )
-    try:
-        if Widget is not None:
-            parameter = Parameter(
-                **{
-                    **kwargs,
-                    "traits": {
-                        Widget(name=_AGENT_WIDGET_NAME, library=_AGENT_WIDGET_LIBRARY_NAME)
-                    },
-                }
-            )
-        else:
-            parameter = Parameter(**kwargs)
-    except Exception:
-        parameter = Parameter(**kwargs)
-        if Widget is not None:
-            try:
-                parameter.add_trait(
-                    Widget(name=_AGENT_WIDGET_NAME, library=_AGENT_WIDGET_LIBRARY_NAME)
-                )
-            except Exception:
-                pass
+    # The same configuration path attaches the header widget on creation
+    # and on restore, even when other rows already use this widget.
+    parameter = Parameter(**kwargs)
     node.add_parameter(parameter)
     _configure_agent_widget_parameter(parameter)
     _move_agent_widget_below_ports(node)
@@ -4266,6 +4251,8 @@ class HMBAgentLibrary(_BaseAgent):
                 "expandable": False, "resizable": False, "compact": True, "hide_handles": True}
             kwargs = {"name": name, "type": "dict", "default_value": {}, "allowed_modes": {ParameterMode.PROPERTY},
                 "hide": True, "hide_property": True, "hide_label": True, "ui_options": options}
+            parameter = Parameter(**kwargs)
+            self.add_parameter(parameter)
             if Widget is not None:
                 # Public SDK live values are presentation-only. Never synchronize
                 # provider, tools or a private runtime prompt through the row.
@@ -4274,8 +4261,7 @@ class HMBAgentLibrary(_BaseAgent):
                                    synced_parameters=["prompt", "additional_context", "output"])
                 except TypeError:  # Older hosts retain the authoritative ACK path.
                     trait = Widget(name=_AGENT_WIDGET_NAME, library=_AGENT_WIDGET_LIBRARY_NAME)
-                kwargs["traits"] = {trait}
-            self.add_parameter(Parameter(**kwargs))
+                parameter.add_trait(trait)
         self._hmb_layout_shot_editor()
 
     def _hmb_layout_shot_editor(self, *, restored_catalog=None):

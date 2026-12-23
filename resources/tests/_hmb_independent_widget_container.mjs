@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import {nativeTestBrowserPath, nativeTestPlaywright} from './_hmb_native_editor_fixture.mjs';
+import {inlineReact136, nativeTestBrowserPath, nativeTestPlaywright} from './_hmb_native_editor_fixture.mjs';
 
 const library = process.env.HMB_INDEPENDENT_LIBRARY;
 const root = path.dirname(process.env.HMB_STOCK_EDITOR_0130_SOURCE);
@@ -36,20 +36,41 @@ const profiles = {
     context:'EngineContext-11UKcWTI.js', helpers:'GFt', afterLoader:'YZ=Ct', component:'aIt',
     engine:'pt', liveStore:'LP', edges:'th', nodes:'eh', shallow:'Km', live:'zQe',
   },
+  '4aea7c639833fbaa7ce14447ae9b94ac8ace6f585b59416a969332971f950ab3': {
+    inline:true, helpers:'ASe', component:'Gen', dom:'C', jsx:'Sd',
+    engine:'V4', liveStore:'FO', edges:'Bd', nodes:'zd', shallow:'Od', live:'tmt',
+  },
 };
 const profile = profiles[hash(stock)];
 assert.ok(profile, 'Select a reviewed stock WidgetLoader');
 const reactStart = stock.indexOf('var '+profile.scheduler+'=n((e=>{');
 const reactEnd = stock.indexOf(','+profile.afterReact+'=/^(?:', reactStart);
 const loaderStart = stock.indexOf('var '+profile.helpers+'=[`ControlParameterInput`');
-const loaderEnd = stock.indexOf('},'+profile.afterLoader+'(', loaderStart);
-assert.ok(reactStart > 0 && reactEnd > reactStart && loaderStart > 0 && loaderEnd > loaderStart);
-const runtime = `
+const loaderEnd = stock.indexOf(profile.inline ? '},Ken=bd(' : '},'+profile.afterLoader+'(', loaderStart);
+assert.ok(loaderStart > 0 && loaderEnd > loaderStart);
+let loader = stock.slice(loaderStart, loaderEnd + 1);
+if (profile.inline) {
+  // The native element lookup and loader now live in separate sections.
+  // Supply only the surrounding drawer controls, which this fixture never opens.
+  const lookupEnd = stock.indexOf('var G3=', loaderStart);
+  const componentStart = stock.indexOf('var Nen=', lookupEnd);
+  assert.ok(lookupEnd > loaderStart && componentStart > lookupEnd && componentStart < loaderEnd);
+  loader = `${stock.slice(loaderStart, lookupEnd)}
+    const Z='button',N_=()=>null,jen=()=>null;
+    ${stock.slice(componentStart, loaderEnd + 1)}`;
+} else {
+  assert.ok(reactStart > 0 && reactEnd > reactStart);
+  // Earlier loaders use Z internally for the JSX runtime.
+  loader = 'const Z = jsxRuntime;\n' + loader;
+}
+const reactRuntime = profile.inline ? inlineReact136(stock) : `
 import {a as e,t as n} from "./rolldown-runtime-DSDNlrLa.js";
 import {t as ${profile.react}} from "./react-Cwox1F5v.js";
 import {${profile.imports}} from "./${profile.context}";
-${stock.slice(reactStart, reactEnd)};
-const Z=${profile.jsx}(),fstore={liveValues:new Map,synced:new Map,clearNode(node){this.synced.delete(node)},
+${stock.slice(reactStart, reactEnd)};`;
+const runtime = `
+${reactRuntime}
+const reactHooks=${profile.inline?'x':'Y'},jsxRuntime=${profile.jsx}(),fstore={liveValues:new Map,synced:new Map,clearNode(node){this.synced.delete(node)},
   registerSynced(node,keys){this.synced.set(node,keys);return ()=>this.synced.delete(node)}};
 const rows=${JSON.stringify(sdk.widgets)}, nodeLookup = new Map();
 const nextValues = rows.map(row=>{
@@ -77,31 +98,31 @@ for(const row of rows){
 }
 const session={getState:()=>fstore},${profile.engine}=()=>({store:()=>session}),${profile.liveStore}={},
   ${profile.edges}=f=>f({edges:[]}),${profile.nodes}=f=>f({nodeLookup}),${profile.shallow}=f=>f,${profile.live}=f=>f(fstore);
-${stock.slice(loaderStart, loaderEnd + 1)};
+${loader};
 window.mounted=[];window.changes=[];window.updated=[];window.cleaned=[];
 const combined=${combined};
 const nodeNames=[...nodeLookup.keys()].filter(id=>id!=="HMBImageBash").concat("HMBImageBash");
 function App(){
-  const [broken,setBroken]=Y.useState(false);window.failOne=()=>setBroken(true);
-  const [limit,setLimit]=Y.useState(11);window.setLimit=setLimit;
-  const [revision,setRevision]=Y.useState(0);window.refreshAll=()=>setRevision(n=>n+1);
-  const [promptFixture,setPromptFixture]=Y.useState(null);window.setPromptFixture=setPromptFixture;
+  const [broken,setBroken]=reactHooks.useState(false);window.failOne=()=>setBroken(true);
+  const [limit,setLimit]=reactHooks.useState(11);window.setLimit=setLimit;
+  const [revision,setRevision]=reactHooks.useState(0);window.refreshAll=()=>setRevision(n=>n+1);
+  const [promptFixture,setPromptFixture]=reactHooks.useState(null);window.setPromptFixture=setPromptFixture;
   const renderRow=(row,i)=>{
     const url=broken&&row.name==="HMBSeedanceGenerationWidget"?"/broken.js":"/observe/"+row.name;
     const value=combined ? structuredClone(row.value) :
       row.name==="HMBPromptLibraryScopedBindingWidget"&&promptFixture ? promptFixture : revision?nextValues[i]:row.value;
-    return Z.jsx("section",{className:combined?undefined:"react-flow__node","data-id":row.node,"data-widget":row.name,children:
-      Z.jsx(${profile.component},{nodeName:row.node,parameterName:row.parameter,ui_options:row.options,value,
+    return jsxRuntime.jsx("section",{className:combined?undefined:"react-flow__node","data-id":row.node,"data-widget":row.name,children:
+      jsxRuntime.jsx(${profile.component},{nodeName:row.node,parameterName:row.parameter,ui_options:row.options,value,
         label:undefined,probeRevision:revision,
         onChange:v=>{window.changes.push(row.name);if(row.name==="HMBPromptLibraryScopedBindingWidget")window.promptOutput=v;},
         widgetUrl:url,widgetName:row.name,FallbackComponent:()=>null},url)},i)
   };
   const children=combined ? nodeNames.slice(0,limit).map(node=>
-    Z.jsx("article",{className:"react-flow__node","data-id":node,
+    jsxRuntime.jsx("article",{className:"react-flow__node","data-id":node,
       children:rows.map((row,i)=>row.node===node?renderRow(row,i):null)},node)) : rows.map(renderRow);
-  return Z.jsx("main",{className:"react-flow",children});
+  return jsxRuntime.jsx("main",{className:"react-flow",children});
 }
-const appRoot=${profile.dom}.createRoot(document.querySelector("#app"));appRoot.render(Z.jsx(App,{}));window.unmountAll=()=>appRoot.unmount();`;
+const appRoot=${profile.dom}.createRoot(document.querySelector("#app"));appRoot.render(jsxRuntime.jsx(App,{}));window.unmountAll=()=>appRoot.unmount();`;
 
 const browser = await nativeTestPlaywright().chromium.launch({executablePath:nativeTestBrowserPath(),headless:true,
   args:["--mute-audio","--disable-background-networking"]});

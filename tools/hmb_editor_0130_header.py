@@ -28,23 +28,26 @@ def integrate_header(source, replace_once, *, artwork=False):
     return replace_once(source, 'nodeName:e})]})})]})};function xIe', 'nodeName:e})]})})]}))};function xIe')
 
 
-def localize_libraries_ko(source, replace_once, *, editor_1350):
+def localize_libraries_ko(source, replace_once, *, editor_1350, editor_1360=False):
     """Keep the native manager intact and localize labels owned by the HMB row."""
-    start = source.index(",len=({libraries:e" if editor_1350 else ",f7t=({libraries:e")
-    end = source.index(",uen=({isOpen:e" if editor_1350 else ",p7t=({isOpen:e", start)
+    start = source.index(",hxn=({libraries:e" if editor_1360 else ",len=({libraries:e" if editor_1350 else ",f7t=({libraries:e")
+    end = source.index(",gxn=({isOpen:e" if editor_1360 else ",uen=({isOpen:e" if editor_1350 else ",p7t=({isOpen:e", start)
     row = source[start:end]
     row_owner = "hmbOwnsLibrary(e.name)"
     name_owner = "hmbOwnsLibrary(e)"
 
     def labels(component, owner, entries):
         for english, korean in entries.items():
+            if editor_1360:
+                english = english.replace("${y(e.", "${v(e.")
+                korean = korean.replace("${y(e.", "${v(e.")
             original = f"`{english}`"
             if original not in component:
                 raise ValueError(f"Missing pinned library manager label: {english}")
             component = component.replace(original, f"({owner}?`{korean}`:{original})")
         return component
 
-    age = "G9t" if editor_1350 else "I2"
+    age = "Z8n" if editor_1360 else "G9t" if editor_1350 else "I2"
     row_age = age + "(e.targetCommitAgeHours,e.minimumReleaseAgeHours)"
     toast_age = age + "(t.target_commit_age_hours,t.minimum_release_age_hours)"
     row = labels(row, row_owner, {
@@ -77,7 +80,7 @@ def localize_libraries_ko(source, replace_once, *, editor_1350):
     row = replace_once(row, "icon:g.icon,label:g.label,subject:e.name",
                        "icon:g.icon,hmbLibraryKo:hmbRow,label:hmbRow?hmbLibraryDiagnosticKo(g.label):g.label,subject:e.name")
     row = replace_once(row, "children:g.summary", "children:hmbRow?hmbLibraryDiagnosticKo(g.summary):g.summary")
-    renderer = "q9t" if editor_1350 else "X5t"
+    renderer = "$8n" if editor_1360 else "q9t" if editor_1350 else "X5t"
     row = replace_once(row, renderer + ",{text:e})", renderer + ",{text:hmbRow?hmbLibraryDiagnosticKo(e):e})")
     row = replace_once(row, "children:[`• `,e]},t)", "children:[`• `,hmbRow?hmbLibraryDiagnosticKo(e):e]},t)")
     source = source[:start] + row + source[end:]
@@ -97,7 +100,7 @@ def localize_libraries_ko(source, replace_once, *, editor_1350):
                           "actionLabel:l=`Overwrite`,actionInProgressLabel:u=`Overwriting...`,cancelLabel:hmbCancelLabel=`Cancel`")
     cancel = "let d=a||c,f=(0,Z.jsx)(J,{disabled:d,onClick:i,variant:`outline`,children:"
     source = replace_once(source, cancel + "`Cancel`", cancel + "hmbCancelLabel")
-    start = source.index("function hen({libraryName:e" if editor_1350 else "function _7t({libraryName:e")
+    start = source.index("function xxn({libraryName:e" if editor_1360 else "function hen({libraryName:e" if editor_1350 else "function _7t({libraryName:e")
     end = source.index("}var ", start) + 1
     reset = labels(source[start:end], name_owner, {
         "Reset Library": "라이브러리 초기화", "Reset": "초기화", "Resetting...": "초기화 중...",
@@ -110,9 +113,9 @@ def localize_libraries_ko(source, replace_once, *, editor_1350):
     })
     reset = replace_once(reset, "handleCancel:n,handleOverwrite:t", "cancelLabel:hmbOwnsLibrary(e)?`취소`:void 0,handleCancel:n,handleOverwrite:t")
     source = source[:start] + reset + source[end:]
-    start = source.index("var ven=(e,t=``" if editor_1350 else "var b7t=(e,t=``", start)
+    start = source.index("var wxn=(e,t=``" if editor_1360 else "var ven=(e,t=``" if editor_1350 else "var b7t=(e,t=``", start)
     end = source.index("resetRequiresRestart:", start)
-    error = "_O" if editor_1350 else "gD"
+    error = "g9" if editor_1360 else "_O" if editor_1350 else "gD"
     notices = labels(source[start:end], name_owner, {
         "Update available for ${e}: ${t.latest_version}": "${e} 업데이트 가능 · ${t.latest_version}",
         "${e} is up to date": "${e}은(는) 최신 버전입니다.",
@@ -165,7 +168,7 @@ function hmbLibraryDiagnosticKo(text){
     return source + "\n" + diagnostic
 
 
-def localize_node_error_0135(source, replace_once):
+def localize_node_error_0135(source, replace_once, *, editor_1360=False):
     """Translate only the HMB-owned native error popover after SDK parsing."""
     # Separate React keys prevent reusing a compiled memo across owners. The
     # non-HMB branch must still receive the original SDK object.
@@ -173,8 +176,8 @@ def localize_node_error_0135(source, replace_once):
     source = replace_once(source, "ae&&" + stock,
                           "ae&&(hmbOwnsLibrary(hmbLibrary)?"
                           "(0,Z.jsx)(rHe,{error:hmbSafeNodeError(ae),nodeName:e,hmbKo:!0},`hmb-ko`):" + stock + ")")
-    start = source.index("function tHe(e){")
-    end = source.index("function iHe(e){", start)
+    start = source.index("function Uet(e){" if editor_1360 else "function tHe(e){")
+    end = source.index("function Ket(e){" if editor_1360 else "function iHe(e){", start)
     popup = source[start:end]
     for old, new in (
         ("`More info`", "e.hmbKo?`상세 정보`:`More info`"),
@@ -248,17 +251,36 @@ def integrate_media_resize(source, replace_once):
     )
 
 
-def integrate_header_0133(source, replace_once, *, editor_1350=False):
-    """Mount HMB header actions in the Editor 0.133 and 0.135 node renderers."""
+def integrate_header_0133(source, replace_once, *, editor_1350=False, editor_1360=False):
+    """Mount HMB header actions in the reviewed node renderers from Editor 0.133 onward."""
     source = integrate_media_resize(source, replace_once)
-    source = localize_libraries_ko(source, replace_once, editor_1350=editor_1350)
+    if editor_1360:
+        native_replace = replace_once
+
+        def native_fragment(fragment):
+            return (fragment.replace("let w=l?", "let E=l?").replace("let w=e.hmbKo?", "let E=e.hmbKo?")
+                    .replace("(0,Z.", "(0,Y.").replace("jsx)(J,{disabled:d", "jsx)(Z,{disabled:d")
+                    .replace("rHe,{error:", "Get,{error:").replace("(tHe,{parsed:", "(Uet,{parsed:"))
+
+        def replace_once(text, old, new):
+            return native_replace(text, native_fragment(old), native_fragment(new))
+    source = localize_libraries_ko(source, replace_once, editor_1350=editor_1350, editor_1360=editor_1360)
     if editor_1350:
         replace_anchor = replace_once
         symbols = {"Kt": "pt", "NBe": "lHe", "gT": "BD", "FBe": "dHe", "Wh": "Gh",
                    "tke": "Wke", "HBe": "vHe", "Eh": "Dh", "VBe": "_He"}
-        pattern = re.compile(r"(?<![\w$])(" + "|".join(symbols) + r")(?![\w$])")
+        if editor_1360:
+            symbols = {"Kt":"V4", "NBe":"Qet", "gT":"Q_", "FBe":"ett", "Wh":"d3",
+                       "tke":"IBe", "HBe":"stt", "Eh":"Gre", "VBe":"ott", "Y":"x",
+                       "x":"S", "S":"C", "C":"w", "E":"D", "te":"ee",
+                       "U":"K", "W":"q", "G":"J", "I":"L", "V":"U", "K":"te",
+                       "Ze":"Xe", "Qe":"Ze", "$e":"Qe", "et":"$e", "tt":"et", "nt":"tt",
+                       "ke":"Oe", "Ce":"Se"}
+        pattern = re.compile(r"(?<![\w$])(" + "|".join(map(re.escape, symbols)) + r")(?![\w$])")
 
         def translate(fragment):
+            if editor_1360:
+                return pattern.sub(lambda match: symbols[match.group()], fragment.replace("let w=Kt()", "let T=Kt()"))
             fragment = fragment.replace("[v,K,re,", "[v,ne,K,").replace("style:W}),re?", "style:W}),K?")
             fragment = fragment.replace("_e.map(e=>ye(e)),re?", "_e.map(e=>ye(e)),K?")
             return pattern.sub(lambda match: symbols[match.group()], fragment)
@@ -324,4 +346,8 @@ def integrate_header_0133(source, replace_once, *, editor_1350=False):
         f"t[165]!==tt||t[166]?.props.hmbLibrary!==hmb130Library(n){folded_change}?"
         f"(nt=(0,Z.jsxs)(VBe,{{...ke,{folded_value}hmbLibrary:hmb130Library(n),children:[tt,u]}}),",
     )
-    return localize_node_error_0135(source, replace_anchor) if editor_1350 else source
+    if editor_1350:
+        source = localize_node_error_0135(source, replace_anchor, editor_1360=editor_1360)
+    if editor_1360:
+        source = replace_anchor(source, "details:qAe({...details, message})", "details:CWe({...details, message})")
+    return source

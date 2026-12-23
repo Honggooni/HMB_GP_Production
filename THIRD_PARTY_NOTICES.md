@@ -14,7 +14,10 @@ The viewer uses the workstation's installed Microsoft Edge WebView2 Runtime.
 
 HMB's private Agent implementation includes reviewed parts of Griptape Nodes
 Library Standard under Apache-2.0 (library 0.91.1, Python project 0.86.0,
-commit `29e91f362343e2eba4fb3d2d48ef05d43bb34d53`). The source and modified
+commit `29e91f362343e2eba4fb3d2d48ef05d43bb34d53`). The Agent model default and
+provider handling in `llm/agent_node_support.py`, `llm/model_config.py` and
+`llm/models.py` incorporate changes from Standard 0.94.0 at commit
+`2dd6063930d1df69d2723164e1c47f1c3a151935`. The source and modified
 file hashes are in `_hmb_native_agent/UPSTREAM.json`. The original Apache
 license accompanies those files in `_hmb_native_agent/LICENSE`. HMB relocated
 the Python modules, preserved the Agent wire format and deferred loading the

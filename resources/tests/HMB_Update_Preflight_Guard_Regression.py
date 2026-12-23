@@ -110,12 +110,14 @@ class PreflightGuardTests(unittest.TestCase):
             self.assertIn("Unreviewed Griptape Nodes engine: 0.117.0", result["error"])
 
     def test_retired_or_crossed_desktop_blocks_before_editor_build(self):
-        self.assertEqual(set(preflight.REVIEWED_HOSTS), {("0.109.0", "0.135.0"), ("0.110.0", "0.135.0")})
+        self.assertEqual(set(preflight.REVIEWED_HOSTS), {("0.110.0", "0.135.0"), ("0.111.0", "0.136.0")})
         for desktop, sdk, editor, engine in [
             ("0.32.0", "0.107.0", "0.133.0", "0.115.0"),
-            ("0.32.0", "0.109.0", "0.135.0", "0.117.0"),
+            ("0.33.0", "0.109.0", "0.135.0", "0.117.0"),
             ("0.33.0", "0.110.0", "0.135.0", "0.119.0"),
-            ("0.34.0", "0.109.0", "0.135.0", "0.117.0"),
+            ("0.34.0", "0.111.0", "0.136.0", "0.121.0"),
+            ("0.35.0", "0.110.0", "0.135.0", "0.119.0"),
+            ("0.35.0", "0.111.0", "0.135.0", "0.121.0"),
         ]:
             metadata = {"version": desktop, "channel": team.CHANNEL}
             with (self.subTest(desktop=desktop, sdk=sdk),
@@ -125,16 +127,17 @@ class PreflightGuardTests(unittest.TestCase):
                   self.assertRaisesRegex(ValueError, "Unreviewed|Unsupported Desktop")):
                 preflight.inspect_candidate(Path("candidate"))
 
-    def test_reviewed_editor_135_keeps_workflow_scoped_checks_mandatory(self):
-        with tempfile.TemporaryDirectory(prefix="hmb-update-workflow-") as temporary:
-            output = Path(temporary)
-            with (mock.patch.object(preflight, "inspect_candidate", return_value={"editor": "0.135.0"}),
-                  mock.patch.object(preflight, "product_digest", side_effect=ValueError("Stop after admission"))):
-                self.assertEqual(preflight.run(output / "candidate", output / "standard", output, "node"), 1)
-            result = json.loads((output / "upgrade-check.json").read_bytes())
-            required = set(result["mandatory_checks"])
-            self.assertTrue(required.issuperset(name for name, _ in preflight.WORKFLOW_SCOPED_CHECKS))
-            self.assertTrue(required.issuperset(preflight.WORKFLOW_SCOPED_BROWSER_CHECKS))
+    def test_reviewed_editors_keep_workflow_scoped_checks_mandatory(self):
+        for editor in ("0.135.0", "0.136.0"):
+            with self.subTest(editor=editor), tempfile.TemporaryDirectory(prefix="hmb-update-workflow-") as temporary:
+                output = Path(temporary)
+                with (mock.patch.object(preflight, "inspect_candidate", return_value={"editor": editor}),
+                      mock.patch.object(preflight, "product_digest", side_effect=ValueError("Stop after admission"))):
+                    self.assertEqual(preflight.run(output / "candidate", output / "standard", output, "node"), 1)
+                result = json.loads((output / "upgrade-check.json").read_bytes())
+                required = set(result["mandatory_checks"])
+                self.assertTrue(required.issuperset(name for name, _ in preflight.WORKFLOW_SCOPED_CHECKS))
+                self.assertTrue(required.issuperset(preflight.WORKFLOW_SCOPED_BROWSER_CHECKS))
 
     def test_same_entry_bundle_cannot_hide_a_changed_editor_dependency(self):
         with tempfile.TemporaryDirectory(prefix="hmb-editor-fixture-") as temporary:
@@ -222,18 +225,18 @@ class PreflightGuardTests(unittest.TestCase):
             candidate = Path(temporary)
             metadata = candidate / "sq.version"
             valid = ('<package xmlns="http://schemas.microsoft.com/packaging/2010/07/nuspec.xsd">'
-                     '<metadata><id>ai.griptape.nodes.desktop</id><version>0.33.0</version>'
+                     '<metadata><id>ai.griptape.nodes.desktop</id><version>0.34.0</version>'
                      '<channel>win-x64-stable</channel></metadata></package>')
             metadata.write_text(valid, encoding="utf-8")
             self.assertEqual(preflight.desktop_distribution(candidate), {
-                "version": "0.33.0", "channel": "win-x64-stable", "metadata_sha256": preflight.digest(metadata),
+                "version": "0.34.0", "channel": "win-x64-stable", "metadata_sha256": preflight.digest(metadata),
             })
             metadata.write_text(valid.replace("ai.griptape.nodes.desktop", "other.desktop"), encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "does not identify Griptape"):
                 preflight.desktop_distribution(candidate)
 
     def test_desktop_evidence_requires_exact_new_host_and_all_observed_interactions(self):
-        scope = {"sdk": "0.109.0", "standard": {"version": "0.92.0"}, "hmb_source_sha256": "new",
+        scope = {"sdk": "0.111.0", "standard": {"version": "0.92.0"}, "hmb_source_sha256": "new",
                  "hmb_runtime_source_sha256": "runtime"}
         checks = dict.fromkeys(preflight.DESKTOP_SMOKE_CHECKS, True)
         nodes = list(preflight.LIBRARY_CHECKS)
@@ -301,14 +304,14 @@ class PreflightGuardTests(unittest.TestCase):
                     "engine": engine, "editor": editor, "editor_fixture_sha256": fixtures,
                     "overlay_sha256": digit * 64, "preflight_sha256": digit * 64, "desktop_evidence_sha256": digit * 64}
 
-        valid = {"schema": team.SCHEMA, "channel": team.CHANNEL, "max_team_desktop_version": "0.34.0",
+        valid = {"schema": team.SCHEMA, "channel": team.CHANNEL, "max_team_desktop_version": "0.35.0",
                  "standard": {"version": "0.92.0", "manifest_sha256": "d" * 64, "source_sha256": "e" * 64},
                  "release": {"team_commit": "c" * 40, "team_version": "1.0.37", "local_version": "1.0.38",
                              "team_manifest_sha256": "1" * 64, "team_runtime_fingerprint_sha256": "2" * 64,
                              "local_manifest_sha256": "3" * 64, "local_runtime_fingerprint_sha256": "4" * 64,
                              "runtime_source_sha256": "5" * 64},
-                 "profiles": {"previous_stable": profile("0.33.0", "0.109.0", "0.135.0", "a"),
-                              "candidate_latest": profile("0.34.0", "0.110.0", "0.135.0", "b")}}
+                 "profiles": {"previous_stable": profile("0.34.0", "0.110.0", "0.135.0", "a"),
+                              "candidate_latest": profile("0.35.0", "0.111.0", "0.136.0", "b")}}
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "approval.json"
 
@@ -323,13 +326,14 @@ class PreflightGuardTests(unittest.TestCase):
                 team.load_team_compatibility(path, "0" * 64)
             invalid = [
                 {**valid, "profiles": {"candidate_latest": valid["profiles"]["candidate_latest"]}},
-                {**valid, "max_team_desktop_version": "0.35.0"},
+                {**valid, "max_team_desktop_version": "0.36.0"},
                 {**valid, "release": {**valid["release"], "local_version": "1.0.40"}},
                 {**valid, "release": {**valid["release"], "team_commit": "dirty"}},
             ]
             for name, overrides in [
-                ("previous_stable", {"desktop_version": "0.32.0"}),
-                ("candidate_latest", {"sdk": "0.109.0", "engine": "0.117.0"}),
+                ("previous_stable", {"desktop_version": "0.33.0"}),
+                ("candidate_latest", {"sdk": "0.110.0", "engine": "0.119.0", "editor": "0.135.0",
+                                      "editor_fixture_sha256": preflight.EDITOR_1350_FIXTURES}),
             ]:
                 mismatch = deepcopy(valid)
                 mismatch["profiles"][name].update(overrides)
@@ -346,16 +350,16 @@ class PreflightGuardTests(unittest.TestCase):
 
     def test_team_profile_cannot_promote_an_incomplete_preflight_even_with_desktop_smoke(self):
         standard = {"version": "0.92.0", "manifest_sha256": "e" * 64, "source_sha256": "f" * 64}
-        identity = {"desktop": {"version": "0.34.0", "channel": team.CHANNEL, "metadata_sha256": "a" * 64},
-                    "files_sha256": dict.fromkeys(team.CORE, "b" * 64), "sdk": "0.110.0", "engine": "0.119.0",
-                    "editor": "0.135.0", "sdk_source_sha256": "c" * 64,
-                    "editor_fixture_sha256": preflight.EDITOR_1350_FIXTURES, "compiled_overlay_sha256": "d" * 64}
+        identity = {"desktop": {"version": "0.35.0", "channel": team.CHANNEL, "metadata_sha256": "a" * 64},
+                    "files_sha256": dict.fromkeys(team.CORE, "b" * 64), "sdk": "0.111.0", "engine": "0.121.0",
+                    "editor": "0.136.0", "sdk_source_sha256": "c" * 64,
+                    "editor_fixture_sha256": preflight.EDITOR_1360_FIXTURES, "compiled_overlay_sha256": "d" * 64}
         scope = preflight.desktop_evidence_scope(identity, standard, "7" * 64, "8" * 64)
         record = {"status": "DESKTOP_CHECKS_PASSED", "desktop_interaction_checked": True,
                   "activation_approved": False, "release_ready": True, "identity": identity,
                   "desktop_evidence_scope": scope, "standard": standard, "hmb_source_sha256": "7" * 64,
                   "hmb_runtime_source_sha256": "8" * 64,
-                  "checks": dict.fromkeys(team._mandatory_checks("0.135.0"), 0)}
+                  "checks": dict.fromkeys(team._mandatory_checks("0.136.0"), 0)}
         with tempfile.TemporaryDirectory() as temporary:
             report = Path(temporary) / "preflight.json"
             smoke = Path(temporary) / "smoke.json"
@@ -368,12 +372,12 @@ class PreflightGuardTests(unittest.TestCase):
             raw_smoke = json.dumps(evidence).encode("utf-8")
             smoke.write_bytes(raw_smoke)
             record["desktop_evidence_sha256"] = sha256(raw_smoke).hexdigest()
-            official = ("0.34.0", "a" * 64)
+            official = ("0.35.0", "a" * 64)
             args = (report, smoke, archive, official, standard, "7" * 64, "8" * 64, "9" * 64)
             with mock.patch.object(team, "_verify_package") as verify:
                 report.write_text(json.dumps(record))
                 profile = team.verified_profile(*args)
-                self.assertEqual(profile["desktop_version"], "0.34.0")
+                self.assertEqual(profile["desktop_version"], "0.35.0")
                 self.assertEqual(profile["sdk_source_sha256"], scope["sdk_source_sha256"])
                 verify.assert_called_once()
                 verify.reset_mock()
@@ -396,16 +400,16 @@ class PreflightGuardTests(unittest.TestCase):
             return {"Type": kind, "Version": version, "PackageId": team.PACKAGE_ID,
                     "FileName": f"{team.PACKAGE_ID}-{version}-{team.CHANNEL}-full.nupkg", "SHA256": digest}
 
-        items = [package("0.34.0", "B" * 64), package("0.32.0", "c" * 64),
-                 package("0.33.0", "a" * 64), package("0.35.0", "d" * 64), package("0.34.0", "e" * 64, "Delta")]
-        self.assertEqual(team.stable_pair({"Assets": items}, "0.33.0", "0.34.0"),
-                         (("0.33.0", "a" * 64), ("0.34.0", "b" * 64)))
+        items = [package("0.35.0", "B" * 64), package("0.33.0", "c" * 64),
+                 package("0.34.0", "a" * 64), package("0.36.0", "d" * 64), package("0.35.0", "e" * 64, "Delta")]
+        self.assertEqual(team.stable_pair({"Assets": items}, "0.34.0", "0.35.0"),
+                         (("0.34.0", "a" * 64), ("0.35.0", "b" * 64)))
         with self.assertRaisesRegex(ValueError, "supported"):
-            team.stable_pair({"Assets": items}, "0.32.0", "0.34.0")
+            team.stable_pair({"Assets": items}, "0.33.0", "0.35.0")
         with self.assertRaisesRegex(ValueError, "conflicting"):
-            team.stable_pair({"Assets": items + [package("0.34.0", "d" * 64)]}, "0.33.0", "0.34.0")
+            team.stable_pair({"Assets": items + [package("0.35.0", "d" * 64)]}, "0.34.0", "0.35.0")
         with self.assertRaisesRegex(ValueError, "both selected"):
-            team.stable_pair({"Assets": items[1:]}, "0.33.0", "0.34.0")
+            team.stable_pair({"Assets": items[1:]}, "0.34.0", "0.35.0")
         with tempfile.TemporaryDirectory() as temporary:
             archive = Path(temporary) / "desktop.nupkg"
             sdk_prefix = f"lib/app/{team.PYTHON_ROOT.as_posix()}/Lib/site-packages/griptape_nodes"

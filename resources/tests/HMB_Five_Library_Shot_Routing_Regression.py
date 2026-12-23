@@ -1059,7 +1059,8 @@ assert any(isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
     and node.func.id == "Widget" and any(keyword.arg == "name"
         and isinstance(keyword.value, ast.Name) and keyword.value.id == "_AGENT_WIDGET_NAME"
         for keyword in node.keywords) for node in ast.walk(row_creation))
-assert 'self.add_parameter(Parameter(**kwargs))' in row_source
+assert row_source.index("parameter = Parameter(**kwargs)") < row_source.index(
+    "self.add_parameter(parameter)") < row_source.index("parameter.add_trait(trait)")
 assert '"schema": "hmb-agent-shot-row"' in layout_source
 assert 'ordered.extend(body)' in layout_source
 # Root ordering now has one atomic publication boundary. The installed SDK

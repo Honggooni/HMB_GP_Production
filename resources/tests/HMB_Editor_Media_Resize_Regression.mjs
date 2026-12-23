@@ -7,24 +7,38 @@ import path from 'node:path';
 import {nativeTestBrowserPath, nativeTestPlaywright} from './_hmb_native_editor_fixture.mjs';
 
 const stockPath = process.env.HMB_STOCK_EDITOR_0130_SOURCE;
+const stock = fs.readFileSync(stockPath);
 const overlay = fs.readFileSync(process.env.HMB_HEADER_0130_CANDIDATE, 'utf8');
 const hash = data => createHash('sha256').update(data).digest('hex');
-assert.equal(hash(fs.readFileSync(stockPath)), '0d0dd0eb02ca48cc097a401338fabd6f9308e97342c298aacae1d808593a012a');
+// Minified names belong to the exact official editor bundle. Selecting them
+// by the supplied SDK alone could exercise unrelated XYFlow functions.
+const reviewed = {
+  '0d0dd0eb02ca48cc097a401338fabd6f9308e97342c298aacae1d808593a012a': {
+    sdk:'0.110.0', desktop:'0.34.0', resizer:'Nre', start:'yre', move:'bre', end:'xre',
+    renderer:'ao', root:'JZn', jsx:'Z', app:'qZn',
+    guide:'Kbe', afterGuide:'Jbe', guideArgs:['X','Y','Z','Qm','Jm','Gbe','Wbe'],
+  },
+  '4aea7c639833fbaa7ce14447ae9b94ac8ace6f585b59416a969332971f950ab3': {
+    sdk:'0.111.0', desktop:'0.35.0', resizer:'Qu', start:'zu', move:'Bu', end:'Vu',
+    renderer:'C', root:'_1r', jsx:'Y', app:'g1r',
+    guide:'VLe', afterGuide:'K7', guideArgs:['S','x','Y','Ld','Md','BLe','zLe'],
+  },
+}[hash(stock)];
+assert.ok(reviewed, 'Unreviewed stock editor bundle');
 const sdk = process.env.HMB_REVIEWED_SDK_VERSION;
-const profile = sdk ? {'0.109.0':'0.33.0', '0.110.0':'0.34.0'}[sdk] : 'Editor 0.135.0';
-assert.ok(profile, 'Unreviewed SDK for Editor 0.135.0');
-const resizer = 'Nre';
-const boot = '(0,ao.createRoot)(JZn).render((0,Z.jsx)(qZn,{}));';
+if (sdk !== undefined) assert.equal(sdk, reviewed.sdk, 'Unreviewed SDK and editor combination');
+const {desktop:profile,resizer,start,move,end,renderer,root,jsx,app,guide,afterGuide,guideArgs} = reviewed;
+const boot = `(0,${renderer}.createRoot)(${root}).render((0,${jsx}.jsx)(${app},{}));`;
 assert.ok(overlay.includes(boot) && overlay.includes('hmbResize.preview(O,k,E,D,hmbCommit)'));
 const instrumented = overlay.replace(boot, `
   window.resizeTest={make:${resizer},owners:hmb130ResizeNodes,floor:hmb130ResizeFloor,bind:hmb130BindResizeFloor,
-    start:yre,move:bre,end:xre};
+    start:${start},move:${move},end:${end}};
   function HmbMotionTest() {
     const motion=hmbUseViewportMotion("data-viewport-moving");
     window.resizeTest.motion=motion;
-    return Z.jsx("div",{ref:motion.ref,children:Z.jsx("div",{className:"react-flow__viewport"})});
+    return ${jsx}.jsx("div",{ref:motion.ref,children:${jsx}.jsx("div",{className:"react-flow__viewport"})});
   }
-  (0,ao.createRoot)(JZn).render(Z.jsx(HmbMotionTest,{}));
+  (0,${renderer}.createRoot)(${root}).render(${jsx}.jsx(HmbMotionTest,{}));
 `);
 const origin = 'https://resize.invalid';
 const errors = [];
@@ -34,14 +48,14 @@ const browser = await nativeTestPlaywright().chromium.launch({
 // Run the reviewed draw effect with deterministic dimensions, preserving
 // its memo caches. Use actual browser devicePixelRatio and canvas pixels.
 function guideSource(bundle) {
-  const start = bundle.indexOf('function Kbe('), end = bundle.indexOf('var Jbe=', start);
+  const start = bundle.indexOf('function '+guide+'('), end = bundle.indexOf('var '+afterGuide+'=', start);
   assert.ok(start > 0 && end > start);
   return bundle.slice(start,end);
 }
 async function checkGuides(dpr) {
   const page = await browser.newPage({deviceScaleFactor:dpr,serviceWorkers:'block'});
   try {
-    const result = await page.evaluate(([stock,overlay]) => {
+    const result = await page.evaluate(([stock,overlay,guide,guideArgs]) => {
       const state = {width:255,height:143,transform:[2,3,0.85]};
       function fixture(source) {
         const canvas = document.createElement('canvas');
@@ -55,7 +69,7 @@ async function checkGuides(dpr) {
           }});
         }
         let previous;
-        const show = new Function('X','Y','Z','Qm','Jm','Gbe','Wbe',source+';return Kbe')(
+        const show = new Function(...guideArgs,source+';return '+guide)(
           {c:n=>cache[n]??=Array(n).fill(Symbol.for('react.memo_cache_sentinel'))},
           {useRef:()=>({current:canvas}),useEffect:(draw,deps)=>{
             if (!previous || deps.some((value,i)=>value!==previous[i])) draw();
@@ -110,7 +124,7 @@ async function checkGuides(dpr) {
       counts(6,6);
       if (updated.render({hmbKeep:false})) throw Error('Stock guide should unmount');
       return {frames,dpr:devicePixelRatio};
-    },[guideSource(fs.readFileSync(stockPath,'utf8')),guideSource(overlay)]);
+    },[guideSource(stock.toString('utf8')),guideSource(overlay),guide,guideArgs]);
     assert.deepEqual(result,{frames:9,dpr});
     console.log('PASS guide pixel equality, canvas writes, resize and visibility at DPR '+dpr);
   } finally {

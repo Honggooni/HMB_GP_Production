@@ -20,7 +20,7 @@ from hmb_editor_0130_header import HEADER_SOURCE
 from hmb_review_upstream import REVIEWED_DESKTOP_COMPONENTS
 from hmb_rodong_editor_0130 import STOCK_SHA256, build
 from package_runtime_release import RUNTIME_INSTALL_FILES, WIDGET_FILES, parity_normalized_source_data, validate_widget_declarations
-from restore_rodong_local_editor import EDITOR_1302, EDITOR_1303, EDITOR_1320, EDITOR_1350, editor_profile, entry_for_overlay, stock_entry_from_active
+from restore_rodong_local_editor import EDITOR_1302, EDITOR_1303, EDITOR_1320, EDITOR_1350, EDITOR_1360, editor_profile, entry_for_overlay, stock_entry_from_active
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -71,6 +71,11 @@ EDITOR_1350_FIXTURES = {
     "rolldown-runtime-DSDNlrLa.js": "9642411c8411b70e62cea3e38c4093f5fcd4419ec151356d87dc835062db7b69",
     "index-D_cV-_CO.css": "bf8e99bc0fe2d5a956bef64526c003b6b59b01c60dcb5c6446f40fb40cda7869",
 }
+# Desktop 0.35 bundles React and the engine context into the main module.
+EDITOR_1360_FIXTURES = {
+    EDITOR_1360.bundle: EDITOR_1360.stock_digest,
+    "index-BQiMChkS.css": "544714bf86e0478f6685cd0c347186491c92f14a118603a45dcd30e671c53b68",
+}
 # Historical editor wheels remain regression fixtures independently of Desktop support.
 EDITOR_FIXTURES = {
     "0.130.0": EDITOR_0130_FIXTURES,
@@ -78,6 +83,7 @@ EDITOR_FIXTURES = {
     "0.130.3": EDITOR_1303_FIXTURES,
     "0.132.0": EDITOR_1320_FIXTURES,
     "0.135.0": EDITOR_1350_FIXTURES,
+    "0.136.0": EDITOR_1360_FIXTURES,
 }
 REVIEWED_HOSTS = {
     (sdk, editor): (engine, EDITOR_FIXTURES[editor])
@@ -87,7 +93,7 @@ HEADER_CHECK = "HMB_Editor_0130_Integrated_Header_Regression.mjs"
 DELETION_CHECK = "HMB_Native_Stock_Deletion_Safety_Browser_Regression.mjs"
 WHEEL_CHECK = "HMB_Widget_Selected_Wheel_Browser_Regression.mjs"
 IMAGE_LOADER_CHECK = "HMB_Image_Loader_Widget_Regression.mjs"
-WORKFLOW_SCOPED_EDITOR_VERSIONS = frozenset(("0.132.0", "0.135.0"))
+WORKFLOW_SCOPED_EDITOR_VERSIONS = frozenset(("0.132.0", "0.135.0", "0.136.0"))
 CHECKS = (
     ("HMB_Library_Lifecycle_Order_Host_Regression.py", {}),
     ("HMB_CGT_Own_Task_Regression.py", {}),

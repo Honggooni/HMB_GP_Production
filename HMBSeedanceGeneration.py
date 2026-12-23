@@ -4028,6 +4028,13 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
     def _hmb_row_execution_type(self):
         return _GeneratorRowExecution
 
+    def _add_widget_parameter(self, parameter: Parameter) -> None:
+        # SDK 0.111 checks all child names when a parameter is registered.
+        # Each field uses its own trait but shares the same widget module.
+        self.add_parameter(parameter)
+        if Widget is not None:
+            parameter.add_trait(Widget(name=SEEDANCE_SHOT_WIDGET_NAME, library=SEEDANCE_SHOT_WIDGET_LIBRARY_NAME))
+
     def __init__(self, **kwargs: Any) -> None:
         metadata = kwargs.get("metadata")
         if metadata is None:
@@ -4370,32 +4377,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                 "compact": True,
             },
         }
-        try:
-            if Widget is not None:
-                shot_widget_parameter = Parameter(
-                    **{
-                        **shot_widget_kwargs,
-                        "traits": {
-                            Widget(
-                                name=SEEDANCE_SHOT_WIDGET_NAME,
-                                library=SEEDANCE_SHOT_WIDGET_LIBRARY_NAME,
-                            )
-                        },
-                    }
-                )
-            else:
-                shot_widget_parameter = Parameter(**shot_widget_kwargs)
-        except Exception:
-            shot_widget_parameter = Parameter(**shot_widget_kwargs)
-            if Widget is not None:
-                with suppress(Exception):
-                    shot_widget_parameter.add_trait(
-                        Widget(
-                            name=SEEDANCE_SHOT_WIDGET_NAME,
-                            library=SEEDANCE_SHOT_WIDGET_LIBRARY_NAME,
-                        )
-                    )
-        self.add_parameter(shot_widget_parameter)
+        self._add_widget_parameter(Parameter(**shot_widget_kwargs))
 
         # Retain the old read-only inspection channel for saved hosts. Recheck
         # is now invoked by Reset and its results are shown on the shot rows.
@@ -4441,32 +4423,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                 "hide_handles": True,
             },
         }
-        try:
-            if Widget is not None:
-                refresh_command_parameter = Parameter(
-                    **{
-                        **refresh_command_kwargs,
-                        "traits": {
-                            Widget(
-                                name=SEEDANCE_SHOT_WIDGET_NAME,
-                                library=SEEDANCE_SHOT_WIDGET_LIBRARY_NAME,
-                            )
-                        },
-                    }
-                )
-            else:
-                refresh_command_parameter = Parameter(**refresh_command_kwargs)
-        except Exception:
-            refresh_command_parameter = Parameter(**refresh_command_kwargs)
-            if Widget is not None:
-                with suppress(Exception):
-                    refresh_command_parameter.add_trait(
-                        Widget(
-                            name=SEEDANCE_SHOT_WIDGET_NAME,
-                            library=SEEDANCE_SHOT_WIDGET_LIBRARY_NAME,
-                        )
-                    )
-        self.add_parameter(refresh_command_parameter)
+        self._add_widget_parameter(Parameter(**refresh_command_kwargs))
 
         self.add_parameter(
             ParameterString(
@@ -4513,32 +4470,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                 "hide_handles": True,
             },
         }
-        try:
-            if Widget is not None:
-                broker_url_parameter = ParameterString(
-                    **{
-                        **broker_url_kwargs,
-                        "traits": {
-                            Widget(
-                                name=SEEDANCE_SHOT_WIDGET_NAME,
-                                library=SEEDANCE_SHOT_WIDGET_LIBRARY_NAME,
-                            )
-                        },
-                    }
-                )
-            else:
-                broker_url_parameter = ParameterString(**broker_url_kwargs)
-        except Exception:
-            broker_url_parameter = ParameterString(**broker_url_kwargs)
-            if Widget is not None:
-                with suppress(Exception):
-                    broker_url_parameter.add_trait(
-                        Widget(
-                            name=SEEDANCE_SHOT_WIDGET_NAME,
-                            library=SEEDANCE_SHOT_WIDGET_LIBRARY_NAME,
-                        )
-                    )
-        self.add_parameter(broker_url_parameter)
+        self._add_widget_parameter(ParameterString(**broker_url_kwargs))
         _BROKER_SETTING_NODES[str(id(self))] = self
         _broker_config.subscribe_broker_changes(self._on_shared_broker_address_changed)
         self.add_parameter(
@@ -4577,9 +4509,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                         "is_full_width": True, "height": 38, "min_height": 38, "max_height": 38,
                         "widget_height": 38, "expandable": False, "resizable": False},
         )
-        if Widget is not None:
-            shot_picker.add_trait(Widget(name=SEEDANCE_SHOT_WIDGET_NAME, library=SEEDANCE_SHOT_WIDGET_LIBRARY_NAME))
-        self.add_parameter(shot_picker)
+        self._add_widget_parameter(shot_picker)
         # Keep private Only controls beside its explicit selection. The native
         # status/Broker/recovery footer must remain the final UI children.
         _my_box_node.install_parameters(self)
@@ -4689,10 +4619,9 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             ui_options={"display_name": "Audio Source", "is_full_width": True},
         )
         if Widget is not None:
-            audio_source.add_trait(Widget(name=SEEDANCE_SHOT_WIDGET_NAME, library=SEEDANCE_SHOT_WIDGET_LIBRARY_NAME))
             audio_source.update_ui_options({"hide_label": True, "height": 34, "min_height": 34, "max_height": 34,
                                             "widget_height": 34, "expandable": False, "resizable": False})
-        self.add_parameter(audio_source)
+        self._add_widget_parameter(audio_source)
         self.add_parameter(
             ParameterList(
                 name="reference_images",
@@ -5231,11 +5160,10 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             )
         )
         if Widget is not None:
-            self.add_parameter(Parameter(
+            self._add_widget_parameter(Parameter(
                 name=VIDEO_GALLERY, type="dict", input_types=["dict"], hide_label=True,
                 default_value=self._hmb_video_gallery.value(default=True), serializable=False,
                 allowed_modes={ParameterMode.PROPERTY},
-                traits={Widget(name=SEEDANCE_SHOT_WIDGET_NAME, library=SEEDANCE_SHOT_WIDGET_LIBRARY_NAME)},
                 ui_options={"display_name": "", "is_full_width": True, "hide_label": True, "hide_handles": True,
                             "height": 216, "min_height": 216, "widget_height": 216,
                             "expandable": True, "resizable": False},

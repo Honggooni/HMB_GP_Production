@@ -66,8 +66,14 @@ EDITOR_1350 = EditorProfile("index-z_ZCd69v.js",
     "275eaeace74db9cea743f634d551f3d359d3d368ad397edbcd44996327ca7edc")
 
 
+EDITOR_1360 = EditorProfile("index-ClPzKR-f.js",
+    "4aea7c639833fbaa7ce14447ae9b94ac8ace6f585b59416a969332971f950ab3",
+    "3ca7f4ff128fd516f01427bc6a124dded5bae64079cffab4f9b8ded1ac7e9d30",
+    "ce0c0778a2bef8af6a68faa66401ca352b390d3b06a8c6a21f0ed893eb577960")
+
+
 def editor_profile(entry: bytes) -> EditorProfile:
-    return next((profile for profile in (EDITOR_1350, EDITOR_1330, EDITOR_1320, EDITOR_1303, EDITOR_1302)
+    return next((profile for profile in (EDITOR_1360, EDITOR_1350, EDITOR_1330, EDITOR_1320, EDITOR_1303, EDITOR_1302)
                  if profile.ref in entry), EDITOR_1300)
 
 
@@ -87,6 +93,7 @@ def stock_entry_from_active(entry: bytes, overlay_name: str) -> bytes:
     if sha256(entry).hexdigest() == profile.entry_digest:
         return entry
     previous = {
+        EDITOR_1360: (),
         EDITOR_1350: ("index-hmb-rodong-bd47f10daadfb238.js", "index-hmb-rodong-05d9f4eb8b801bc5.js", "index-hmb-rodong-56e8a230c2499e3d.js", "index-hmb-rodong-e07450da8a0e0466.js", "index-hmb-rodong-38604c9412e17618.js", "index-hmb-rodong-d67d688363d8f7b1.js", "index-hmb-rodong-a2795eda9c202891.js", "index-hmb-rodong-da559d693c7e2eb8.js", "index-hmb-rodong-e89bf9c861b6ad21.js", "index-hmb-rodong-d16cb3b56f8758d0.js", "index-hmb-rodong-b8bb5712ff0ca920.js", "index-hmb-rodong-eddd932499c82f0f.js", "index-hmb-rodong-9207da9be4cc961f.js", "index-hmb-rodong-b33c9da4aa14ce43.js", "index-hmb-rodong-c1f6c754358d63ea.js", "index-hmb-rodong-bb777cd9fa6d4b6b.js"),
         EDITOR_1300: ("index-hmb-rodong-bc27031d06313630.js", "index-hmb-rodong-8156d91830eb38ef.js", "index-hmb-rodong-6fc53a3572a3f725.js", "index-hmb-rodong-36d5fbd500f0d415.js", "index-hmb-rodong-ddc6acad08fc2f42.js", "index-hmb-rodong-d2cd688adc993660.js", "index-hmb-rodong-22ce18aba34868b3.js", "index-hmb-rodong-264d321cc609569d.js", "index-hmb-rodong-8502cc4f2ec851c5.js", "index-hmb-rodong-21ae042a9a9d6060.js", "index-hmb-rodong-a7a58cdf6dcc31b1.js", "index-hmb-rodong-03188f46994943b9.js", "index-hmb-rodong-4db9a8667a20331f.js", "index-hmb-rodong-6b4606a31e928646.js", "index-hmb-rodong-43060d209ff7b92e.js", "index-hmb-rodong-cad4f1905f74c3e8.js", "index-hmb-rodong-a96dd863a5268ef9.js", "index-hmb-rodong-6520db2fe138c84b.js", *PREVIOUS_OVERLAYS, "index-hmb-rodong-355e3f9500e457ae.js"),
         EDITOR_1302: ("index-hmb-rodong-9879cb6a0e3c066a.js", "index-hmb-rodong-90d731f5af4dfdfb.js", "index-hmb-rodong-795b3b6d55b343b2.js", "index-hmb-rodong-c0b1c5e7c6771e32.js", "index-hmb-rodong-87f632fd83eeb2ac.js", "index-hmb-rodong-0683e7de2daab255.js", "index-hmb-rodong-47015c5bf2410fd9.js", "index-hmb-rodong-043ef416b045f748.js", "index-hmb-rodong-4eb3cefceb329fd0.js", "index-hmb-rodong-e28c598a09deae8c.js", "index-hmb-rodong-730e91546587db87.js", "index-hmb-rodong-f2204a7041321be1.js", "index-hmb-rodong-d0358ae0adf48c1e.js", "index-hmb-rodong-dd0e6caaf6c8ba2a.js", "index-hmb-rodong-aa676dc047c1da0c.js", "index-hmb-rodong-a0695269fc01d4b2.js", "index-hmb-rodong-323ed9b1240414cf.js", "index-hmb-rodong-f8584e60977a7313.js", "index-hmb-rodong-a66b4418781b1f85.js", "index-hmb-rodong-ba1b96f56bc3c465.js",),
@@ -104,8 +111,9 @@ def stock_entry_from_active(entry: bytes, overlay_name: str) -> bytes:
         EDITOR_1320: "37404f25fdd86dea",
         EDITOR_1330: "1eff7dce28489041",
         EDITOR_1350: "0d02268806589f55",
-    }[profile]
-    previous += (f"index-hmb-rodong-{previous_header}.js",)
+    }.get(profile)
+    if previous_header:
+        previous += (f"index-hmb-rodong-{previous_header}.js",)
     prior_release = {
         EDITOR_1350: "2e58a8a7cb3b3ccf",
         EDITOR_1330: "e0f59be1748750f1",
@@ -123,8 +131,9 @@ def stock_entry_from_active(entry: bytes, overlay_name: str) -> bytes:
         EDITOR_1320: "b4922d936b6c1e6b",
         EDITOR_1330: "65b749889042eb6c",
         EDITOR_1350: "2a3dce07157ed8f5",
-    }[profile]
-    previous += (f"index-hmb-rodong-{prior_basket}.js",)
+    }.get(profile)
+    if prior_basket:
+        previous += (f"index-hmb-rodong-{prior_basket}.js",)
     prior_artwork = {
         EDITOR_1300: "e70a0086c648a5e9",
         EDITOR_1302: "919b061b74951cb9",
@@ -132,8 +141,9 @@ def stock_entry_from_active(entry: bytes, overlay_name: str) -> bytes:
         EDITOR_1320: "5ab8a2f312ae9f20",
         EDITOR_1330: "22a3a5307ce43463",
         EDITOR_1350: "b14bd4ebe92f533c",
-    }[profile]
-    previous += (f"index-hmb-rodong-{prior_artwork}.js",)
+    }.get(profile)
+    if prior_artwork:
+        previous += (f"index-hmb-rodong-{prior_artwork}.js",)
     if profile == EDITOR_1350:
         previous += ("index-hmb-rodong-f1264c1d558e2f82.js", "index-hmb-rodong-c01b9d7740c14107.js",
                      "index-hmb-rodong-2d04fb13d7d0791a.js", "index-hmb-rodong-d1d1c33fc9a10539.js",
@@ -220,10 +230,10 @@ def main() -> int:
     args = parser.parse_args()
     try:
         editor_package = distribution("griptape-nodes-editor-dist")
-        # Both supported Desktops share a stock editor. Check the engine too
+        # Match each Desktop to its reviewed engine and editor
         # before writing a replacement entry in the active distribution.
         if (version("griptape-nodes"), version("griptape-nodes-engine"), editor_package.version) not in (
-            ("0.109.0", "0.117.0", "0.135.0"), ("0.110.0", "0.119.0", "0.135.0"),
+            ("0.110.0", "0.119.0", "0.135.0"), ("0.111.0", "0.121.0", "0.136.0"),
         ):
             raise ValueError("SDK, Engine and Editor versions need isolated preflight")
         bundled_editor = Path(editor_package.locate_file("griptape_nodes_editor_dist/editor")).resolve()

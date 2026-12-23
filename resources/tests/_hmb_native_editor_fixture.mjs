@@ -12,6 +12,22 @@ const require=createRequire(import.meta.url);
 const sha=bytes=>createHash('sha256').update(bytes).digest('hex');
 const descriptor=root=>JSON.parse(fs.readFileSync(path.join(root,'resources/editor/native-editor-patch.json'),'utf8'));
 
+// Editor 0.136 inlines React, the JSX runtime and the DOM renderer.
+export function inlineReact136(stock) {
+  assert.equal(sha(stock),'4aea7c639833fbaa7ce14447ae9b94ac8ace6f585b59416a969332971f950ab3');
+  function slice(start,end) {
+    const i=stock.indexOf(start), j=stock.indexOf(end,i);
+    assert.ok(i>=0 && j>i, 'Missing stock runtime '+start);
+    return stock.slice(i,j);
+  }
+  return [
+    slice('var e=Object.create,t=Object.defineProperty',';(function(){let e=document.createElement('),
+    slice('var d=o((e=>{var t=Symbol.for(`react.transitional.element`)',',w=/^(?:'),
+    'var '+slice('xd=o((e=>{var t=Symbol.for(`react.transitional.element`)',',Cd=e=>Symbol.iterator'),
+    'const hmbReact136=x,hmbJsx136=Y,hd=l(v(),1),w=C;',
+  ].join(';\n');
+}
+
 export function nativeEditorSourcePath(root){
  const preserved=path.join(root,'reports/color-lut-native-header-20261023/index-DEZU41rc.original.js');
  const installed=process.env.LOCALAPPDATA?path.join(process.env.LOCALAPPDATA,'ai.griptape.nodes.desktop/current/resources/editor-bundle/assets/index-DEZU41rc.js'):null;

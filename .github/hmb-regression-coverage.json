@@ -3250,9 +3250,9 @@
     {
       "name": "HMB_Agent_Current_Standard_Transport_Regression.py",
       "coverage": "installed_sdk",
-      "mode": "manual",
-      "required": false,
-      "reason": "Current installed Standard Agent and PydanticAI native wire serialization, mocked outbound transport and blocked external sockets."
+      "mode": "ci",
+      "required": true,
+      "sdk": "reviewed_desktop"
     },
     {
       "name": "HMB_Team801_Local804_Compatibility_Host_Regression.py",

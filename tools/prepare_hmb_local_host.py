@@ -65,7 +65,7 @@ def verified_host(target, record):
     with manifest.open("rb") as stream:
         metadata = _desktop_update_metadata(stream)
     version = metadata.findtext("{*}version", "")
-    if (metadata.findtext("{*}id") != VENDOR or version not in ("0.33.0", "0.34.0")
+    if (metadata.findtext("{*}id") != VENDOR or version not in ("0.34.0", "0.35.0")
             or version != record.get("desktop")):
         raise ValueError("The private host is not a supported Desktop release.")
     overlay = record["overlay_sha256"]
@@ -252,12 +252,14 @@ def launch():
 
 def reviewed_package(package):
     from hmb_review_upstream import REVIEWED_DESKTOP_COMPONENTS, REVIEWED_DESKTOP_SHA256
-    from restore_rodong_local_editor import EDITOR_1350
+    from restore_rodong_local_editor import EDITOR_1350, EDITOR_1360
 
     fingerprint = digest(package)
     for desktop, expected in REVIEWED_DESKTOP_SHA256.items():
         if fingerprint == expected:
-            return desktop, *REVIEWED_DESKTOP_COMPONENTS[desktop], fingerprint, EDITOR_1350
+            sdk, engine, editor = REVIEWED_DESKTOP_COMPONENTS[desktop]
+            profile = {"0.135.0": EDITOR_1350, "0.136.0": EDITOR_1360}[editor]
+            return desktop, sdk, engine, editor, fingerprint, profile
     raise ValueError("Desktop package differs from the reviewed official Windows release.")
 
 

@@ -8,10 +8,10 @@ from pathlib import Path
 
 if __package__:
     from .hmb_editor_0130_header import HEADER_SOURCE, integrate_header, integrate_header_0133
-    from .restore_rodong_local_editor import EDITOR_1302, EDITOR_1303, EDITOR_1320, EDITOR_1330, EDITOR_1350, editor_profile, entry_for_overlay, stock_entry_from_active
+    from .restore_rodong_local_editor import EDITOR_1302, EDITOR_1303, EDITOR_1320, EDITOR_1330, EDITOR_1350, EDITOR_1360, editor_profile, entry_for_overlay, stock_entry_from_active
 else:
     from hmb_editor_0130_header import HEADER_SOURCE, integrate_header, integrate_header_0133
-    from restore_rodong_local_editor import EDITOR_1302, EDITOR_1303, EDITOR_1320, EDITOR_1330, EDITOR_1350, editor_profile, entry_for_overlay, stock_entry_from_active
+    from restore_rodong_local_editor import EDITOR_1302, EDITOR_1303, EDITOR_1320, EDITOR_1330, EDITOR_1350, EDITOR_1360, editor_profile, entry_for_overlay, stock_entry_from_active
 EDITOR = Path(__file__).resolve().parents[1] / "resources/editor"
 STOCK_SHA256 = "841b879c94cd6bb18601f5b360daf094508bdfbfa0ec88b830a1caaf0df5871e"
 
@@ -243,8 +243,9 @@ def integrate_image_reference_ports(source: str, digest: str) -> str:
     name = {
         STOCK_SHA256: "PZ", EDITOR_1302_STOCK: "FY", EDITOR_1303.stock_digest: "FY",
         EDITOR_1320.stock_digest: "WX", EDITOR_1330.stock_digest: "SX", EDITOR_1350.stock_digest: "kQ",
+        EDITOR_1360.stock_digest: "S3",
     }[digest]
-    modern = digest in (EDITOR_1320.stock_digest, EDITOR_1330.stock_digest, EDITOR_1350.stock_digest)
+    modern = digest in (EDITOR_1320.stock_digest, EDITOR_1330.stock_digest, EDITOR_1350.stock_digest, EDITOR_1360.stock_digest)
     args, position = ("e,t,n,r", "n") if modern else ("e,t,r,i", "r")
     label = f"function {name}({args}){{"
     source = replace_once(source, label, label + (
@@ -253,7 +254,10 @@ def integrate_image_reference_ports(source: str, digest: str) -> str:
 
     # Use the authoritative list's option even on an older saved child or a
     # legacy child name. Native row identity and connection types stay intact.
-    if modern:
+    if digest == EDITOR_1360.stock_digest:
+        row = "ui_options:N,settable:P,badge:F,display_name:I"
+        selected_list, options, ghost = "r", "N", "D"
+    elif modern:
         row = "ui_options:M,settable:N,badge:P,display_name:F"
         selected_list, options, ghost = "r", "M", "T"
     else:
@@ -273,6 +277,11 @@ def integrate_image_reference_ports(source: str, digest: str) -> str:
 
 def integrate_image_output_color(source: str, digest: str) -> str:
     """Color only opted-in image outputs, preserving the native media type."""
+    if digest == EDITOR_1360.stock_digest:
+        edge = "D=e}let O=D,{deleteElements:k}=bf()"
+        drag = "h=e}let g=h,_=l?.id,v=l?.direction,y=l?.nodeId"
+        source = replace_once(source, edge, edge.replace("O=D,", "O=hmbImageWireColor(d,T)||D,"))
+        return replace_once(source, drag, drag.replace("g=h,", "g=hmbImageDragWireColor(l,f)||h,"))
     if digest in (EDITOR_1330.stock_digest, EDITOR_1350.stock_digest):
         hook = "oh" if digest == EDITOR_1350.stock_digest else "ah"
         edge = f"C=e}}let w=C,{{deleteElements:T}}={hook}()"
@@ -300,6 +309,7 @@ def integrate_image_canvas_drop(source: str, digest: str) -> str:
         STOCK_SHA256: ("gHt", "Nt("), EDITOR_1302_STOCK: ("DWt", "Nt("),
         EDITOR_1303.stock_digest: ("wWt", "Pt("), EDITOR_1320.stock_digest: ("wKt", "rr(r,"),
         EDITOR_1330.stock_digest: ("lXt", "Wt(r,"), EDITOR_1350.stock_digest: ("XXt", "Ut(r,"),
+        EDITOR_1360.stock_digest: ("vmn", "PS(r,"),
     }[digest]
     anchor = 'test:e=>e.type.startsWith(`image/`),handler:'
     source = replace_once(source, anchor + single + ',needsUpload:!0',
@@ -313,12 +323,13 @@ def integrate_image_canvas_drop(source: str, digest: str) -> str:
                           'u=await ' + upload + 'e,e.name);return{file:e,')
     request, node, selected, focus, select, set_edges = {
         EDITOR_1330.stock_digest: ("n", "g", "!b", "E&&!b&&S(E)", "S", "a"),
+        EDITOR_1360.stock_digest: ("n", "g", "!b", "D&&!b&&C(D)", "C", "a"),
         EDITOR_1350.stock_digest: ("n", "g", "!b", "E&&!b&&S(E)", "S", "a"),
         EDITOR_1320.stock_digest: ("r", "i", "!_", "E&&!_&&C(E)", "C", "o"),
         EDITOR_1303.stock_digest: ("t", "r", "!m", "C&&!m&&E(C)", "E", "a"),
     }.get(digest, ("t", "r", "!m", "w&&!m&&D(w)", "D", "a"))
     # 0.133 passes the workflow client after the request envelope.
-    signature = "e,n,r" if digest in (EDITOR_1330.stock_digest, EDITOR_1350.stock_digest) else f"e,{request}"
+    signature = "e,n,r" if digest in (EDITOR_1330.stock_digest, EDITOR_1350.stock_digest, EDITOR_1360.stock_digest) else f"e,{request}"
     start = f"`CreateNodeResultSuccess`,async({signature})=>{{"
     if source.count(start) != 1:
         raise ValueError("Editor create-node event anchor changed")
@@ -350,7 +361,7 @@ def build(stock: bytes, *, header_source: Path = HEADER_SOURCE, helper: str | No
 def _build_editor(stock: bytes, *, header_source: Path, helper: str | None) -> bytes:
     digest = sha256(stock).hexdigest()
     if digest not in (STOCK_SHA256, EDITOR_1302_STOCK, EDITOR_1303.stock_digest,
-                      EDITOR_1320.stock_digest, EDITOR_1330.stock_digest, EDITOR_1350.stock_digest):
+                      EDITOR_1320.stock_digest, EDITOR_1330.stock_digest, EDITOR_1350.stock_digest, EDITOR_1360.stock_digest):
         raise ValueError("Unsupported stock Editor bundle")
     bindings = {EDITOR_1302_STOCK: EDITOR_1302_BINDINGS,
                 EDITOR_1303.stock_digest: EDITOR_1303_BINDINGS}.get(digest, {})
@@ -378,7 +389,7 @@ def _build_editor(stock: bytes, *, header_source: Path, helper: str | None) -> b
                           + "if(hmb130HandledNodeFailure(e.request,t.result))return;")
     # This is the editor's shared node catalog, after widget registration.
     # Retain Python type registration for saved nodes and canvas drops.
-    if digest in (EDITOR_1320.stock_digest, EDITOR_1330.stock_digest, EDITOR_1350.stock_digest):
+    if digest in (EDITOR_1320.stock_digest, EDITOR_1330.stock_digest, EDITOR_1350.stock_digest, EDITOR_1360.stock_digest):
         row, metadata = "Object.entries(n).forEach(([t,n])=>{", "let a=n.metadata||{},o=a.category"
     else:
         row, metadata = "Object.entries(r).forEach(([t,r])=>{", "let c=r.metadata||{},l=c.category"
@@ -418,9 +429,10 @@ def _build_editor(stock: bytes, *, header_source: Path, helper: str | None) -> b
     opening = f"function {entry}(){{"
     components = "\n".join((adapter, connection_ui(helper), header_source.read_text(encoding="utf-8"),
                            IMAGE_CANVAS_DROP, IMAGE_OUTPUT_COLOR))
-    if digest in (EDITOR_1320.stock_digest, EDITOR_1330.stock_digest, EDITOR_1350.stock_digest):
+    if digest in (EDITOR_1320.stock_digest, EDITOR_1330.stock_digest, EDITOR_1350.stock_digest, EDITOR_1360.stock_digest):
         return build_0132(source, components, basket, editor_1330=digest != EDITOR_1320.stock_digest,
-                          editor_1350=digest == EDITOR_1350.stock_digest).encode("utf-8")
+                          editor_1350=digest in (EDITOR_1350.stock_digest, EDITOR_1360.stock_digest),
+                          editor_1360=digest == EDITOR_1360.stock_digest).encode("utf-8")
     if bindings:
         components = editor_patch_fragment(components, bindings)
     source = replace_once(source, opening, f"{continue_artwork()}\n{basket}\n{components}\n{opening}")
@@ -488,10 +500,15 @@ def _build_editor(stock: bytes, *, header_source: Path, helper: str | None) -> b
         "await v();}}),(0,Z.jsx)(QWt,{isLoading:Lt||!e,workflowReady:e,",
     ).encode("utf-8")
 
-def build_0132(source: str, components: str, basket: str, *, editor_1330: bool = False, editor_1350: bool = False) -> str:
+def build_0132(source: str, components: str, basket: str, *, editor_1330: bool = False, editor_1350: bool = False, editor_1360: bool = False) -> str:
     """Attach HMB views inside the scoped workflow surfaces in Desktop 0.31 and 0.32."""
     def patch(old: str, new: str) -> None:
         nonlocal source
+        if editor_1360:
+            # WidgetLoader now subscribes to the live store with a different hook.
+            symbols = {"f":"v", "p":"y", "d":"_", "Y":"x", "h":"S", "v":"T", "S":"k",
+                       "g":"C", "C":"A", "y":"E", "LP":"FO", "pt":"V4", "KO":"WS"}
+            old, new = editor_patch_fragment(old, symbols), editor_patch_fragment(new, symbols)
         source = replace_once(source, old, new)
 
     # WidgetLoader's provider owns the request envelope. A previous tab can
@@ -591,7 +608,7 @@ function hmb132Request(type, payload, options, workflowId = null) {
         if editor_1350:
             components = editor_patch_fragment(components, {"nt": "De", "oO": "KO", "Wm": "Gm", "Hh": "Uh"})
             transport = editor_patch_fragment(transport, {"nt": "De", "oO": "KO", "Je": "We", "_n": "c"})
-        return build_0133(source, components, basket, transport, editor_1350=editor_1350)
+        return build_0133(source, components, basket, transport, editor_1350=editor_1350, editor_1360=editor_1360)
     patch("Tn as Le,Tr as Re", "Tn as hmb132ListWorkflows,Tr as Re")
     patch("onSessionState:e=>Nt.setSessionId(e.sessionId)", "onSessionState:e=>hmb132BindSession(e.sessionId)")
     patch("Nt.setSessionId(e.config.sessionId??null),e.config",
@@ -753,18 +770,24 @@ function hmbUseViewportMotion(marker) {
 """
 
 
-def integrate_viewport_zoom_hint(source: str, *, editor_1350: bool) -> str:
+def integrate_viewport_zoom_hint(source: str, *, editor_1350: bool, editor_1360=False) -> str:
     """Keep the stock viewport motion marker while hinting only scaling."""
     hook, marker, root, begin, end = (
         ("zbe", "Rbe", "er", "tr", "nr") if editor_1350 else ("ube", "lbe", "Zn", "Qn", "$n")
     )
+    if editor_1360:
+        hook, marker, root, begin, end = "RLe", "LLe", "Kt", "qt", "Jt"
     stock = (
         f"function {hook}(){{let e=(0,X.c)(3),t=(0,Y.useRef)(null),n;"
         f"e[0]===Symbol.for(`react.memo_cache_sentinel`)?(n=()=>t.current?.setAttribute({marker},``),e[0]=n):n=e[0];"
         f"let r=n,i;e[1]===Symbol.for(`react.memo_cache_sentinel`)?(i=()=>t.current?.removeAttribute({marker}),e[1]=i):i=e[1];"
         "let a=i,o;return e[2]===Symbol.for(`react.memo_cache_sentinel`)?(o={ref:t,onMoveStart:r,onMoveEnd:a},e[2]=o):o=e[2],o}"
     )
-    source = replace_once(source, stock, VIEWPORT_ZOOM_HINT + f"function {hook}(){{return hmbUseViewportMotion({marker})}}")
+    hint = VIEWPORT_ZOOM_HINT
+    if editor_1360:
+        stock = editor_patch_fragment(stock, {"X":"S", "Y":"x"})
+        hint = hint.replace("Y.use", "hmbReact136.use")
+    source = replace_once(source, stock, hint + f"function {hook}(){{return hmbUseViewportMotion({marker})}}")
     motion = f"ref:{root},onMoveStart:{begin},onMoveEnd:{end}"
     source = replace_once(source, "{" + motion + "}=" + hook + "()", "{" + motion + ",onMove:hmbViewportMove}=" + hook + "()")
     return replace_once(source, "{" + motion + ",className:", "{" + motion + ",onMove:hmbViewportMove,className:")
@@ -809,10 +832,20 @@ function hmb130ParkOutline(viewport, outline) {
                         "    pending = null;\n    hmb130ParkOutline(viewport, outline);")
 
 
-def integrate_hmb_alignment_guides(source: str, *, editor_1350: bool) -> str:
+_replace_editor_fragment = replace_once
+
+
+def integrate_hmb_alignment_guides(source: str, *, editor_1350: bool, editor_1360=False) -> str:
     """Avoid invalidating the entire graph when an alignment guide appears or disappears."""
     name, props, nodes = (("Kbe", "horizontal:ge,vertical:ve", "St") if editor_1350 else
                           ("_be", "horizontal:he,vertical:_e", "xt"))
+    if editor_1360:
+        name, props, nodes = "VLe", "horizontal:he,vertical:_e", "C"
+        def replace_once(text, old, new):
+            symbols = {"X":"S", "Z":"Y", "qbe":"HLe"}
+            return _replace_editor_fragment(text, editor_patch_fragment(old, symbols), editor_patch_fragment(new, symbols))
+    else:
+        replace_once = _replace_editor_fragment
     start = name + ",{" + props
     keep = nodes + '?.some(item=>item?.data?.metadata?.library==="HMB_GP_Production")'
     source = replace_once(source, start + "}", start + ",hmbKeep:" + keep + "}")
@@ -855,7 +888,7 @@ def integrate_hmb_alignment_guides(source: str, *, editor_1350: bool) -> str:
 
 
 def integrate_header_first_paint(components: str) -> str:
-    """Join the widget header before paint on Desktop 0.33 and 0.34."""
+    """Join the widget header before paint in the supported Desktops."""
     components = replace_once(components, "  doc.head.append(face, style);", """  doc.head.append(face, style);
   // Decode the embedded face before widgets start measuring labels.
   doc.fonts?.load?.('14px "HMB Hangul UI"')?.catch(() => {});""")
@@ -976,13 +1009,17 @@ def integrate_basket_reentry_0135(basket: str) -> str:
       }""")
 
 
-def integrate_file_dialog_history_0135(source: str) -> str:
+def integrate_file_dialog_history_0135(source: str, *, editor_1360=False) -> str:
     # run_workspace() removes its hmb-qa-<8 chars> directory on exit. The
     # stock browser remembers navigation before ListDirectory even responds.
     # Filter the history only, leaving explicit navigation and errors intact.
-    return replace_once(source,
+    def names(fragment):
+        if editor_1360:
+            return editor_patch_fragment(fragment, {"tin":"uSn", "nin":"dSn", "Ot":"Y4", "jh":"e3", "kn":"Z4"})
+        return fragment
+    return replace_once(source, names(
         "function tin(){return Ot.getJson(jh.fileSystemModalLastDirectory,kn,null)}"
-        "function nin(e){Ot.setJson(jh.fileSystemModalLastDirectory,e)}", r"""
+        "function nin(e){Ot.setJson(jh.fileSystemModalLastDirectory,e)}"), names(r"""
 function hmbTemporaryQaDirectory(path) {
     return typeof path === "string" && /(?:^|[\\/])(?:temp|tmp)[\\/]+hmb-qa-[a-z0-9_]{8}(?:[\\/]|$)/i.test(path);
 }
@@ -993,15 +1030,15 @@ function tin() {
 function nin(path) {
     if (!hmbTemporaryQaDirectory(path)) Ot.setJson(jh.fileSystemModalLastDirectory,path);
 }
-""")
+"""))
 
 
-def build_0133(source: str, components: str, basket: str, transport: str, *, editor_1350: bool = False) -> str:
+def build_0133(source: str, components: str, basket: str, transport: str, *, editor_1350: bool = False, editor_1360: bool = False) -> str:
     """Port the HMB surfaces to the separately verified Desktop 0.32 editor."""
     components = integrate_hmb_resize_outline(components)
     if editor_1350:
-        # Desktop 0.33 and 0.34 share this editor. Keep older profiles byte-identical.
-        source = integrate_file_dialog_history_0135(source)
+        # Desktop 0.34 and 0.35 use the same HMB features. Keep older profiles byte-identical.
+        source = integrate_file_dialog_history_0135(source, editor_1360=editor_1360)
         basket = integrate_basket_reentry_0135(basket)
         components = integrate_header_first_paint(components)
         components = replace_once(components, "HMBColorLUTLibrary:[1220,1160]", "HMBColorLUTLibrary:[1240,960]")
@@ -1021,13 +1058,35 @@ def build_0133(source: str, components: str, basket: str, transport: str, *, edi
         '      rule + "{min-width:var(--hmb-floor-w)!important}" +')
     def patch(old: str, new: str) -> None:
         nonlocal source
-        if editor_1350:
+        if editor_1360:
+            symbols = {"nt":"yb", "oO":"WS", "q$":"oG", "Y":"x", "Z":"Y", "H2":"Dxn", "V2":"Exn",
+                       "W7t":"r5n", "DKn":"bgr", "fHn":"Gdr", "X1t":"w0n"}
+            if "workflowReady:n," in old:
+                symbols.update({"Qt":"rn", "n":"r", "x":"C", "b":"S", "m":"h", "S":"w", "O":"A", "y":"b"})
+            if "getByType" in old:
+                symbols["C"] = "w"
+            def translate(fragment):
+                fragment = fragment.replace("activeTab:x", "activeTab:S")
+                fragment = fragment.replace("(e.sessionId)", "(e.sessionId,e.responseTopic??null)")
+                fragment = fragment.replace("(e.config.sessionId??null)", "(e.config.sessionId??null,null)")
+                return editor_patch_fragment(fragment, symbols)
+            old, new = translate(old), translate(new)
+        elif editor_1350:
             symbols = {"nt": "De", "AKn": "dXn", "oO": "KO", "q$": "_0", "he": "_e",
                        "H2": "ben", "V2": "yen", "W7t": "Xen", "DKn": "cXn", "fHn": "VGn", "X1t": "n2t"}
             old, new = editor_patch_fragment(old, symbols), editor_patch_fragment(new, symbols)
         source = replace_once(source, old, new)
 
-    if editor_1350:
+    if editor_1360:
+        # Editor 0.136 inlines the engine context. Preserve the new reply topic
+        # on the native session and intercept only calls to ListAllWorkflows.
+        source = replace_once(source, "pS=e=>yb.request(`ListAllWorkflowsRequest`,e?{fields:e}:{}),",
+            "hmb132ListWorkflows=e=>yb.request(`ListAllWorkflowsRequest`,e?{fields:e}:{}),")
+        transport = transport.replace("function c(fields)", "function pS(fields)")
+        transport = transport.replace("hmb132BindSession(sessionId)", "hmb132BindSession(sessionId, responseTopic)")
+        transport = transport.replace("De.setSessionId(sessionId)", "yb.setSessionId(sessionId, responseTopic)")
+        transport = editor_patch_fragment(transport, {"De":"yb","KO":"WS","We":"P4"})
+    elif editor_1350:
         patch("An as c,", "An as hmb132ListWorkflows,")
     else:
         patch("lr as _n,lt as vn", "lr as hmb132ListWorkflows,lt as vn")
@@ -1036,7 +1095,14 @@ def build_0133(source: str, components: str, basket: str, transport: str, *, edi
           "hmb132BindSession(e.config.sessionId??null),e.config")
     root = ("function AKn(){Y.useLayoutEffect(()=>oO.subscribe((next,previous)=>{"
             "if(next.workflowId!==previous.workflowId)hmbNativeStudioFlowEpoch+=1;}),[]);")
-    if editor_1350:
+    if editor_1360:
+        root = editor_patch_fragment(root, {"AKn":"Cgr", "oO":"WS", "Y":"x"})
+        components = re.sub(r"(?<![\w$])(Y|Z|KO|De|Gm)(?=\.)",
+            lambda m: {"Y":"hmbReact136", "Z":"hmbJsx136", "KO":"WS", "De":"yb", "Gm":"hd"}[m.group()], components)
+        components = components.replace("Uh(node)", "l3(node)")
+        source = replace_once(source, "function Cgr(){", "\n".join((
+            "const hmbReact136=x,hmbJsx136=Y;", continue_artwork(), basket, transport, components, root)))
+    elif editor_1350:
         root = editor_patch_fragment(root, {"AKn": "dXn", "oO": "KO"})
         source = replace_once(source, "function dXn(){", "\n".join((continue_artwork(), basket, transport, components, root)))
     else:
@@ -1049,7 +1115,7 @@ def build_0133(source: str, components: str, basket: str, transport: str, *, edi
     patch("measured:{width:300,height:48}}:e)))},t[2]=h,t[3]=m,t[4]=_",
           "measured:{width:300,height:48}}:e)))};if(!hmbSet.getByType(`remove`).length)return hmbApply(hmbSet);"
           "hmb130GuardRemovals(hmbSet.toArray(),r.current,changes=>hmbApply(new hmbSet.constructor(changes)))},t[2]=h,t[3]=m,t[4]=_")
-    source = integrate_header_0133(source, replace_once, editor_1350=editor_1350)
+    source = integrate_header_0133(source, replace_once, editor_1350=editor_1350, editor_1360=editor_1360)
     if editor_1350:
         # XYFlow computes aspect ratio from the actual size at drag start.
         # Apply the same geometry to the media outline and the final commit.
@@ -1096,8 +1162,8 @@ def build_0133(source: str, components: str, basket: str, transport: str, *, edi
           "S(current=>Array.from(new Map([...current,...graph.nodes].map(node=>[node.id,node])).values()));"
           "O(current=>Array.from(new Map([...current,...graph.connections].map(edge=>[edge.id,edge])).values()));"
           "await y();}}),(0,Z.jsx)(X1t,{isLoading:Qt||!n,workflowReady:n,")
-    source = integrate_hmb_alignment_guides(source, editor_1350=editor_1350)
-    return integrate_viewport_zoom_hint(source, editor_1350=editor_1350)
+    source = integrate_hmb_alignment_guides(source, editor_1350=editor_1350, editor_1360=editor_1360)
+    return integrate_viewport_zoom_hint(source, editor_1350=editor_1350, editor_1360=editor_1360)
 
 
 def verify_installed(editor: Path) -> Path:
@@ -1126,7 +1192,7 @@ if __name__ == "__main__":
     editor = args.editor_dir
     if editor is None:
         package = distribution("griptape-nodes-editor-dist")
-        if package.version not in ("0.130.0", "0.130.2", "0.130.3", "0.132.0", "0.133.0", "0.135.0"):
+        if package.version not in ("0.130.0", "0.130.2", "0.130.3", "0.132.0", "0.133.0", "0.135.0", "0.136.0"):
             parser.exit(1, f"Editor {package.version} needs a compatibility check before local rollout.\n")
         editor = package.locate_file("griptape_nodes_editor_dist/editor")
     try:

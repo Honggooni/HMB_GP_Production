@@ -179,6 +179,9 @@ async def exercise(engine, directory):
         assert "modal" not in editor_options
         assert editor_options["widget"] == "HMBImageBashWidget"
         assert editor_options["synced_parameters"] == [target.HEADER_PARAMETER]
+        header_options = node.get_parameter_by_name(target.HEADER_PARAMETER).ui_options
+        assert header_options["widget"] == editor_options["widget"]
+        assert not header_options.get("synced_parameters")
         # ParameterList.ui_options returns a copy. Verify the constructor used
         # its setter rather than mutating a discarded getter dictionary.
         images_options = node.get_parameter_by_name("input_images").ui_options

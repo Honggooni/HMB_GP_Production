@@ -17,21 +17,24 @@ const sha=file=>createHash('sha256').update(fs.readFileSync(file)).digest('hex')
 const stockHash=sha(stockPath);
 const profile={
   '547cd4cc14430531d96b865d2d45f1263f32b260f0108300acd0f6ed4cd4a1b4':{editor:'0132',sdks:['0.106.0']},
-  '0d0dd0eb02ca48cc097a401338fabd6f9308e97342c298aacae1d808593a012a':{editor:'0135',sdks:['0.109.0','0.110.0']},
+  '0d0dd0eb02ca48cc097a401338fabd6f9308e97342c298aacae1d808593a012a':{editor:'0135',sdks:['0.110.0']},
+  '4aea7c639833fbaa7ce14447ae9b94ac8ace6f585b59416a969332971f950ab3':{editor:'0136',sdks:['0.111.0']},
 }[stockHash];
 assert.ok(profile,'Rodong test requires a reviewed stock editor');
-if(profile.editor==='0135'){
+if(['0135','0136'].includes(profile.editor)){
+  const inline=profile.editor==='0136';
   // Exercise the patched history accessors with isolated storage. The iframe
   // below still runs the full unmodified candidate.
   const source=fs.readFileSync(overlayPath,'utf8');
   const start=source.indexOf('function hmbTemporaryQaDirectory(');
-  const end=source.indexOf('function rin({workspaceOnly:',start);
+  const end=source.indexOf(inline?'function fSn({workspaceOnly:':'function rin({workspaceOnly:',start);
   assert.ok(start>=0 && end>start,'Missing file dialog history adapter');
   const key='fileSystemModal_lastDirectory';
   const storage=new Map();
-  const {tin:read,nin:write}=runInNewContext(source.slice(start,end)+';({tin,nin})',{
-    Ot:{getJson:(k,_,fallback)=>storage.get(k)??fallback,setJson:(k,v)=>storage.set(k,v)},
-    jh:{fileSystemModalLastDirectory:key},kn:value=>typeof value==='string',
+  const accessors = inline ? ';({tin:uSn,nin:dSn})' : ';({tin,nin})';
+  const {tin:read,nin:write}=runInNewContext(source.slice(start,end)+accessors,{
+    [inline?'Y4':'Ot']:{getJson:(k,_,fallback)=>storage.get(k)??fallback,setJson:(k,v)=>storage.set(k,v)},
+    [inline?'e3':'jh']:{fileSystemModalLastDirectory:key},[inline?'Z4':'kn']:value=>typeof value==='string',
   });
   const work='P:/projects/series/pipelines/shot';
   for(const temp of ['C:\\Users\\fixture\\AppData\\Local\\Temp\\hmb-qa-06qb5slf',
