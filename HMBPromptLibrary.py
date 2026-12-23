@@ -10599,14 +10599,20 @@ def _public_user_description_data(
     return payload
 
 
+def _super_wings_prompt_shots(state: Dict[str, Any]) -> set[tuple[str, str]]:
+    """Use the same verified bindings as the Prompt widget's project field labels."""
+    if (not _image_asset_connection_enabled(state)
+            or state["image_asset"].get("project_id") != "superwings12" or state.get("manual_rebind", {}).get("required")):
+        return set()
+    return {(row["channel_uuid"], row["shot_uuid"]) for row in _verified_prompt_shot_catalog(state)}
+
+
 def _shot_analysis_field_sources(state: Dict[str, Any], fields: Dict[str, str]) -> dict:
     generated = state.get("analysis_generated_text")
-    if (not generated or not _image_asset_connection_enabled(state)
-            or state["image_asset"].get("project_id") != "superwings12" or state.get("manual_rebind", {}).get("required")):
+    if not generated:
         return {}
     shot = state["shot"]
-    if not any(row["channel_uuid"] == shot["channel_uuid"] and row["shot_uuid"] == shot["shot_uuid"]
-               for row in _verified_prompt_shot_catalog(state)):
+    if (shot["channel_uuid"], shot["shot_uuid"]) not in _super_wings_prompt_shots(state):
         return {}
     result = {}
     for key, suffix in generated.items():
@@ -11259,7 +11265,7 @@ class _PromptAuthoring:
             self.serialized, {"shot": normalized["shot"],
                 "multi_shot_enabled": normalized["multi_shot_enabled"],
                 "image_asset": {key: normalized["image_asset"].get(key)
-                    for key in ("shot_catalog", "shot_catalog_routing")}})
+                    for key in ("enabled", "project_id", "shot_catalog", "shot_catalog_routing")}})
         self.manual_rebind = (self.serialized, normalized.get("manual_rebind", {}).get("required") is True)
         self.revisions = (int(normalized.get(SOURCE_SYNC_REVISION_KEY) or 0),
                           int(normalized.get(UI_EDIT_REVISION_KEY) or 0))
@@ -13878,8 +13884,10 @@ class HMBPromptLibrary(DataNode):
         shots = [row for row in self._hmb_prompt_shot_subscriptions() if row.get("enabled")]
         if not shots:
             return {}
+        sw_shots = _super_wings_prompt_shots(self._hmb_prompt_selector_state())
         return {"channel_uuid": shots[0]["channel_uuid"], "shots": [
-            {"shot_uuid": row["shot_uuid"], "number": row["shot_number"], "name": row["shot_name"]}
+            {"shot_uuid": row["shot_uuid"], "number": row["shot_number"], "name": row["shot_name"],
+             **({"prompt_profile": "superwings12"} if (row["channel_uuid"], row["shot_uuid"]) in sw_shots else {})}
             for row in shots]}
 
     def _hmb_schedule_analysis_catalog_refresh(self) -> None:

@@ -13,7 +13,7 @@ from HMBPromptLibrary import (
     HMBPromptLibrary, WIDGET_PARAMETER_NAME, _build_data_only_prompt_package,
     _build_user_readable_prompt_package, _normalize_state,
     _normal_prompt_visual_rows, _public_job_data_contract,
-    _build_fx_timing_source_contract, _merge_analysis_generated_text,
+    _build_fx_timing_source_contract, _merge_analysis_generated_text, _PromptAuthoring,
 )
 
 
@@ -48,6 +48,26 @@ SOUND = {"tracks": [
 
 
 def main() -> None:
+    # Prompt owns only the display vocabulary. ImageAsset rows, unverified
+    # channels and suspended bindings cannot supply a different assignment.
+    shot = {"channel_uuid": CHANNEL, "shot_uuid": SHOT, "number": 1, "name": "One"}
+    authoring = _PromptAuthoring()
+    owner = SimpleNamespace(_hmb_node_deleted=False, _hmb_manual_rebind_pending=lambda: False,
+        _hmb_prompt_selector_state=lambda: authoring.selector[2],
+        _hmb_prompt_shot_subscriptions=lambda: [{"enabled": True, "channel_uuid": CHANNEL,
+            "shot_uuid": uid, "shot_number": i, "shot_name": f"Shot {i}"} for i, uid in enumerate((SHOT, OTHER), 1)])
+    for project, enabled, generation, profile in (
+            ("superwings12", True, 1, "superwings12"), ("superwings12", False, 1, "default"),
+            ("superwings12", True, 0, "default"), ("Katuri8", True, 1, "default"),
+            ("Dinoster5", True, 1, "default"), ("another", True, 1, "default")):
+        authoring.accept("", {"shot": shot, "multi_shot_enabled": True, "image_asset": {
+            "enabled": enabled, "project_id": project, "shot_catalog": [shot],
+            "shot_catalog_routing": {"channel_uuid": CHANNEL, "publisher_instance_uuid": OTHER,
+                                     "generation": generation, "metadata_sha256": "f"*64}}})
+        rows = HMBPromptLibrary._hmb_analysis_catalog(owner)["shots"]
+        assert [r.get("prompt_profile", "default") for r in rows] == [profile, "default"]
+    owner._hmb_manual_rebind_pending = lambda: True
+    assert not HMBPromptLibrary._hmb_analysis_catalog(owner)
     records = HMBPromptLibrary._hmb_project_analysis_sources(STATE, IMAGE_PATHS, VIDEO_PATHS, SOUND)
     assert [item["kind"] for item in records] == ["image", "image", "video", "audio"]
     assert records[2]["duration_seconds"] == 7.5
@@ -144,6 +164,16 @@ def main() -> None:
     document["text"]["VIDEO_VFX"] += " edited"
     assert not _merge_analysis_generated_text(document, {"VIDEO_VFX": "Next"})
     assert document["text"]["VIDEO_VFX"] == "Artist's note\n\nReplacement edited"
+
+    # An explicit resend relocates only the previous generated camera note.
+    document = _normalize_state({"text": {"VIDEO_VFX": "Handmade FX", "SCENE_CONTEXT": "Keep this",
+                                          "PRESERVED_TEXT": "  [Dialogue] Verbatim!  "}})
+    assert _merge_analysis_generated_text(document, {"VIDEO_VFX": "Camera\nSpark"})
+    assert _merge_analysis_generated_text(document, {"SCENE_CONTEXT": "Camera", "VIDEO_VFX": "Spark",
+                                                       "PRESERVED_TEXT": ""})
+    assert document["text"]["VIDEO_VFX"] == "Handmade FX\n\nSpark"
+    assert document["text"]["SCENE_CONTEXT"] == "Keep this\n\nCamera"
+    assert document["text"]["PRESERVED_TEXT"] == "  [Dialogue] Verbatim!  "
 
     restore_calls = []
     node._restore_accepted_widget_state = lambda: restore_calls.append(True)

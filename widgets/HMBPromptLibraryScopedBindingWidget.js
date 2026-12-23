@@ -307,7 +307,7 @@ const VIDEO_TAXONOMY_WIRE_MAP = Object.freeze({
 
 const TEXT_FIELDS = [
   ["PROJECT_STYLE_LOOK", "PROJECT / SEQUENCE VISUAL DIRECTION", "project-wide render language, quality bar, style and look continuity only; do not redefine subject identity or shot facts here", "image"],
-  ["SCENE_CONTEXT", "SHOT SCENE / NARRATIVE FACTS", "place, time, weather, event, relationships, and what is physically or narratively happening; put look, performance, camera, and effects in their own fields", "image"],
+  ["SCENE_CONTEXT", "SHOT SCENE / NARRATIVE FACTS", "place, time, weather, events, relationships, physical action, framing, camera movement and cut timing. Use the dedicated fields for look, performance and visual effects.", "image"],
   ["EMOTION_INTENT", "TARGETED PERFORMANCE / EMOTION", "name the target, then describe emotion, performance tone, tension, relationship subtext, and narrative intent; this does not activate lip-sync, camera, or VFX", "image"],
   ["VIDEO_VFX", "VIDEO ACTION / LIP-SYNC / VFX", "", "video"],
   ["PRESERVED_TEXT", "EXACT LITERALS (TEXT ONLY)", "one exact item per line: [Proper Noun], [Dialogue], [Lip-sync Transcript], [Lyrics], [Chant], or [On-screen Text]. This preserves spelling and punctuation; it does not activate a media operation. Existing [Lip-sync Speech] entries remain compatible and unchanged", "image"],
@@ -579,7 +579,7 @@ const HMB_OPTION_KO = {
 
 const HMB_TEXT_KO = {
   PROJECT_STYLE_LOOK: ["프로젝트 / 시퀀스 시각 방향", "프로젝트 공통 렌더 언어, 품질 기준, 스타일과 룩 연속성만 입력합니다. 대상 정체성이나 개별 장면 사실을 여기서 재정의하지 마세요."],
-  SCENE_CONTEXT: ["샷 장면 / 서사 사실", "장소, 시간대, 날씨, 사건, 관계와 실제로 무엇이 일어나는지 입력합니다. 룩·연기·카메라·효과는 각 전용 항목에 입력하세요."],
+  SCENE_CONTEXT: ["샷 장면 / 서사 사실", "장소, 시간대, 날씨, 사건, 관계와 실제 동작, 구도, 카메라 움직임, 컷 타이밍을 입력합니다. 룩·연기·시각 효과는 각 전용 항목에 입력하세요."],
   EMOTION_INTENT: ["대상 연기 / 감정", "대상을 명시한 뒤 감정, 연기 톤, 긴장, 관계의 서브텍스트와 서사 의도를 입력합니다. 립싱크·카메라·VFX를 자동 실행하지 않습니다."],
   VIDEO_VFX: ["영상 작업 / 립싱크 / VFX", ""],
   PRESERVED_TEXT: ["정확히 보존할 문자열 (텍스트 전용)", "한 줄에 하나씩 [Proper Noun], [Dialogue], [Lip-sync Transcript], [Lyrics], [Chant], [On-screen Text] 뒤에 정확한 원문을 입력합니다. 철자와 문장부호만 보존하며 미디어 작업을 자동 실행하지 않습니다. 기존 [Lip-sync Speech]도 변경 없이 호환됩니다."],

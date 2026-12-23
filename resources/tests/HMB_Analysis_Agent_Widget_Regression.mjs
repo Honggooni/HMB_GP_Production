@@ -15,9 +15,10 @@ try {
   playwright = require(path.join(os.homedir(), ".cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright"));
 }
 const executablePath = process.env.HMB_COLOR_LUT_TEST_BROWSER || "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe";
-const source = fs.readFileSync(process.env.HMB_TEST_LIBRARY
-  ? path.join(process.env.HMB_TEST_LIBRARY,"widgets","HMBAnalysisAgentWidget.js")
-  : new URL("../../widgets/HMBAnalysisAgentWidget.js", import.meta.url));
+const widgetSource = name => fs.readFileSync(process.env.HMB_TEST_LIBRARY
+  ? path.join(process.env.HMB_TEST_LIBRARY, "widgets", name)
+  : new URL(`../../widgets/${name}`, import.meta.url), "utf8");
+const source = widgetSource("HMBAnalysisAgentWidget.js");
 const state = {
   revision: 3, channel_uuid: "channel", shot_uuid: "shot-1",
   result_text: "Generated observation",
@@ -423,6 +424,7 @@ async function assertExplicitSend(page) {
     await send.click();
     const repeat=(await commands()).at(-1);
     assert.equal(repeat.action,"send");
+    assert.ok(!("prompt_profile" in repeat));
     assert.ok(!("result_text" in repeat || "text" in repeat || "confirmed_paid" in repeat));
     await update({ack:repeat.id});
     assert.equal((await commands()).length,previous+3);
@@ -435,6 +437,92 @@ async function assertExplicitSend(page) {
     assert.ok(!("result_text" in fresh || "text" in fresh));
     await update({ack:fresh.id});
   }
+}
+
+async function assertPromptProfiles(page) {
+  // Compare the rendered Prompt fields, including the separate VFX section,
+  // instead of keeping another copy of the labels and help text in this test.
+  const catalogs = await page.evaluate(async source => {
+    const url = URL.createObjectURL(new Blob([source, "\nexport {render};"], {type: "text/javascript"}));
+    try {
+      const prompt = await import(url);
+      const channel = "11111111-1111-4111-8111-111111111111";
+      const shot = {channel_uuid: channel, shot_uuid: "22222222-2222-4222-8222-222222222222", number: 1, name: "Test"};
+      return ["default", "superwings12"].map(project_id => {
+        const value = prompt.normalizeState({shot, multi_shot_enabled: true,
+          image_asset: {enabled: true, project_id, shot_catalog: [shot], shot_catalog_routing: {
+            channel_uuid: channel, publisher_instance_uuid: channel, generation: 1, metadata_sha256: "a".repeat(64),
+          }}});
+        const template = document.createElement("template");
+        template.innerHTML = prompt.render(value, false);
+        return [...template.content.querySelectorAll("textarea[data-text-key]")].map(editor => ({
+          key: editor.dataset.textKey, name: editor.getAttribute("aria-label"), help: editor.placeholder, limit: editor.maxLength,
+        }));
+      });
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  }, widgetSource("HMBPromptLibraryScopedBindingWidget.js"));
+  const [ordinary, superWings] = catalogs;
+  assert.equal(ordinary.length, 5);
+  assert.deepEqual(superWings.map(row => row.key), ordinary.map(row => row.key));
+  assert.notDeepEqual(superWings, ordinary, "The verified Super Wings fixture must engage project-specific Prompt help");
+  const update = patch => page.evaluate(patch => {
+    window.state = {...window.state, ...patch, revision: window.state.revision + 1};
+    window.controller.update(window.props());
+  }, patch);
+  const fixture = (prompt_profile, fields) => ({
+    ...state.slot, prompt_profile, category_fields: {camera: "SCENE_CONTEXT", effect_shape: "VIDEO_VFX"},
+    result: {...state.slot.result, cache_key: "f".repeat(64)},
+    fields: Object.fromEntries(fields.map(({key}) => [key, prompt_profile + " " + key])),
+  });
+  const ordinarySlot = fixture("default", ordinary);
+  const swSlot = fixture("superwings12", superWings);
+  const tabs = page.locator(".ha-field-tabs [data-field-tab]");
+  const send = page.locator("[data-action=send]");
+  const verify = async (catalog, slot) => {
+    assert.deepEqual(await tabs.allTextContents(), catalog.map(item => item.name));
+    for (const {key, name, help, limit} of catalog) {
+      const tab = page.getByRole("tab", {name, exact: true});
+      await tab.click();
+      assert.equal(await tab.getAttribute("data-field-tab"), key);
+      assert.equal(await tab.getAttribute("title"), help || name);
+      assert.equal(await page.locator(".ha-field-editor b").textContent(), name);
+      const editor = page.getByRole("textbox", {name, exact: true});
+      assert.equal(await editor.getAttribute("placeholder"), help);
+      assert.equal(await editor.getAttribute("aria-description"), help);
+      assert.equal(await editor.getAttribute("maxlength"), String(limit));
+      assert.equal(await editor.inputValue(), slot.fields[key]);
+    }
+    for (const [key, field] of Object.entries(slot.category_fields)) {
+      const hint = "Prompt → " + catalog.find(item => item.key === field).name;
+      const category = page.locator(`[data-category="${key}"]`);
+      assert.ok((await category.getAttribute("aria-description")).startsWith(hint));
+      assert.ok((await category.locator("..").getAttribute("title")).startsWith(hint));
+    }
+  };
+  await update({...state, role:"before", slot:ordinarySlot,
+    display_pages:{"shot-2":{slot:swSlot, source:state.source, categories:state.categories}}});
+  await verify(ordinary, ordinarySlot);
+  await page.locator('[data-shot="shot-2"]').click();
+  const selection = await page.evaluate(() => window.commands.at(-1));
+  assert.equal(selection.action, "select_shot");
+  assert.deepEqual(await tabs.allTextContents(), superWings.map(item => item.name), "Cached Shot uses its own field profile");
+  assert.ok(await send.isDisabled());
+  await update({ack:selection.id, shot_uuid:"shot-2", slot:swSlot});
+  await verify(superWings, swSlot);
+  await send.click();
+  const command = await page.evaluate(() => window.commands.at(-1));
+  assert.equal(command.action, "send");
+  assert.ok(!("prompt_profile" in command), "Project-specific display wording never changes the delivery contract");
+  assert.equal(command.shot_uuid, "shot-2");
+  await update({ack:command.id});
+  await send.hover();
+  await page.mouse.down();
+  await update({slot:ordinarySlot});
+  await page.mouse.up();
+  assert.equal(await page.evaluate(() => window.commands.at(-1).id), command.id, "A profile change cancels a press in progress");
+  assert.deepEqual(await tabs.allTextContents(), ordinary.map(item => item.name));
 }
 
 let browser;
@@ -912,13 +1000,14 @@ try {
   assert.equal(await page.locator("[data-interval-track]").isVisible(), true);
   assert.equal(await page.locator("[data-hmb-native-actions]").evaluate(node => node === window.nativeActions), true,
     "Changing role retains the native actions portal");
-  assert.deepEqual(await page.locator(".ha-field-tabs [data-field-tab]").allTextContents(),
-    ["시각 방향", "장면 사실", "연기·감정", "정확 문자열", "VFX"]);
   for (const width of [800, 606, 430, 300]) {
     await page.locator("#widget").evaluate((element, width) => { element.style.width = `${width}px`; }, width);
     const matchingBoxes = await page.locator(".ha-field-tabs [data-field-tab]").evaluateAll(tabs => {
       const boxes = tabs.map(tab => tab.getBoundingClientRect());
-      return boxes.every(box => ["width", "height", "top"].every(edge => Math.abs(box[edge] - boxes[0][edge]) <= 1));
+      const content = tabs[0].closest(".ha-content");
+      return tabs.length === 5 && content.scrollWidth <= content.clientWidth + 1 &&
+        tabs.every(tab => tab.scrollWidth <= tab.clientWidth + 1 && tab.scrollHeight <= tab.clientHeight + 1) &&
+        boxes.every(box => ["width", "height", "top"].every(edge => Math.abs(box[edge] - boxes[0][edge]) <= 1));
     });
     assert.equal(matchingBoxes, true, `Five result tabs keep equal boxes in one row at ${width}px`);
   }
@@ -927,7 +1016,7 @@ try {
   const promptEditor = page.locator("[data-field-text]");
   assert.equal(await promptEditor.inputValue(), "Generated look");
   await promptEditor.fill("Reviewed look");
-  await page.getByRole("tab", {name: "정확 문자열"}).click();
+  await page.getByRole("tab", {name: "정확히 보존할 문자열 (텍스트 전용)", exact: true}).click();
   const saveField = await page.evaluate(() => window.commands.at(-1));
   assert.equal(saveField.action, "set_field");
   assert.equal(saveField.field, "PROJECT_STYLE_LOOK");
@@ -954,8 +1043,9 @@ try {
     "Prompt keeps the frame header when a source is unavailable");
   assert.equal(await page.locator("[data-action=toggle-range]").isDisabled(), true);
   await assertExplicitSend(page);
+  await assertPromptProfiles(page);
   assert.deepEqual(errors, []);
-  console.log("Analysis Agent widget: full-video default, saved frame ranges, role-specific run buttons, audio timeline, stable shell, saved Prompt fields and explicit sends PASS");
+  console.log("Analysis Agent widget: full-video default, saved frame ranges, role-specific run buttons, audio timeline, stable shell, saved fields, Prompt profile parity and explicit sends PASS");
 } finally {
   await browser?.close();
   await new Promise(resolve => server.close(resolve));

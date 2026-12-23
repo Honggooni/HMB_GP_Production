@@ -41,13 +41,15 @@ _KINDS = ("image", "video", "audio")
 _ROLE_LOCK = threading.RLock()
 _FIELD_LIMITS = {"PROJECT_STYLE_LOOK": 6000, "SCENE_CONTEXT": 6000,
                  "EMOTION_INTENT": 6000, "PRESERVED_TEXT": 6000, "VIDEO_VFX": 20000}
+# One routing table for all projects. The Prompt's display labels may vary,
+# but a camera cut or an audible effect never requests a visual effect.
 _CATEGORY_FIELDS = {
-    "composition": "VIDEO_VFX", "lighting_reference": "PROJECT_STYLE_LOOK",
+    "composition": "SCENE_CONTEXT", "lighting_reference": "PROJECT_STYLE_LOOK",
     "color_look": "PROJECT_STYLE_LOOK", "character_pose": "EMOTION_INTENT",
-    "appearance": "SCENE_CONTEXT", "camera": "VIDEO_VFX", "motion": "SCENE_CONTEXT",
-    "cut_timing": "VIDEO_VFX", "effect_shape": "VIDEO_VFX", "effect_timing": "VIDEO_VFX",
+    "appearance": "SCENE_CONTEXT", "camera": "SCENE_CONTEXT", "motion": "SCENE_CONTEXT",
+    "cut_timing": "SCENE_CONTEXT", "effect_shape": "VIDEO_VFX", "effect_timing": "VIDEO_VFX",
     "audio_content": "SCENE_CONTEXT", "audio_delivery": "EMOTION_INTENT",
-    "audio_rhythm": "VIDEO_VFX", "audio_effects": "VIDEO_VFX", "audio_timing": "VIDEO_VFX",
+    "audio_rhythm": "SCENE_CONTEXT", "audio_effects": "SCENE_CONTEXT", "audio_timing": "SCENE_CONTEXT",
 }
 _CATEGORY_LABELS = {
     "camera": "카메라", "motion": "동작", "cut_timing": "컷 타이밍",
@@ -185,12 +187,17 @@ _DELIVERY_FIELDS = ("source_id", "stamp", "result", "categories", "edited_result
 
 
 def _delivery_snapshot(slot: dict, role: str) -> dict:
-    return {"role": role, **{name: copy.deepcopy(slot[name]) for name in _DELIVERY_FIELDS}}
+    snapshot = {"role": role, **{name: copy.deepcopy(slot[name]) for name in _DELIVERY_FIELDS}}
+    if role == "before":
+        snapshot["prompt_fields_sha256"] = analysis_payload_sha256(_prompt_result_fields(slot))
+    return snapshot
 
 
 def _preview_sent(slot: dict, role: str) -> bool:
     sent = slot.get("delivered", {})
-    return bool(sent) and sent.get("role") == role and all(sent[name] == slot[name] for name in _DELIVERY_FIELDS)
+    if not sent or sent.get("role") != role or any(sent[name] != slot[name] for name in _DELIVERY_FIELDS):
+        return False
+    return role != "before" or sent.get("prompt_fields_sha256") == analysis_payload_sha256(_prompt_result_fields(slot))
 
 
 def _selected_result_items(slot: dict) -> list[dict]:
@@ -228,6 +235,22 @@ def _format_result_item(row: dict, *, include_interpretation: bool = True) -> st
     return f"{_CATEGORY_LABELS[row['category']]}{timing} · {text}" if text else ""
 
 
+def _bounded_prompt_lines(lines: list[str], limit: int) -> str:
+    # Keep later observations (including cuts) visible even when a single
+    # category alone could consume the entire field. Never shorten user edits.
+    text = "\n".join(lines)
+    if len(text) <= limit:
+        return text
+    remaining = limit - (len(lines) - 1)
+    result = lines.copy()
+    for index, i in enumerate(sorted(range(len(lines)), key=lambda i: len(lines[i]))):
+        budget = remaining // (len(lines) - index)
+        if len(lines[i]) > budget:
+            result[i] = lines[i][:budget - 1] + "…"
+        remaining -= len(result[i])
+    return "\n".join(result)
+
+
 def _prompt_result_fields(slot: dict) -> dict[str, str]:
     grouped = {field: [] for field in _FIELD_LIMITS}
     for row in _selected_result_items(slot):
@@ -239,7 +262,7 @@ def _prompt_result_fields(slot: dict) -> dict[str, str]:
         if line:
             grouped[field].append(" ".join(line.splitlines()))
     overrides = slot.get("field_overrides", {})
-    return {field: overrides.get(field, "\n".join(grouped[field])[:limit])
+    return {field: overrides[field] if field in overrides else _bounded_prompt_lines(grouped[field], limit)
             for field, limit in _FIELD_LIMITS.items()}
 
 
@@ -324,6 +347,9 @@ def _normalize_slot(value: Any) -> dict:
         clean = _normalize_slot({**slot, **{k: sent[k] for k in _DELIVERY_FIELDS}, "delivered": {}})
         if clean["result"]:
             slot["delivered"] = _delivery_snapshot(clean, sent["role"])
+            if sent["role"] == "before":
+                # Restoring a save never counts as sending the new field layout.
+                slot["delivered"]["prompt_fields_sha256"] = _text(sent.get("prompt_fields_sha256"), 64)
     role = slot["delivered"].get("role")
     slot.update(send_agent=role=="after", send_original=original, prompt_applied=role=="before",
         original_stamp=list(original_stamp) if original else [], applied=original or role=="after")
@@ -346,7 +372,8 @@ def _normalize_catalog(value: Any) -> dict:
             continue
         numbers.add(number)
         shots.add(shot)
-        rows.append({"number": number, "shot_uuid": shot, "name": _text(item.get("name"), 128) or f"샷 {number}"})
+        rows.append({"number": number, "shot_uuid": shot, "name": _text(item.get("name"), 128) or f"샷 {number}",
+                     **({"prompt_profile": "superwings12"} if item.get("prompt_profile") == "superwings12" else {})})
     return {"channel_uuid": channel, "shots": sorted(rows, key=lambda row: row["number"])} if rows else {}
 
 
@@ -633,7 +660,14 @@ class HMBAnalysisAgent(DataNode):
         ) == 1]
         if image_catalog and (not preserve_results or not channel or channel == image_catalog["channel_uuid"]):
             channel = image_catalog["channel_uuid"]
-            rows = image_catalog["shots"]
+            # The ImageAsset supplies row order, not the connected Prompt's labels.
+            rows = [dict(row) for row in image_catalog["shots"]]
+            for row in rows:
+                row.pop("prompt_profile", None)
+                matches = [p for _, catalog in catalogs if catalog["channel_uuid"] == channel
+                           for p in catalog["shots"] if p["shot_uuid"] == row["shot_uuid"]]
+                if len(matches) == 1 and "prompt_profile" in matches[0]:
+                    row["prompt_profile"] = matches[0]["prompt_profile"]
         rows.sort(key=lambda row: row["number"])
         owner = None
         if rows:
@@ -831,6 +865,18 @@ class HMBAnalysisAgent(DataNode):
         owner = receipt[2]()
         return owner is not None and receipt[1] == owner._hmb_analysis_fields_sha256(channel, shot)
 
+    @staticmethod
+    def _public_slot(slot: dict, role: str, profile: str) -> dict:
+        view = {k: copy.deepcopy(v) for k, v in slot.items()
+                if k not in ("path", "source_role", "source_binding", "stamp", "original_stamp", "edited_result",
+                             "edited_categories", "field_overrides", "prompt_applied", "delivered")}
+        view["sent"] = _preview_sent(slot, role)
+        if role == "before":
+            view["prompt_profile"] = profile
+            view["fields"] = _prompt_result_fields(slot)
+            view["category_fields"] = {k: _CATEGORY_FIELDS[k] for k in ANALYSIS_CATEGORIES.get(slot["kind"], ())}
+        return view
+
     def _publish(self) -> None:
         role, available_roles, role_conflict = self._role_options()
         with self._lock:
@@ -839,12 +885,8 @@ class HMBAnalysisAgent(DataNode):
             channel, shot = self._active
             key = _scope(channel, shot)
             slot = self._slots.get(key, _default_slot())
-            public = {k: copy.deepcopy(v) for k, v in slot.items()
-                      if k not in ("path", "source_role", "source_binding", "stamp", "original_stamp", "edited_result",
-                                   "edited_categories", "field_overrides", "prompt_applied", "delivered")}
-            public["sent"] = _preview_sent(slot, role)
-            if role == "before":
-                public["fields"] = _prompt_result_fields(slot)
+            profiles = {r["shot_uuid"]: r.get("prompt_profile", "default") for r in self._catalog.get("shots", [])}
+            public = self._public_slot(slot, role, profiles.get(shot, "default"))
             source = copy.deepcopy(self._selected_source) if self._sources_key == self._active else {}
             legacy_frames = source.pop("legacy_frame_ranges", [])
             if slot["kind"] == "video" and not public["frame_ranges"]:
@@ -886,12 +928,7 @@ class HMBAnalysisAgent(DataNode):
                 identity = (channel, row_id, role)
                 live_keys.add(identity)
                 saved = self._slots.get(_scope(channel, row_id), _default_slot())
-                shown = {k: copy.deepcopy(v) for k, v in saved.items()
-                    if k not in ("path", "source_role", "source_binding", "stamp", "original_stamp", "edited_result",
-                                 "edited_categories", "field_overrides", "prompt_applied", "delivered")}
-                shown["sent"] = _preview_sent(saved, role)
-                if role == "before":
-                    shown["fields"] = _prompt_result_fields(saved)
+                shown = self._public_slot(saved, role, profiles[row_id])
                 page = copy.deepcopy(cached.get(identity, {}))
                 if page.get("slot", {}).get("source_id") != shown["source_id"]:
                     page = {}

@@ -346,6 +346,45 @@ class AnalysisNodeRegression(unittest.TestCase):
                 self.command("analyze", confirmed_paid=True)
             start.assert_not_called()
 
+    def test_prompt_classification_is_shared_by_all_projects_and_display_pages(self):
+        expected = {
+            "PROJECT_STYLE_LOOK": {"lighting_reference", "color_look"},
+            "SCENE_CONTEXT": {"composition", "appearance", "camera", "motion", "cut_timing",
+                              "audio_content", "audio_effects", "audio_rhythm", "audio_timing"},
+            "EMOTION_INTENT": {"character_pose", "audio_delivery"},
+            "PRESERVED_TEXT": set(),
+            "VIDEO_VFX": {"effect_shape", "effect_timing"},
+        }
+        self.assertEqual(set().union(*expected.values()), set().union(*analysis.ANALYSIS_CATEGORIES.values()))
+        for kind, keys in analysis.ANALYSIS_CATEGORIES.items():
+            slot = {**analysis._default_slot(), "kind": kind, "result": {"observations": {
+                k: [{"observation": f"<{k}>", "interpretation": f"guess-{k}"}] for k in keys}}}
+            for profile in ("default", "superwings12", "Katuri8", "Dinoster5", "other"):
+                page = self.node._public_slot(slot, "before", profile)
+                self.assertEqual(page["fields"], analysis._prompt_result_fields(slot))
+                for field, assigned in expected.items():
+                    self.assertEqual({k for k in keys if f"<{k}>" in page["fields"][field]}, assigned & set(keys))
+                    self.assertEqual({k for k, v in page["category_fields"].items() if v == field}, assigned & set(keys))
+                self.assertEqual(page["fields"]["PRESERVED_TEXT"], "")
+                self.assertNotIn("guess-", page["fields"]["SCENE_CONTEXT"])
+                self.assertNotIn("fields", self.node._public_slot(slot, "after", profile))
+            slot["categories"] = [keys[0]]
+            slot["field_overrides"] = {"PRESERVED_TEXT": "  [Dialogue] Keep this!  "}
+            fields = analysis._prompt_result_fields(slot)
+            self.assertEqual(fields["PRESERVED_TEXT"], "  [Dialogue] Keep this!  ")
+            self.assertFalse(any(f"<{k}>" in str(fields) for k in keys[1:]))
+
+    def test_long_camera_notes_keep_motion_and_last_cut_in_scene(self):
+        slot = {**analysis._default_slot(), "kind": "video", "result": {"observations": {
+            key: [{"observation": f"{key}-{i} " + "x" * 450, "interpretation": "", "start_frame": i}
+                  for i in range(12)] for key in ("camera", "motion", "cut_timing")}}}
+        fields = analysis._prompt_result_fields(slot)
+        self.assertLessEqual(len(fields["SCENE_CONTEXT"]), 6000)
+        self.assertIn("camera-0 ", fields["SCENE_CONTEXT"])
+        self.assertIn("motion-11 ", fields["SCENE_CONTEXT"])
+        self.assertIn("cut_timing-11 ", fields["SCENE_CONTEXT"])
+        self.assertEqual(fields["VIDEO_VFX"], "")
+
     def test_before_cached_analysis_and_field_edits_require_send_and_keep_after_delivery(self):
         self.assertTrue(self.pick())
         self.set_fixture_result()
@@ -366,9 +405,14 @@ class AnalysisNodeRegression(unittest.TestCase):
         self.send(before)
         channel, shot, fields = self.prompt._hmb_apply_analysis_fields.call_args.args
         self.assertEqual((channel, shot), ("channel", "shot-1"))
-        self.assertIn("Fixture camera", fields["VIDEO_VFX"])
+        self.assertIn("Fixture camera", fields["SCENE_CONTEXT"])
+        self.assertNotIn("Fixture camera", fields["VIDEO_VFX"])
         self.assertIn("Fixture effect", fields["VIDEO_VFX"])
         self.assertEqual(fields["PRESERVED_TEXT"], "")
+        restored = analysis._normalize_slot(before._slots[key])
+        self.assertTrue(analysis._preview_sent(restored, "before"))
+        restored["delivered"].pop("prompt_fields_sha256")
+        self.assertFalse(analysis._preview_sent(analysis._normalize_slot(restored), "before"))
         self.assertTrue(before._slots[key]["prompt_applied"])
         self.assertFalse(before._hmb_analysis_shot_received("before", channel, shot))
         self.prompt._hmb_analysis_fields_sha256 = mock.Mock(
@@ -814,7 +858,7 @@ class AnalysisNodeRegression(unittest.TestCase):
                     await prepare(True)
                 self.send()
                 self.assertEqual(self.context("agent")["items"][0]["observation"], "refreshed after")
-                self.assertIn("refreshed before", self.prompt._hmb_apply_analysis_fields.call_args.args[2]["VIDEO_VFX"])
+                self.assertIn("refreshed before", self.prompt._hmb_apply_analysis_fields.call_args.args[2]["SCENE_CONTEXT"])
                 await prepare(True)
                 self.assertEqual(calls, ["before", "after"])
                 self.prompt._hmb_apply_analysis_fields.assert_called_once()
@@ -868,7 +912,7 @@ class AnalysisNodeRegression(unittest.TestCase):
                     self.assertFalse(preview["analysis_pending"])
         asyncio.run(run())
         self.assertEqual(calls, ["before", "after"])
-        self.assertIn("new before", self.prompt._hmb_apply_analysis_fields.call_args.args[2]["VIDEO_VFX"])
+        self.assertIn("new before", self.prompt._hmb_apply_analysis_fields.call_args.args[2]["SCENE_CONTEXT"])
         self.assertEqual(self.context("agent")["items"][0]["observation"], "new after")
 
     def test_image_analysis_requires_a_registered_server_original(self):

@@ -14,14 +14,22 @@ const categoryLabels = {
   audio_content: "대사·발음", audio_delivery: "말투·감정", audio_rhythm: "리듬·강약",
   audio_effects: "효과음·환경음", audio_timing: "시작·종료 타이밍",
 };
-const promptFields = Object.freeze({
-  PROJECT_STYLE_LOOK: ["시각 방향", "프로젝트 / 시퀀스 시각 방향"],
-  SCENE_CONTEXT: ["장면 사실", "샷 장면 / 서사 사실"],
-  EMOTION_INTENT: ["연기·감정", "대상 연기 / 감정"],
-  PRESERVED_TEXT: ["정확 문자열", "정확히 보존할 문자열"],
-  VIDEO_VFX: ["VFX", "영상 작업 / 립싱크 / VFX"],
+// Match Prompt's four text fields followed by its separate VFX section.
+const defaultPromptFields = Object.freeze({
+  PROJECT_STYLE_LOOK: ["프로젝트 / 시퀀스 시각 방향", "프로젝트 공통 렌더 언어, 품질 기준, 스타일과 룩 연속성만 입력합니다. 대상 정체성이나 개별 장면 사실을 여기서 재정의하지 마세요."],
+  SCENE_CONTEXT: ["샷 장면 / 서사 사실", "장소, 시간대, 날씨, 사건, 관계와 실제 동작, 구도, 카메라 움직임, 컷 타이밍을 입력합니다. 룩·연기·시각 효과는 각 전용 항목에 입력하세요."],
+  EMOTION_INTENT: ["대상 연기 / 감정", "대상을 명시한 뒤 감정, 연기 톤, 긴장, 관계의 서브텍스트와 서사 의도를 입력합니다. 립싱크·카메라·VFX를 자동 실행하지 않습니다."],
+  PRESERVED_TEXT: ["정확히 보존할 문자열 (텍스트 전용)", "한 줄에 하나씩 [Proper Noun], [Dialogue], [Lip-sync Transcript], [Lyrics], [Chant], [On-screen Text] 뒤에 정확한 원문을 입력합니다. 철자와 문장부호만 보존하며 미디어 작업을 자동 실행하지 않습니다. 기존 [Lip-sync Speech]도 변경 없이 호환됩니다."],
+  VIDEO_VFX: ["영상 작업 / 립싱크 / VFX", ""],
 });
-const firstPromptField = Object.keys(promptFields)[0];
+const superWingsPromptFields = Object.freeze({
+  PROJECT_STYLE_LOOK: ["컬러 룩", "지정 시트의 색과 원본 장면의 조명을 따릅니다. 바꿀 색이나 조명이 있으면 입력하세요."],
+  SCENE_CONTEXT: ["장면 연출", "원본의 카메라와 장면 진행을 따릅니다. 바꿀 구도나 동작이 있으면 입력하세요."],
+  EMOTION_INTENT: ["캐릭터 연기·감정", "원본의 연기와 감정을 따릅니다. 새 감정이 필요하면 대상과 변화를 입력하세요."],
+  PRESERVED_TEXT: ["대사·보존 문구", "원문 대사와 화면 글자를 보존합니다. 생성 참고 대사 음원은 체크 없이도 지정한 화자·구간에 립싱크합니다. 입력한 대사는 전사로 사용해 단어·발음만 보정합니다. 원음의 화자·타이밍·쉼을 살려 같은 대사는 한 번만 들립니다. 무발화 지시는 해당 화자·구간에만 적용합니다. 믹스 전용 음원·음악·효과음은 입동작에서 제외합니다."],
+  VIDEO_VFX: ["VFX", "비워 두면 원본과 다른 칸·참조에서 지정한 시각 효과를 따릅니다. 새 효과는 직접 지정하세요. 효과음은 사운드 구간에서 설정합니다."],
+});
+const firstPromptField = Object.keys(defaultPromptFields)[0];
 const roleLabels = {before:"Prompt", after:"Agent"};
 const sendLabels = {before:"Fromft 보내기", after:"Agent 보내기"};
 
@@ -312,8 +320,9 @@ const style = `
   .hmb-analysis .ha-result small { color: #a9c8e7; }
   .hmb-analysis .ha-result-text { flex: 1 1 auto; min-height: 104px; height: 100%; max-height: none; resize: vertical; white-space: pre-wrap; }
   .hmb-analysis .ha-result-help { display: block; margin: 4px 0; color: var(--muted); }
-  .hmb-analysis .ha-field-tabs { margin: 3px 0 6px; }
-  .hmb-analysis .ha-field-tabs button { min-height: 28px; white-space: nowrap; }
+  .hmb-analysis .ha-field-tabs { margin: 3px 0 6px; flex: none; }
+  .hmb-analysis .ha-field-tabs button[data-field-tab] { min-height: 28px; white-space: normal; padding: 4px 3px;
+    word-break: keep-all; overflow-wrap: anywhere; line-height: 1.3; }
   .hmb-analysis .ha-field-tabs [aria-selected=true] { background: #53376a; border-color: #a581bb; color: #f4dbff; }
   .hmb-analysis .ha-field-editor { display: flex; flex: 1 1 auto; flex-direction: column; gap: 5px; }
   .hmb-analysis .ha-field-editor textarea { flex: 1 1 auto; min-height: 104px; }
@@ -415,11 +424,14 @@ function render(state, view, locked, pending, notice) {
     </div>
   </div>`;
   const reviewCategories = list(state.categories).slice(0, 5);
+  const promptFields = slot.prompt_profile === "superwings12" ? superWingsPromptFields : defaultPromptFields;
   const chosenCategories = deliveryDraft ? list(deliveryDraft.categories) : list(slot.categories);
   const hasResults = reviewCategories.some(key => list(observations[key]).length > 0);
   const categories = reviewCategories.map(key => {
     const available = list(observations[key]).length > 0;
-    return `<label class="ha-choice"${!available && hasResults ? ' title="이 항목의 분석 결과가 없습니다."' : ""}><input type="checkbox" data-category="${escape(key)}"
+    const destination = role === "before" && promptFields[slot.category_fields?.[key]]?.[0];
+    const hint = [destination && `Prompt → ${destination}`, !available && hasResults && "이 항목의 분석 결과가 없습니다."].filter(Boolean).join(" · ");
+    return `<label class="ha-choice"${hint ? ` title="${escape(hint)}"` : ""}><input type="checkbox" data-category="${escape(key)}"${hint ? ` aria-description="${escape(hint)}"` : ""}
       ${checked(chosenCategories.includes(key))}${disabled(editDisabled || !available)}>${escape(categoryLabels[key] || key)}</label>`;
   }).join("");
   const details = reviewCategories.flatMap(key => list(observations[key]).map(row =>
@@ -429,15 +441,16 @@ function render(state, view, locked, pending, notice) {
   const resultText = matchesDraft(view.resultTextDraft, state)
     ? view.resultTextDraft.value : String(state.result_text ?? "");
   const field = view.promptField;
+  const [fieldLabel, fieldHelp] = promptFields[field];
   const fieldText = matchesDraft(view.fieldDraft, state) && view.fieldDraft.field === field
     ? view.fieldDraft.value : String(dict(slot.fields)[field] ?? "");
-  const fieldTabs = Object.entries(promptFields).map(([key, [label, title]]) =>
-    `<button type="button" role="tab" aria-selected="${key === field}" data-field-tab="${key}" title="${title}"${disabled(locked || pending)}>${label}</button>`).join("");
+  const fieldTabs = Object.entries(promptFields).map(([key, [label, help]]) =>
+    `<button type="button" role="tab" aria-selected="${key === field}" data-field-tab="${key}" title="${escape(help || label)}"${disabled(locked || pending)}>${escape(label)}</button>`).join("");
   const categoryGroup = `<div class="ha-categories"${categories ? ' role="group" tabindex="0" aria-label="분석 항목 5개"' : ""}>${categories || '<span class="ha-subtle">소스를 선택하면 항목이 표시됩니다.</span>'}</div>`;
   const review = role === "before" ? `<fieldset class="ha-review" data-ha-key="review"><legend>Prompt 입력 미리보기</legend>
     <div class="ha-field-tabs" role="tablist" aria-label="Prompt 입력 항목">${fieldTabs}</div>
-    <label class="ha-field-editor" role="tabpanel"><b>${promptFields[field][1]}</b>
-      <textarea class="nowheel" data-field-text="${field}" maxlength="${field === "VIDEO_VFX" ? 20000 : 6000}" aria-label="${promptFields[field][1]}" placeholder="분석이 완료되면 입력 문구가 표시됩니다."${disabled(editDisabled || !details)}>
+    <label class="ha-field-editor" role="tabpanel" aria-label="${escape(fieldLabel)}"><b title="${escape(fieldHelp)}">${escape(fieldLabel)}</b>
+      <textarea class="nowheel" data-field-text="${field}" maxlength="${field === "VIDEO_VFX" ? 20000 : 6000}" aria-label="${escape(fieldLabel)}" aria-description="${escape(fieldHelp)}" placeholder="${escape(fieldHelp)}"${disabled(editDisabled || !details)}>
 ${escape(fieldText)}</textarea></label>
     <small class="ha-result-help">‘${sendLabels.before}’를 눌러야 이 샷의 Prompt에 반영됩니다. 정확한 문자열은 확인된 원문만 입력하세요.</small>
     ${categoryGroup}</fieldset>` : `<fieldset class="ha-review" data-ha-key="review"><legend>이 샷에 가져올 결과</legend>${categoryGroup}
@@ -446,7 +459,8 @@ ${escape(fieldText)}</textarea></label>
     <textarea class="nowheel ha-result-text" data-result-text maxlength="26000" aria-label="분석 결과 편집" placeholder="분석이 완료되면 결과가 표시됩니다."${disabled(editDisabled || !details)}>${escape(resultText)}</textarea>
   </fieldset>`;
   // Replace the send target if another Shot or result arrives mid-gesture.
-  const sendKey = JSON.stringify([state.channel_uuid, state.shot_uuid, role, slot.source_id, result.cache_key, result.manual_run_id]);
+  const sendKey = JSON.stringify([state.channel_uuid, state.shot_uuid, role, slot.source_id, result.cache_key, result.manual_run_id,
+    role === "before" && (slot.prompt_profile || "default")]);
   const actions = `<div class="ha-bottom" data-ha-key="actions"><span class="ha-status" role="status" data-error="${Boolean(notice || state.error)}" title="${escape(state.error ? [state.status,state.error].filter(Boolean).join(" · ") : "")}">${escape(notice || analysisStatus(state))}</span>
     ${busy ? `<button type="button" data-action="cancel"${disabled(locked || pending)}>분석 취소</button>` : ""}
     <button type="button" data-action="send" data-ha-key="send:${escape(sendKey)}" data-destination="${role}"${disabled(editDisabled || !canSend(state))}
