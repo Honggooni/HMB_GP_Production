@@ -146,7 +146,7 @@ PROXY_H264_LEVEL = "4.2"
 FULL_SMOOTH_VIEWPORT_QUALITY_PROFILE = "hmb_full_smooth_geometry_v2"
 ORIGINAL_VIEWPORT_QUALITY_PROFILE = FULL_SMOOTH_VIEWPORT_QUALITY_PROFILE
 ORIGINAL_MATERIAL_OVERRIDE_PROFILE = "maya-midgray-solid-studio-v11-native-set"
-ORIGINAL_CONTACT_SHADOW_PROFILE = "maya-original-ground-mesh-contact-v1"
+ORIGINAL_CONTACT_SHADOW_PROFILE = "maya-original-ground-mesh-contact-v2"
 _LEGACY_ORIGINAL_MATERIAL_OVERRIDE_PROFILE = "maya-midgray-solid-studio-v10-set-viewport"
 ORIGINAL_EYE_FALLBACK_POLICY = (
     "maya_default_shader_for_unavailable_eye_dependencies_v1"
@@ -4596,6 +4596,7 @@ def _default_widget_state() -> Dict[str, Any]:
         # Generation choices are inert state.  Maya/FFmpeg starts only from the
         # explicit Generate Playblast command; toggling a checkbox never runs it.
         "original_enabled": False,
+        "original_use_mask_colors": False,
         "mask_enabled": True,
         "mask_authoring_slot": PRIMARY_COLOR_VIDEO_SLOT,
         "original_preview_enabled": False,
@@ -5055,7 +5056,7 @@ _PICKER_SCENE_FIELDS = (
     "outliner_expanded", "selected_outliner_path", "selected_outliner_name",
     "selected_outliner_uuid", "selected_outliner_paths", "outliner_selection_anchor",
     "outliner_selection_scope", "selected_color", "outliner_search", "slot_assignments",
-    "slot_visibility", "smooth_preview_overrides", "depth_settings", "original_enabled", "mask_enabled",
+    "slot_visibility", "smooth_preview_overrides", "depth_settings", "original_enabled", "original_use_mask_colors", "mask_enabled",
     "depth_enabled", "motion_guide_enabled", "original_video_path", "original_video_url",
     "original_metadata", "original_preview_enabled", "snapshot_frame",
     "snapshot_request_video_uid", "static_frame_range_valid", "static_camera_metadata_valid",
@@ -9839,6 +9840,7 @@ def _parse_state(value: Any) -> Dict[str, Any]:
         else {}
     )
     state["original_enabled"] = bool(state.get("original_enabled"))
+    state["original_use_mask_colors"] = state.get("original_use_mask_colors") is True
     # Saved states predate the Mask switch and therefore retain the historical
     # Generate behaviour (Color Assignment/Mask enabled) on first migration.
     state["mask_enabled"] = bool(
@@ -13644,6 +13646,26 @@ def _snapshot_original_preview_asset(
     return result
 
 
+def _original_color_fields(state: Dict[str, Any]) -> Dict[str, Any]:
+    """Share only explicit solid picks. Never import Mask visibility or scope."""
+    if state.get("original_use_mask_colors") is not True:
+        return {}
+    slot = _mask_authoring_slot(state)
+    solids = {
+        row["name"]: row["rgb"]
+        for group in ("character", "background") for row in MARKER_CATALOG[group]
+        if row.get("kind") == "solid"
+    }
+    picks = [row for row in _slot_assignment_bindings(state, slot) if row["color"] in solids]
+    bindings = HMBVideoPickerLibrary._validated_job_bindings(picks, slot)
+    if not bindings:
+        return {}
+    return {
+        "original_color_bindings": bindings,
+        "original_palette_sha256": _sha256_canonical({b["color"]: solids[b["color"]] for b in bindings}),
+    }
+
+
 def _original_preview_cache_fields(scene_path: Path, state: Dict[str, Any]) -> Dict[str, Any]:
     output_width, output_height = _playblast_resolution(state)
     native_metadata = (
@@ -13665,6 +13687,7 @@ def _original_preview_cache_fields(scene_path: Path, state: Dict[str, Any]) -> D
         "smooth_preview_overrides": _normalize_smooth_preview_overrides(state.get("smooth_preview_overrides")),
         "original_material_override_profile": ORIGINAL_MATERIAL_OVERRIDE_PROFILE,
         "original_contact_shadow_profile": ORIGINAL_CONTACT_SHADOW_PROFILE,
+        **_original_color_fields(state),
         "original_material_pass_source": "|".join(ORIGINAL_MATERIAL_PASS_SOURCES),
         "original_material_pass_sources": list(ORIGINAL_MATERIAL_PASS_SOURCES),
         "mouth_card_inner_patch_policy": MOUTH_CARD_INNER_PATCH_POLICY,
@@ -14083,6 +14106,9 @@ def _original_preview_cache_is_valid(
             return False
         if _clean(metadata.get("schema")) != "hmb-original-playblast":
             return False
+        if any(metadata.get(key) != expected.get(key)
+               for key in ("original_color_bindings", "original_palette_sha256")):
+            return False
         if _scene_path_key(metadata.get("scene_path")) != _scene_path_key(expected["scene_path"]):
             return False
         if _clean(metadata.get("scene_fingerprint")) != expected["scene_fingerprint"]:
@@ -14207,7 +14233,7 @@ _MAYA_OPERATION_AUTHORING_FIELDS = (
     "camera", "selected_camera", "cameras", "start_frame", "end_frame", "current_frame",
     "source_fps", "output_fps", "output_width", "output_height", "has_maya_frame_range",
     "source_frame_count", "source_duration_seconds", "outliner_nodes",
-    "slot_assignments", "slot_visibility", "smooth_preview_overrides", "depth_settings", "original_enabled", "mask_enabled",
+    "slot_assignments", "slot_visibility", "smooth_preview_overrides", "depth_settings", "original_enabled", "original_use_mask_colors", "mask_enabled",
     "depth_enabled", "motion_guide_enabled", "snapshot_frame", "snapshot_request_frame", "snapshot_request_video_uid",
 )
 
@@ -14230,10 +14256,8 @@ def _operation_input_digest(kind: str, scene_text: Any, state: Dict[str, Any], s
     if kind_text == "render_snapshot":
         selected_slot = PRIMARY_COLOR_VIDEO_SLOT
     if kind_text == "render_original_preview":
-        # Original identity is independent of marker/color bindings and their
-        # catalog version. The scene supplies geometry, camera, timing and the
-        # eye shader inputs and unavailable-renderer fallback; non-eye materials
-        # use the neutral body profile.
+        # Neutral Original ignores Mask edits. An opted-in Original depends
+        # only on the effective solid bindings and the colors they resolve to.
         payload.pop("marker_catalog_version", None)
         if _picker_scene_engine(scene_text) == "blender":
             width, height = _playblast_resolution(normalized)
@@ -14391,6 +14415,10 @@ def _operation_input_digest(kind: str, scene_text: Any, state: Dict[str, Any], s
             payload["original_material_pass_sources"] = list(ORIGINAL_MATERIAL_PASS_SOURCES)
         if normalized.get("mask_enabled"):
             payload.update(_mask_material_pass_job_fields())
+    if kind_text == "render_original_preview" or (
+        kind_text in {"run_video", "render_snapshot"} and normalized.get("original_enabled")
+    ):
+        payload.update(_original_color_fields(normalized))
     if kind_text in {"render_original_preview", "run_video", "render_snapshot"} and _picker_scene_engine(scene_text) == "maya":
         if normalized["smooth_preview_overrides"]:
             payload["smooth_preview_overrides"] = normalized["smooth_preview_overrides"]
@@ -15833,7 +15861,7 @@ class HMBVideoPickerLibrary(DataNode):
             "depth_settings",
             "scene_draft_path", "scene_request_path",
             "output_width", "output_height",
-            "original_enabled", "mask_enabled",
+            "original_enabled", "original_use_mask_colors", "mask_enabled",
             "depth_enabled", "motion_guide_enabled",
             "depth_video_slot", "motion_guide_video_slot",
         }
@@ -16160,7 +16188,10 @@ class HMBVideoPickerLibrary(DataNode):
             return []
 
     def _selected_slot_job_bindings(self, state: Dict[str, Any], slot: int) -> List[Dict[str, Any]]:
-        bindings = self._editable_assignments_for_slot(state, slot)
+        return self._validated_job_bindings(self._editable_assignments_for_slot(state, slot), slot)
+
+    @staticmethod
+    def _validated_job_bindings(bindings: Sequence[Dict[str, Any]], slot: int) -> List[Dict[str, Any]]:
         normalized: List[Dict[str, Any]] = []
         errors: List[str] = []
         seen_colors = set()
@@ -16199,7 +16230,7 @@ class HMBVideoPickerLibrary(DataNode):
             if group_key in seen_groups:
                 errors.append(f"Duplicate Maya group in @video{slot}: {group_key}")
             seen_groups.add(group_key)
-            asset_id = self._derive_asset_id(group_name or full_dag_path)
+            asset_id = HMBVideoPickerLibrary._derive_asset_id(group_name or full_dag_path)
             if not asset_id:
                 errors.append(f"Assignment row {index} could not derive Asset ID from Group Name: {group_name}")
             identity = _picker_binding_identity(binding)
@@ -16211,7 +16242,7 @@ class HMBVideoPickerLibrary(DataNode):
                 )
             seen_instances.add(instance_identity)
             normalized.append({
-                "group_name": group_name or self._derive_asset_id(full_dag_path),
+                "group_name": group_name or asset_id,
                 "full_dag_path": full_dag_path,
                 "maya_uuid": maya_uuid,
                 "reference_node": reference_node,
@@ -18956,6 +18987,7 @@ class HMBVideoPickerLibrary(DataNode):
             _clear_picker_workspace_snapshots(state)
             state = _reconcile_picker_mesh_authoring(state, [])
             state["depth_settings"] = _normalize_depth_settings(None)
+            state["original_use_mask_colors"] = False
         state.update({
             "scene_stage": "EMPTY",
             "mode": scene_engine or "maya",
@@ -21504,7 +21536,7 @@ class HMBVideoPickerLibrary(DataNode):
             # can yield. Maya browse is valid without a workspace UUID, while
             # video imports additionally persist their captured projection.
             self._write_state(state)
-        if action in {"run_video", "render_snapshot"} and isinstance(payload.get("authoring_state"), dict):
+        if action in {"run_video", "render_snapshot", "render_original_preview"} and isinstance(payload.get("authoring_state"), dict):
             authoring_state = payload["authoring_state"]
             current_authoring_state = copy.deepcopy(state)
             # WIDGET_STATE and HMB_PICKER_COMMAND are independent transports.
@@ -21518,6 +21550,7 @@ class HMBVideoPickerLibrary(DataNode):
                 "smooth_preview_overrides",
                 "depth_settings",
                 "original_enabled",
+                "original_use_mask_colors",
                 "mask_enabled",
                 "depth_enabled",
                 "motion_guide_enabled",
@@ -21544,7 +21577,7 @@ class HMBVideoPickerLibrary(DataNode):
                         for field in (
                             "selected_camera", "slot_assignments", "slot_visibility", "smooth_preview_overrides",
                             "depth_settings", "output_width", "output_height", "original_enabled",
-                            "mask_enabled", "depth_enabled", "motion_guide_enabled",
+                            "original_use_mask_colors", "mask_enabled", "depth_enabled", "motion_guide_enabled",
                         )
                     )
                 )
@@ -23787,6 +23820,9 @@ class HMBVideoPickerLibrary(DataNode):
             "fps": source_fps,
             "apply_marker_shaders": False,
             "apply_original_lambert_override": True,
+            **(_job_marker_catalog_fields() if cache_fields.get("original_color_bindings") else {}),
+            **({"original_color_bindings": cache_fields["original_color_bindings"]}
+               if cache_fields.get("original_color_bindings") else {}),
             "original_material_pass_sources": list(ORIGINAL_MATERIAL_PASS_SOURCES),
             "original_material_override_profile": (
                 ORIGINAL_MATERIAL_OVERRIDE_PROFILE
@@ -23940,6 +23976,8 @@ class HMBVideoPickerLibrary(DataNode):
             validation_errors.append("Original body/eye material profile")
         if _clean(runner_sidecar.get("original_contact_shadow_profile")) != ORIGINAL_CONTACT_SHADOW_PROFILE:
             validation_errors.append("Original contact shadow profile")
+        if runner_sidecar.get("original_color_bindings", []) != cache_fields.get("original_color_bindings", []):
+            validation_errors.append("Original solid color assignments")
         runner_material_report = (
             dict(runner_sidecar.get("original_material_override_report"))
             if isinstance(
@@ -24633,6 +24671,7 @@ class HMBVideoPickerLibrary(DataNode):
             "hidden_mesh_identities": _picker_hidden_mesh_identities(state) if role != "original" else [],
         }
         if role == "original":
+            job.update(_original_color_fields(state))
             job.update(apply_original_lambert_override=True,
                        original_material_override_profile=ORIGINAL_MATERIAL_OVERRIDE_PROFILE,
                        original_contact_shadow_profile=ORIGINAL_CONTACT_SHADOW_PROFILE,
@@ -24768,6 +24807,8 @@ class HMBVideoPickerLibrary(DataNode):
             if len(sidecar.get("markers") or []) != len(bindings):
                 raise RuntimeError("Mask Snapshot did not retain the requested Color Assignment.")
         elif role == "original":
+            if sidecar.get("original_color_bindings", []) != job.get("original_color_bindings", []):
+                raise RuntimeError("Original Snapshot did not confirm the requested solid colors.")
             if _clean(sidecar.get("original_material_override_profile")) != ORIGINAL_MATERIAL_OVERRIDE_PROFILE or not _original_material_report_is_valid(sidecar.get("original_material_override_report"), allow_legacy=False):
                 raise RuntimeError("Original Snapshot did not verify neutral body, usable AIPicker_SET and AIPickerM_SET materials, and original shader restoration.")
             if _clean(sidecar.get("original_contact_shadow_profile")) != ORIGINAL_CONTACT_SHADOW_PROFILE:
@@ -27214,6 +27255,8 @@ class HMBVideoPickerLibrary(DataNode):
         ):
             raise RuntimeError(f"Blender {prefix or 'color'} sidecar disagrees with READ or the accepted job.")
         if not prefix:
+            if sidecar.get("original_color_bindings", []) != job.get("original_color_bindings", []):
+                raise RuntimeError("Blender did not confirm the requested Original solid colors.")
             requested_pattern = marker_mode and any(
                 _clean(binding.get("color")) in {
                     _clean(item.get("name")) for item in MARKER_CATALOG["background"]
@@ -27224,11 +27267,13 @@ class HMBVideoPickerLibrary(DataNode):
             expected_profile = (
                 "hmb_blender_eevee_world_patterns_v1" if requested_pattern
                 else "hmb_blender_workbench_flat_markers_v1" if marker_mode
+                else "hmb_blender_workbench_original_colors_v1" if job.get("original_color_bindings")
                 else "hmb_blender_workbench_midgray_v1"
             )
             expected_assignment = (
                 "blender_object_world_pattern_marker" if requested_pattern
                 else "blender_object_solid_marker" if marker_mode
+                else "blender_original_solid_colors" if job.get("original_color_bindings")
                 else "blender_original_neutral_grayscale"
             )
             if _clean(sidecar.get("render_profile")) != expected_profile:
@@ -27270,6 +27315,7 @@ class HMBVideoPickerLibrary(DataNode):
             "start_frame": frame, "end_frame": frame, "fps": fps,
             "capture_pass": "depth" if depth else "color", "generate_depth_playblast": depth,
             "apply_marker_shaders": marker_mode, **_job_marker_catalog_fields(),
+            **(_original_color_fields(state) if role == "original" else {}),
             "bindings": bindings, "video_slot": binding_slot,
             "hidden_paths": self._selected_slot_hidden_paths(state, binding_slot) if role != "original" else [],
         }
@@ -27327,8 +27373,10 @@ class HMBVideoPickerLibrary(DataNode):
         metadata = dict(state.get("native_metadata") or {})
         dependencies = [scene_path.as_posix(), *metadata.get("scene_dependency_paths", [])]
         dependency_summary = _dependency_paths_summary(dependencies)
+        original_colors = _original_color_fields(state)
         identity = {
             "schema": "hmb-blender-original-cache-v1",
+            **original_colors,
             "scene_fingerprint": _scene_fingerprint(scene_path),
             "dependency_fingerprint": dependency_summary["fingerprint"],
             "camera": camera, "start_frame": first, "end_frame": last,
@@ -27346,6 +27394,7 @@ class HMBVideoPickerLibrary(DataNode):
                 cache_valid = (
                     _clean(cached.get("schema")) == "hmb-blender-original-cache-v1"
                     and _clean(cached.get("cache_identity_sha256")) == identity_hash
+                    and cached.get("original_color_bindings", []) == original_colors.get("original_color_bindings", [])
                     and _scene_path_key(cached.get("video_path")) == _scene_path_key(target_video)
                     and _is_structurally_valid_mp4(target_video)
                 )
@@ -27379,6 +27428,7 @@ class HMBVideoPickerLibrary(DataNode):
             "start_frame": first, "end_frame": last, "fps": fps,
             "apply_marker_shaders": False,
             **_job_marker_catalog_fields(),
+            **original_colors,
             "generate_depth_playblast": False, "generate_motion_guide": False,
         }, context)
         pattern, sidecar, _ = self._blender_validate_sequence(

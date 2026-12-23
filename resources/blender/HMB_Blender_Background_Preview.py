@@ -34,6 +34,7 @@ MOTION_PROFILE = "hmb_blender_motion_guide_v1"
 COLOR_PROFILE = "hmb_blender_workbench_flat_markers_v1"
 PATTERN_PROFILE = "hmb_blender_eevee_world_patterns_v1"
 ORIGINAL_PROFILE = "hmb_blender_workbench_midgray_v1"
+ORIGINAL_COLOR_PROFILE = "hmb_blender_workbench_original_colors_v1"
 RENDER_TYPES = frozenset({"MESH", "CURVE", "SURFACE", "META", "FONT"})
 MAX_DIMENSION = 8192
 MAX_FRAMES = 1000001
@@ -390,8 +391,8 @@ def _catalog(job):
     return payload, markers
 
 
-def _bindings(job, objects, markers):
-    rows = job.get("bindings") or []
+def _bindings(job, objects, markers, *, original=False):
+    rows = job.get("original_color_bindings", []) if original else job.get("bindings") or []
     if not isinstance(rows, list):
         raise ValueError("Blender marker bindings must be a list.")
     resolved = []
@@ -406,6 +407,8 @@ def _bindings(job, objects, markers):
         if color not in markers:
             raise ValueError("Unsupported Blender marker color on row {}: {}".format(index, color))
         kind = markers[color].get("kind")
+        if original and kind != "solid":
+            raise ValueError("Blender Original accepts only solid colors: {}".format(color))
         if kind not in {"solid", "pattern"}:
             raise RuntimeError("Unsupported Blender marker kind for '{}'.".format(color))
         obj = objects.get(path)
@@ -433,7 +436,7 @@ def _bindings(job, objects, markers):
             "pattern": _clean(markers[color].get("pattern")),
             "picker_order": int(row.get("picker_order") or index),
         })
-    if not resolved:
+    if not resolved and not original:
         raise RuntimeError("Assign at least one Blender object a solid marker before generating Mask.")
     return resolved
 
@@ -458,8 +461,8 @@ def _set_frame(scene, value):
     scene.frame_set(integer, subframe=value - integer)
 
 
-def _visible_scope(job, bindings, objects, *, whole_scene=False):
-    hidden = set(_clean(path) for path in job.get("hidden_paths", []) if _clean(path))
+def _visible_geometry(bindings, objects, *, whole_scene, hidden=()):
+    """Resolve the most specific assignment per visible object without hiding unassigned siblings."""
     marker_by_path = {row["full_dag_path"]: row for row in bindings}
     active = {}
     for path, obj in objects.items():
@@ -478,6 +481,12 @@ def _visible_scope(job, bindings, objects, *, whole_scene=False):
             active[path] = marker_by_path[choice]
         elif whole_scene:
             active[path] = {}
+    return active
+
+
+def _visible_scope(job, bindings, objects, *, whole_scene=False):
+    hidden = set(_clean(path) for path in job.get("hidden_paths", []) if _clean(path))
+    active = _visible_geometry(bindings, objects, whole_scene=whole_scene, hidden=hidden)
     if not active:
         if whole_scene:
             raise RuntimeError("No visible Blender geometry remains for the Depth snapshot.")
@@ -509,7 +518,7 @@ def _configure_workbench(scene, marker_mode, active):
     objects = _object_index()
     for path, row in active.items():
         obj = objects[path]
-        if marker_mode:
+        if "rgb" in row:
             obj.color = (*row["rgb"], 1.0)
         else:
             # Unlike Maya VP2's shaded Lambert override, Workbench's uniform
@@ -852,6 +861,7 @@ def _render(job, scene_path):
         raise RuntimeError("Maya screen-space patterns are not supported for Blender input.")
     catalog, markers = _catalog(job)
     bindings = _bindings(job, objects, markers) if marker_mode else []
+    original_colors = []
     uses_patterns = False
     scene_depth = job.get("operation") == "snapshot" and capture_pass == "depth" and not marker_mode
     if marker_mode:
@@ -865,7 +875,10 @@ def _render(job, scene_path):
         active, hidden = _visible_scope(job, [], objects, whole_scene=True)
     else:
         hidden = []
-        active = {path: {"rgb": (0.5, 0.5, 0.5)} for path, obj in objects.items() if obj.type in RENDER_TYPES and _visible(obj)}
+        # Original keeps studio shading and the whole scene. Only explicit
+        # solid overrides supply a color; Mask visibility and patterns stay local to Mask.
+        original_colors = _bindings(job, objects, markers, original=True)
+        active = _visible_geometry(original_colors, objects, whole_scene=True)
         if not active:
             raise RuntimeError("Blender scene has no visible renderable geometry.")
         _configure_workbench(scene, False, active)
@@ -879,7 +892,9 @@ def _render(job, scene_path):
         frame_map = _render_sequence(job, scene, frames, job["frames_folder"], name, "rendering_frames")
     dependencies, dependency_warnings = _dependencies()
     warnings = list(dependency_warnings)
-    profile = (PATTERN_PROFILE if uses_patterns else COLOR_PROFILE) if marker_mode else ORIGINAL_PROFILE
+    profile = (PATTERN_PROFILE if uses_patterns else COLOR_PROFILE) if marker_mode else (
+        ORIGINAL_COLOR_PROFILE if original_colors else ORIGINAL_PROFILE
+    )
     result = {
         "ok": True,
         "operation": _clean(job.get("operation")) or "render",
@@ -910,6 +925,7 @@ def _render(job, scene_path):
         "assignment_mode": (
             "blender_object_world_pattern_marker" if uses_patterns else
             "blender_object_solid_marker" if marker_mode else
+            "blender_original_solid_colors" if original_colors else
             "blender_original_neutral_grayscale"
         ),
         "render_profile": profile,
@@ -922,6 +938,7 @@ def _render(job, scene_path):
         "frame_pattern": str(Path(job["frames_folder"]) / (name + ".%06d.png")).replace("\\", "/"),
         "frame_map": frame_map,
         "markers": bindings,
+        **({"original_color_bindings": job["original_color_bindings"]} if original_colors else {}),
         "hidden_paths": hidden,
         "warnings": warnings,
         "scene_dependency_paths": dependencies,

@@ -386,6 +386,10 @@ const TEXT = {
     snapshot: "Snapshot",
     deleteSnapshot: "Delete Snapshot",
     originalPreview: "Original Playblast",
+    originalMaskColors: "Use Mask colors",
+    originalMaskColorsHint: "Apply solid Mask colors to Original even when Mask output is off. Patterns, unassigned objects and protected materials keep their original appearance.",
+    originalMaskColorsOn: "Original will use assigned solid Mask colors.",
+    originalMaskColorsOff: "Original will use the scene materials.",
     mask: "Mask",
     depth: "Depth",
     motionGuide: "Motion Guide",
@@ -449,6 +453,10 @@ const TEXT = {
   },
   ko: {
     originalPreview: "\uC6D0\uBCF8 \uD50C\uB808\uC774\uBE14\uB77C\uC2A4\uD2B8",
+    originalMaskColors: "Mask 색 적용",
+    originalMaskColorsHint: "Mask 출력을 꺼도 원본에 지정한 단색을 적용합니다. 패턴, 색을 지정하지 않은 오브젝트, 보호 재질은 원래 모습을 유지합니다.",
+    originalMaskColorsOn: "원본에 Mask에서 지정한 단색을 적용합니다.",
+    originalMaskColorsOff: "원본에 씬의 기존 재질을 사용합니다.",
     generatingOriginal: "\uC6D0\uBCF8 \uD504\uB9AC\uBDF0",
     browse: "찾아보기",
     scenePath: "Maya .mb/.ma 또는 Blender .blend 절대 경로",
@@ -626,7 +634,7 @@ const HMB_PICKER_SCENE_FIELDS = [
   "source_duration_seconds", "output_duration_seconds", "outliner_nodes", "outliner_expanded",
   "selected_outliner_path", "selected_outliner_name", "selected_outliner_uuid", "selected_outliner_paths",
   "outliner_selection_anchor", "outliner_selection_scope", "selected_color", "outliner_search",
-  "slot_assignments", "slot_visibility", "smooth_preview_overrides", "depth_settings", "original_enabled", "mask_enabled",
+  "slot_assignments", "slot_visibility", "smooth_preview_overrides", "depth_settings", "original_enabled", "original_use_mask_colors", "mask_enabled",
   "depth_enabled", "motion_guide_enabled", "original_video_path", "original_video_url",
   "original_metadata", "original_preview_enabled", "snapshot_frame", "snapshot_request_video_uid",
   "static_frame_range_valid", "static_camera_metadata_valid", "static_metadata_complete",
@@ -3486,6 +3494,7 @@ function defaultState() {
     original_video_path: "",
     original_video_url: "",
     original_enabled: false,
+    original_use_mask_colors: false,
     mask_enabled: true,
     original_preview_enabled: false,
     depth_enabled: false,
@@ -4647,13 +4656,20 @@ function hmbPickerOutputStyleMarkup() {
       text-shadow:0 1px 2px rgba(26,12,40,.35)
     }
     .hmbvp[data-theme] .scene-load-bar .pass-choice:has(:enabled):hover{border-color:var(--hmb-focus);color:var(--hmb-text)}
+    .hmbvp .original-pass-options{display:flex;align-items:center;gap:5px}
+    .hmbvp .original-mask-colors{display:flex;align-items:center;gap:4px;padding:0 5px 0 1px;height:27px;font-size:11px;font-weight:650;white-space:nowrap;color:var(--hmb-muted);cursor:pointer}
+    .hmbvp .original-mask-colors input{width:14px;height:14px;margin:0;accent-color:var(--hmb-accent);cursor:inherit}
+    .hmbvp .original-mask-colors:has(:checked){color:var(--hmb-text)}
+    .hmbvp .original-mask-colors:has(:disabled){opacity:.48;cursor:not-allowed}
+    .hmbvp .original-mask-colors:has(:focus-visible){outline:2px solid var(--hmb-focus);outline-offset:1px;border-radius:4px}
     @container (max-width: 980px){
       .hmbvp .scene-load-bar{grid-template-columns:minmax(100px,1fr) auto auto repeat(4,auto);gap:4px}
       .hmbvp .scene-load-label{display:none}
       .hmbvp[data-theme] .scene-load-bar .pass-choice{padding:0 5px;gap:4px}
     }
     @container (max-width: 820px){
-      .hmbvp .scene-load-bar{height:auto;flex-basis:auto;grid-template-columns:repeat(4,minmax(0,1fr));padding:6px 10px}
+      .hmbvp .scene-load-bar{height:auto;flex-basis:auto;grid-template-columns:minmax(0,2fr) repeat(3,minmax(0,1fr));padding:6px 10px}
+      .hmbvp .original-pass-options .pass-choice{flex:1}
       .hmbvp .scene-path-input{grid-column:span 2}
     }
     .hmbvp .viewport-panel{container:picker-preview / inline-size;font-variant-numeric:tabular-nums}
@@ -5465,6 +5481,7 @@ function normalize(value) {
   state.original_video_path = clean(state.original_video_path);
   state.original_video_url = clean(state.original_video_url);
   state.original_enabled = !!state.original_enabled;
+  state.original_use_mask_colors = state.original_use_mask_colors === true;
   state.mask_enabled = state.mask_enabled !== false;
   state.original_preview_enabled = !!state.original_preview_enabled;
   state.depth_enabled = !!state.depth_enabled;
@@ -5734,7 +5751,7 @@ function hmbPickerShotStatusProps(container, props, latestBackendRevision = 0) {
 // revisions. Backend progress, catalog membership/results and ACKs stay live.
 const HMB_PICKER_INTERACTION_FIELDS = [
   "active_picker_shot_uuid", "outliner_expanded", "outliner_search", "depth_settings", "slot_visibility", "smooth_preview_overrides",
-  "original_enabled", "mask_enabled", "depth_enabled", "motion_guide_enabled",
+  "original_enabled", "original_use_mask_colors", "mask_enabled", "depth_enabled", "motion_guide_enabled",
   "output_width", "output_height", "selected_camera", "language", "viewport_mode", "active_snapshot_uid",
 ];
 
@@ -6733,6 +6750,7 @@ export function hmbApplyPickerCommandGuardToDom(container, busy, action = "") {
     "#playblast-resolution",
     "#playblast-custom-resolution",
     "#original-preview-toggle",
+    "#original-mask-colors-toggle",
     "#mask-playblast-toggle",
     "#depth-playblast-toggle",
     "#motion-guide-toggle",
@@ -6783,20 +6801,22 @@ export function hmbApplyPickerOutputChoicesToDom(container, state, disabled = fa
   if (rangeControl) rangeControl.disabled = !!disabled;
   const choices = [
     ["#original-preview-toggle", !!state?.original_enabled],
+    ["#original-mask-colors-toggle", state?.original_use_mask_colors === true, !state?.original_enabled],
     ["#mask-playblast-toggle", state?.mask_enabled !== false],
     ["#depth-playblast-toggle", !!state?.depth_enabled],
     ["#motion-guide-toggle", !!state?.motion_guide_enabled],
   ];
   let changed = false;
-  for (const [selector, checked] of choices) {
+  for (const [selector, checked, inactive = false] of choices) {
     const control = container.querySelector(selector);
     if (!control) continue;
     if (!!control.checked !== checked) {
       control.checked = checked;
       changed = true;
     }
-    if (!!control.disabled !== !!disabled) {
-      control.disabled = !!disabled;
+    const blocked = !!disabled || inactive;
+    if (!!control.disabled !== blocked) {
+      control.disabled = blocked;
       changed = true;
     }
   }
@@ -14497,7 +14517,10 @@ function hmbNativeUiImplementation(container, props) {
         <input type="text" class="scene-path-input nodrag" id="maya-scene-path" title="${escapeHtml(hmbPickerSceneRangeHint(state))}" value="${escapeHtml(mayaSceneDraftPath)}" placeholder="${escapeHtml(browseSceneHint)}" ${runningOperation ? "disabled" : ""}/>
         <button type="button" id="browse-maya-scene" title="${escapeHtml(browseSceneHint)}" ${runningOperation ? "disabled" : ""}>${escapeHtml(tr.browse)}</button>
         <button type="button" class="load-scene-button read-button" id="read-scene" ${!buttonAvailability.readEnabled ? "disabled" : ""}>${escapeHtml(buttonAvailability.reload ? tr.reload : tr.read)}</button>
-        <label class="original-preview-toggle pass-choice"><input type="checkbox" id="original-preview-toggle" ${originalPreviewChecked ? "checked" : ""} ${runningOperation ? "disabled" : ""}/>${hmbPickerControlIcon("original")}<span>${escapeHtml(tr.originalPreview || "Original Playblast")}</span></label>
+        <div class="original-pass-options">
+          <label class="original-preview-toggle pass-choice"><input type="checkbox" id="original-preview-toggle" ${originalPreviewChecked ? "checked" : ""} ${runningOperation ? "disabled" : ""}/>${hmbPickerControlIcon("original")}<span>${escapeHtml(tr.originalPreview || "Original Playblast")}</span></label>
+          <label class="original-mask-colors" title="${escapeHtml(tr.originalMaskColorsHint)}"><input type="checkbox" id="original-mask-colors-toggle" ${state.original_use_mask_colors === true ? "checked" : ""} ${runningOperation || !originalPreviewChecked ? "disabled" : ""}/>${escapeHtml(tr.originalMaskColors)}</label>
+        </div>
         <label class="mask-playblast-toggle pass-choice"><input type="checkbox" id="mask-playblast-toggle" ${maskChecked ? "checked" : ""} ${runningOperation ? "disabled" : ""}/>${hmbPickerControlIcon("mask")}<span>${escapeHtml(tr.mask || "Mask")}</span></label>
         <label class="depth-playblast-toggle pass-choice"><input type="checkbox" id="depth-playblast-toggle" ${depthChecked ? "checked" : ""} ${runningOperation ? "disabled" : ""}/>${hmbPickerControlIcon("depth")}<span>${escapeHtml(tr.depth || "Depth")}</span></label>
         <label class="motion-guide-toggle pass-choice"><input type="checkbox" id="motion-guide-toggle" ${motionGuideChecked ? "checked" : ""} ${runningOperation ? "disabled" : ""}/>${hmbPickerControlIcon("motion")}<span>${escapeHtml(tr.motionGuide || "Motion Guide")}</span></label>
@@ -16980,6 +17003,10 @@ function hmbNativeUiImplementation(container, props) {
   const queueOutputChoice = (event, field, enabledMessage, disabledMessage) => {
     event?.stopPropagation?.();
     const currentLocal = currentWidgetState();
+    if (field === "original_use_mask_colors" && (!currentLocal.original_enabled || pickerLocalInteractionLocked(currentLocal))) {
+      hmbApplyPickerOutputChoicesToDom(container, currentLocal, pickerLocalInteractionLocked(currentLocal));
+      return;
+    }
     const enabled = !!event?.target?.checked;
     const message = enabled ? enabledMessage : disabledMessage;
     const next = appendActivityLog({
@@ -16988,7 +17015,7 @@ function hmbNativeUiImplementation(container, props) {
       message,
     }, "INFO", message);
     // The native checkbox has already painted its new value. Mirror the other
-    // three controls only if needed, append one local log row, then coalesce
+    // controls only if needed, append one local log row, then coalesce
     // the large HMB_PICKER_STATE publication after the second paint.
     hmbApplyPickerOutputChoicesToDom(
       container,
@@ -17017,6 +17044,12 @@ function hmbNativeUiImplementation(container, props) {
     "original_enabled",
     "Original selected. It will run only when Generate Playblast is pressed.",
     "Original deselected. The next Generate Playblast will omit it.",
+  ));
+  on(container.querySelector("#original-mask-colors-toggle"), "change", (event) => queueOutputChoice(
+    event,
+    "original_use_mask_colors",
+    tr.originalMaskColorsOn,
+    tr.originalMaskColorsOff,
   ));
   on(container.querySelector("#mask-playblast-toggle"), "change", (event) => queueOutputChoice(
     event,
@@ -17161,6 +17194,7 @@ function hmbNativeUiImplementation(container, props) {
       output_height: Number(currentLocal.output_height || 720),
       authoring_state: {
         original_enabled: outputSelection.include_original,
+        original_use_mask_colors: currentLocal.original_use_mask_colors === true,
         mask_enabled: outputSelection.include_mask,
         depth_enabled: outputSelection.include_depth,
         depth_settings: hmbNormalizeDepthSettings(currentLocal.depth_settings),
@@ -17303,6 +17337,7 @@ function hmbNativeUiImplementation(container, props) {
           : [],
         smooth_preview_overrides: currentLocal.smooth_preview_overrides,
         original_enabled: originalEnabled,
+        original_use_mask_colors: currentLocal.original_use_mask_colors === true,
         mask_enabled: maskEnabled,
         depth_enabled: depthEnabled,
         motion_guide_enabled: motionGuideEnabled,

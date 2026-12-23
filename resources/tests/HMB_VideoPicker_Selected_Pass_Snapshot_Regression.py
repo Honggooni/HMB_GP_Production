@@ -6,6 +6,7 @@ from dataclasses import replace
 import importlib.util
 import itertools
 import json
+import logging
 import os
 from pathlib import Path
 import struct
@@ -198,6 +199,10 @@ def _run_regression():
                            "warnings": []}
                 if role == "original" and not missing_contact_profile[0]:
                     sidecar["original_contact_shadow_profile"] = job["original_contact_shadow_profile"]
+                if role == "original" and job.get("original_color_bindings"):
+                    sidecar["original_color_bindings"] = job["original_color_bindings"]
+                if role != "original":
+                    assert "original_color_bindings" not in job
                 captured_sidecar = job["depth_sidecar_path"] if role == "depth" else job["sidecar_path"]
                 picker._write_json(Path(captured_sidecar), sidecar)
                 result = {
@@ -373,6 +378,12 @@ def _run_regression():
                 assert snapshot()[0] == ["snapshot_original"]
                 stored[0]["slot_assignments"][0]["bindings"][0]["color"] = "Blue"
                 assert snapshot()[0] == ["snapshot_mask", "snapshot_depth"]
+                stored[0]["original_use_mask_colors"] = True
+                assert snapshot()[0] == ["snapshot_original"]
+                assert captured[0]["original_color_bindings"][0]["color"] == "Blue"
+                assert snapshot()[0] == []
+                stored[0]["original_use_mask_colors"] = False
+                assert snapshot()[0] == ["snapshot_original"]
                 before = copy.deepcopy(stored[0]["snapshots"])
                 def cancel_publish(_context, stage):
                     if stage == "SNAPSHOT batch atomic publish":
@@ -444,7 +455,11 @@ def main():
         for value in environment.values():
             Path(value).mkdir()
         with mock.patch.dict(os.environ, environment):
-            _run_regression()
+            try:
+                _run_regression()
+            finally:
+                # Release the SDK's temporary log before Windows removes it.
+                logging.shutdown()
 
 
 if __name__ == "__main__":

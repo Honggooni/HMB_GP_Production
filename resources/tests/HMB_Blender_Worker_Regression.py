@@ -35,6 +35,33 @@ def digest(path):
 
 
 class BlenderPaletteGraphRegression(unittest.TestCase):
+    def test_original_color_bindings_are_explicit_solid_and_hierarchical(self):
+        with patch.dict("sys.modules", {"bpy": MagicMock(), "bpy_extras.object_utils": MagicMock(), "mathutils": MagicMock()}):
+            worker = runpy.run_path(str(WORKER))
+        _, markers = worker["_catalog"]({"marker_catalog_path": str(CATALOG)})
+        parent = SimpleNamespace(name="Group", type="EMPTY", parent=None)
+        objects = {"|Group": parent}
+        for name in ("Left", "Right", "Other"):
+            obj = SimpleNamespace(name=name, type="MESH", parent=None if name == "Other" else parent)
+            objects[worker["_object_path"](obj)] = obj
+        rows = [{"full_dag_path": "|Group", "color": "Red"}, {"full_dag_path": "|Group|Right", "color": "Green"}]
+        resolve = worker["_bindings"]
+        self.assertEqual(resolve({"bindings": rows}, objects, markers, original=True), [])
+        colors = resolve({"original_color_bindings": rows}, objects, markers, original=True)
+        visible = worker["_visible_geometry"]
+        with patch.dict(visible.__globals__, {"_visible": lambda obj: True}):
+            active = visible(colors, objects, whole_scene=True)
+        self.assertEqual(active["|Group|Left"]["color"], "Red")
+        self.assertEqual(active["|Group|Right"]["color"], "Green")
+        self.assertEqual(active["|Other"], {})
+        for name, entry in markers.items():
+            job = {"original_color_bindings": [{"full_dag_path": "|Other", "color": name}]}
+            if entry["kind"] == "solid":
+                self.assertEqual(resolve(job, objects, markers, original=True)[0]["rgb"], entry["rgb"])
+            else:
+                with self.assertRaisesRegex(ValueError, "only solid colors"):
+                    resolve(job, objects, markers, original=True)
+
     def test_palette_bindings_and_checker_nodes_without_blender(self):
         bpy = MagicMock()
         with patch.dict("sys.modules", {"bpy": bpy, "bpy_extras.object_utils": MagicMock(), "mathutils": MagicMock()}):
@@ -264,6 +291,7 @@ class BlenderWorkerRegression(unittest.TestCase):
                 directory, scene, "render", capture_pass="color",
                 apply_marker_shaders=True,
                 bindings=[{"full_dag_path": "|Cube", "color": "Red", "enabled": True}],
+                original_color_bindings=[{"full_dag_path": "|Cube", "color": "Blue"}],
                 generate_depth_playblast=True,
                 depth_frames_folder=str(root / "depth"),
                 depth_sidecar_path=str(root / "depth.json"),
@@ -276,12 +304,46 @@ class BlenderWorkerRegression(unittest.TestCase):
             self.assertEqual(result["render_profile"], "hmb_blender_workbench_flat_markers_v1")
             self.assertEqual(result["frame_count"], 2)
             self.assertTrue(Path(job["sidecar_path"]).is_file())
+            sidecar = json.loads(Path(job["sidecar_path"]).read_text(encoding="utf-8"))
+            self.assertNotIn("original_color_bindings", sidecar)
+            self.assertEqual(sidecar["markers"][0]["color"], "Red")
             self.assertEqual(len(list(Path(job["frames_folder"]).glob("*.png"))), 2)
             for role in ("depth", "motion_guide"):
                 self.assertFalse(result["artifacts"][role]["requested"])
                 self.assertFalse(result["artifacts"][role]["ok"])
                 self.assertFalse(Path(job[role + "_frames_folder"]).exists())
                 self.assertFalse(Path(job[role + "_sidecar_path"]).exists())
+
+    def test_original_solid_colors_preserve_unassigned_geometry_and_shading(self):
+        with tempfile.TemporaryDirectory(prefix="hmb-blender-original-colors-") as temporary:
+            directory = Path(temporary)
+            scene = self._make_scene(directory)
+            palette = json.loads(CATALOG.read_text(encoding="utf-8"))
+            colors = [{"full_dag_path": "|Cube", "color": "Red", "group_name": "Cube", "picker_order": 1}]
+            for operation in ("snapshot", "render"):
+                job, result, process = self._run_job(
+                    directory, scene, operation, apply_marker_shaders=False, capture_pass="color",
+                    width=320, height=180, end_frame=1 if operation == "snapshot" else 2,
+                    bindings=[{"full_dag_path": "|PatternFloor", "color": "Green"}],
+                    original_color_bindings=colors, marker_catalog_snapshot=palette,
+                    marker_catalog_version=palette["version"],
+                )
+                self.assertEqual(process.returncode, 0, process.stdout + process.stderr)
+                self.assertEqual(result["render_profile"], "hmb_blender_workbench_original_colors_v1")
+                self.assertEqual(result["frame_count"], job["end_frame"])
+                sidecar = json.loads(Path(job["sidecar_path"]).read_text(encoding="utf-8"))
+                self.assertEqual(sidecar["assignment_mode"], "blender_original_solid_colors")
+                self.assertEqual(sidecar["original_color_bindings"], colors)
+                self.assertEqual(sidecar["markers"], [])
+                for frame in sidecar["frame_map"]:
+                    with Image.open(Path(job["frames_folder"]) / frame["file"]) as image:
+                        pixels = list(image.convert("RGB").get_flattened_data())
+                    red = [r for r, g, b in pixels if r > 90 and r > 2 * max(g, b)]
+                    self.assertGreater(len(red), 100)
+                    self.assertGreater(max(red) - min(red), 15, "Original keeps studio shading")
+                    self.assertGreater(sum(min(p) > 95 and max(p) - min(p) < 10 for p in pixels), 100,
+                                       "Unassigned objects must remain visible in grayscale")
+                    self.assertFalse(any(g > 100 and g > 2 * max(r, b) for r, g, b in pixels))
 
     def test_invalid_capture_pass_fails_before_frame_publication(self):
         with tempfile.TemporaryDirectory(prefix="hmb-blender-invalid-pass-") as temporary:

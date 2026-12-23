@@ -347,6 +347,29 @@ with tempfile.TemporaryDirectory(prefix="HMB_HQ_Original_Cache_") as cache_dir:
         scene_path, state, video_path, sidecar_path
     )
 
+    # Opting in must not reuse a neutral preview (or vice versa). The
+    # colored result remains Original, even when no Mask file is requested.
+    colored = dict(state, original_enabled=True, mask_enabled=False,
+                   original_use_mask_colors=True, slot_assignments=[{
+                       "video_slot": 1, "bindings": [
+                           {"full_dag_path": "|FX", "color": "Pink"},
+                           {"full_dag_path": "|Floor", "color": "Floor Grid"},
+                           {"full_dag_path": "|Wing", "color": "Blue", "enabled": False},
+                       ]}])
+    colors = picker._original_color_fields(colored)
+    assert [b["full_dag_path"] for b in colors["original_color_bindings"]] == ["|FX"]
+    neutral = dict(colored, original_use_mask_colors=False)
+    assert picker._original_color_fields(neutral) == {}
+    assert picker._original_preview_cache_is_valid(scene_path, neutral, video_path, sidecar_path)
+    assert not picker._original_preview_cache_is_valid(scene_path, colored, video_path, sidecar_path)
+    sidecar_path.write_text(json.dumps({**current_sidecar, **colors}), encoding="utf-8")
+    assert picker._original_preview_cache_is_valid(scene_path, colored, video_path, sidecar_path)
+    assert not picker._original_preview_cache_is_valid(scene_path, neutral, video_path, sidecar_path)
+    for operation in ("render_original_preview", "run_video", "render_snapshot"):
+        assert picker._operation_input_digest(operation, scene_path, colored) != picker._operation_input_digest(operation, scene_path, neutral)
+    colored["slot_assignments"][0]["bindings"][0]["color"] = "Green"
+    assert not picker._original_preview_cache_is_valid(scene_path, colored, video_path, sidecar_path)
+    sidecar_path.write_text(json.dumps(current_sidecar), encoding="utf-8")
     media_before_pass_check = video_path.read_bytes()
     for contact_profile in (None, "stale-contact-profile"):
         stale = dict(current_sidecar)

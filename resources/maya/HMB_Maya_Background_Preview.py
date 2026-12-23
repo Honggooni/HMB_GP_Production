@@ -45,7 +45,8 @@ FULL_SMOOTH_VIEWPORT_QUALITY_PROFILE = "hmb_full_smooth_geometry_v2"
 SMOOTH_PREVIEW_GEOMETRY_BUDGET_FACES = 30_000_000
 SMOOTH_PREVIEW_GEOMETRY_BUDGET_POLICY = "hmb_smooth_preview_geometry_budget_v1"
 ORIGINAL_VIEWPORT_QUALITY_PROFILE = FULL_SMOOTH_VIEWPORT_QUALITY_PROFILE
-ORIGINAL_CONTACT_SHADOW_PROFILE = "maya-original-ground-mesh-contact-v1"
+ORIGINAL_CONTACT_SHADOW_PROFILE = "maya-original-ground-mesh-contact-v2"
+_CONTACT_REACH = 0.05
 ORIGINAL_MATERIAL_OVERRIDE_PROFILE = (
     "maya-midgray-solid-studio-v11-native-set"
 )
@@ -1343,7 +1344,7 @@ def _proxy_manager_for_dag_node(node):
     return "", reference_node
 
 
-def _read_job_bindings(job):
+def _read_job_bindings(job, exact_surfaces=False):
     raw_bindings = job.get("bindings") if isinstance(job, dict) else []
     if not isinstance(raw_bindings, list):
         raw_bindings = []
@@ -1381,7 +1382,15 @@ def _read_job_bindings(job):
             continue
         resolve_name = full_dag_path or group_name
         try:
-            root = _resolve_group_root(resolve_name)
+            if exact_surfaces:
+                # A selected shape is narrower than its transform when sibling
+                # surfaces share that transform. Do not silently promote it.
+                candidates = _find_named_nodes(resolve_name)
+                if len(candidates) != 1 or cmds.nodeType(candidates[0]) not in ("transform", "joint", "mesh", "nurbsSurface"):
+                    raise RuntimeError("Original color needs one unambiguous Maya target: " + resolve_name)
+                root = candidates[0]
+            else:
+                root = _resolve_group_root(resolve_name)
         except Exception as exc:
             errors.append(str(exc))
             continue
@@ -1402,7 +1411,7 @@ def _read_job_bindings(job):
             except Exception:
                 resolved_uuid = ""
             if (
-                resolved_uuid
+                (resolved_uuid or exact_surfaces)
                 and resolved_uuid != maya_uuid
                 and not (
                     proxy_manager
@@ -5827,12 +5836,94 @@ class _OriginalLambertOverrideController(object):
         self.report["status"] = "applied"
         return dict(self.report)
 
-    def _create_lambert(self):
-        shader = cmds.shadingNode("lambert", asShader=True, name="HMB_Original_Midgray_Lambert#")
+    def _apply_original_colors(self):
+        """Tint only explicitly bound Original body members after the authored Set split."""
+        raw = self.job.get("original_color_bindings", [])
+        if raw == []:
+            return
+        if not isinstance(raw, list):
+            raise RuntimeError("Original Color Assignment must be a list.")
+        _load_marker_catalog(self.job)
+        bindings = _read_job_bindings({"bindings": raw}, exact_surfaces=True)
+        if len(bindings) != len(raw):
+            raise RuntimeError("Original Color Assignment contains an empty or disabled row.")
+
+        # The same parent-before-child order as Mask lets a nested assignment
+        # override just its subtree. Never narrow the Original viewport scope.
+        targets = {}
+        for binding in bindings:
+            color = binding["color"]
+            root = binding["subject_root"]
+            if color not in MARKER_COLORS or not root.startswith("|"):
+                raise RuntimeError("Original requires a solid color and an exact Maya path: " + root)
+            matches = [shape for shape in self.scope_shapes if shape == root or shape.startswith(root + "|")]
+            if not matches:
+                raise RuntimeError("Original color target has no matching renderable surface: " + root)
+            for shape in matches:
+                if shape not in self.material_pass_shapes_snapshot:
+                    targets[shape] = color
+
+        # Resolve the actual body SGs *after* an eye/body split. A single SG
+        # may span assets or several exact face ranges under one transform.
+        groups = set()
+        for shape in targets:
+            groups.update(_shape_shading_groups(shape))
+        shaders = {}
+        resolved = set()
+        colored = set()
+        for group in sorted(groups):
+            if group not in self.membership_snapshot and group not in self.created_nodes:
+                raise RuntimeError("Original color targets an untracked material: " + group)
+            members = self._group_members(group)
+            by_color = {}
+            for member in members:
+                if (group, member) in self.inactive_intermediate_members:
+                    continue
+                shape = self._member_shape(member)
+                if shape not in targets:
+                    continue
+                resolved.add(shape)
+                if group in self.report.get("static_transmission", {}):
+                    # As in the neutral pass, keep the native transparent surface.
+                    continue
+                colored.add(shape)
+                by_color.setdefault(targets[shape], []).append(member)
+            alpha = self.report.get("spatial_transmission", {}).get(group, "")
+            remaining = set(members)
+            for color, selected in by_color.items():
+                key = (color, alpha)
+                if key not in shaders:
+                    shader = self._create_lambert(MARKER_COLORS[color])
+                    if alpha:
+                        _connect_authored_transparency(self._native_coverage_source(alpha), shader + ".transparency")
+                    shaders[key] = shader
+                if len(selected) == len(members):
+                    _original_connect(shaders[key] + ".outColor", group + ".surfaceShader")
+                    continue
+                split = self._create_split_group(shaders[key])
+                # Register before forceElement, which can partially succeed.
+                # Restore these splits before the earlier authored Set split.
+                self.split_memberships.append((group, selected))
+                cmds.sets(selected, edit=True, forceElement=split)
+                remaining.difference_update(selected)
+                if self._group_members(group) != sorted(remaining) or self._group_members(split) != sorted(selected):
+                    raise RuntimeError("Original color split changed unrelated memberships: " + group)
+        if resolved != set(targets):
+            raise RuntimeError("Original color has unresolved material assignments: " +
+                               ", ".join(sorted(set(targets) - resolved)))
+        self.report["original_color_lambert_count"] = len(shaders)
+        self.report["original_color_shape_count"] = len(colored)
+
+    def _create_lambert(self, color=None):
+        # Original's usual 0.22 fill for a 0.5 body, scaled per channel to
+        # retain the same soft lighting without washing out the chosen hue.
+        name = "HMB_Original_Color_Lambert#" if color is not None else "HMB_Original_Midgray_Lambert#"
+        rgb = color if color is not None else (0.5, 0.5, 0.5)
+        shader = cmds.shadingNode("lambert", asShader=True, name=name)
         self.created_nodes.append(shader)
-        for attribute, value in (("color", (0.5, 0.5, 0.5)),
+        for attribute, value in (("color", rgb),
                                  ("ambientColor", (0.0, 0.0, 0.0)),
-                                 ("incandescence", (0.22, 0.22, 0.22)),
+                                 ("incandescence", tuple(channel * 0.44 for channel in rgb)),
                                  ("transparency", (0.0, 0.0, 0.0))):
             plug = shader + "." + attribute
             _original_set_vector(plug, value)
@@ -5847,7 +5938,8 @@ class _OriginalLambertOverrideController(object):
                 cmds.setAttr(plug, value)
                 if abs(float(cmds.getAttr(plug)) - value) > 1.0e-6:
                     raise RuntimeError("Original solid shader value could not be verified: " + attribute)
-        self.report["opaque_surface_verified"] = True
+        if color is None:
+            self.report["opaque_surface_verified"] = True
         return shader
 
     def _restore(self):
@@ -6017,6 +6109,7 @@ class _OriginalLambertOverrideController(object):
                     raise RuntimeError("Original solid override changed shadingEngine membership.")
                 self.report["swapped_shading_engine_count"] += 1
             self.report["source_material_count"] = len(source_materials)
+            self._apply_original_colors()
             for destination, sources in self.eye_connection_snapshot.items():
                 expected = self.eye_fallback_expected_connections.get(destination, sources)
                 if sorted(_incoming_source_plugs(destination)) != sorted(expected):
@@ -6091,16 +6184,20 @@ def _original_footprints(points, up, width):
 def _original_contact_patch(hit, sample, center, radii, width, up, vertices, alpha, triangles):
     """Project a feathered footprint onto the same mesh, clipping at ledges."""
     u, v = (up + 1) % 3, (up + 2) % 3
-    tolerance = width * 0.04
+    tolerance = width * _CONTACT_REACH
     support = hit(sample, tolerance)
     if support is None:
         return False
     gap = sample[up] - support[up]
-    strength = 0.42 * (1.0 - max(0.0, gap) / tolerance)
-    if abs(gap) >= tolerance or strength <= 0:
+    # Preserve the original core and penetration cutoff. Only the faint
+    # outer quarter of the falloff gains reach, with zero slope at the end.
+    if gap <= -width * 0.04 or gap >= tolerance:
         return False
+    strength = 0.42 * (1.0 - max(0.0, gap) / (width * 0.04))
+    if gap > width * 0.03:
+        strength = 0.105 * ((tolerance - gap) / (tolerance - width * 0.03)) ** 2
     root = hit(center, tolerance)
-    if root is None or abs(center[up] - root[up]) >= tolerance:
+    if root is None or not -width * 0.04 < center[up] - root[up] < tolerance:
         return False
 
     def add(point, opacity):
@@ -6115,7 +6212,7 @@ def _original_contact_patch(hit, sample, center, radii, width, up, vertices, alp
     origin = add(root, strength)
     previous = [origin] * 16
     inner_fraction = 0.0
-    for fraction, opacity in ((0.45, 0.75), (0.72, 0.32), (1.0, 0.0)):
+    for fraction, opacity in ((0.45, 0.75), (0.72, 0.32), (0.94, 0.06), (1.15, 0.0)):
         ring = []
         for i, inner in enumerate(previous):
             angle = i * math.pi / 8
@@ -6214,7 +6311,7 @@ class _OriginalContactShadows(object):
                     break
                 if asset is not None and asset == floor_asset:
                     continue
-                if upper[up] < lo[up] - width * 0.04 or lower[up] > hi[up]:
+                if upper[up] < lo[up] - width * _CONTACT_REACH or lower[up] > hi[up]:
                     continue
                 if any(upper[a] < lo[a] or lower[a] > hi[a] for a in horizontal):
                     continue
@@ -18745,6 +18842,8 @@ def run(job_path, _snapshot_job=None, _opened_scene=None):
             payload["viewport_quality_report"] = quality_report
         if apply_original_lambert_override:
             payload["assignment_mode"] = ORIGINAL_LAMBERT_ASSIGNMENT_MODE
+            if job.get("original_color_bindings"):
+                payload["original_color_bindings"] = job["original_color_bindings"]
             payload["original_contact_shadow_profile"] = ORIGINAL_CONTACT_SHADOW_PROFILE
             payload["original_material_override_profile"] = (
                 ORIGINAL_MATERIAL_OVERRIDE_PROFILE

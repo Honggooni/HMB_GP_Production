@@ -213,6 +213,34 @@ finally:
     runner.cmds = original_cmds
 
 
+# The optional solid palette belongs to Original only. Never turn it into a
+# Mask job or accidentally hide unbound geometry by applying the Mask scope.
+for colors in ([], [dict(group_name="Hero", full_dag_path="|Hero", color="Red", asset_id="hero")]):
+    with tempfile.TemporaryDirectory(prefix="hmb_original_palette_") as directory:
+        path, job = make_job(Path(directory), apply_marker_shaders=False,
+                             apply_original_lambert_override=True,
+                             original_material_override_profile=runner.ORIGINAL_MATERIAL_OVERRIDE_PROFILE,
+                             generate_depth_playblast=False, generate_motion_guide=False,
+                             **({"original_color_bindings": colors} if colors else {}))
+        calls = []
+        with (mocked_capture(EvaluationCmds(), calls),
+              mock.patch.object(runner, "_OriginalLambertOverrideController") as controller,
+              mock.patch.object(runner, "_OriginalContactShadows") as shadows):
+            controller.return_value.report = {"eye_textures_enabled": False}
+            controller.return_value.finish.return_value = controller.return_value.report
+            shadows.return_value.report = {}
+            result = runner.run(str(path))
+            assert result["ok"]
+            controller.return_value.apply.assert_called_once()
+            controller.return_value.finish.assert_called_once()
+            shadows.assert_called_once_with(controller.return_value)
+        assert "assigned_scope" not in calls and "marker_shaders" not in calls
+        payload = runner._read_json(job["sidecar_path"])
+        assert payload["assignment_mode"] == runner.ORIGINAL_LAMBERT_ASSIGNMENT_MODE
+        assert payload["original_material_override_profile"] == runner.ORIGINAL_MATERIAL_OVERRIDE_PROFILE
+        assert payload["markers"] == []
+        assert payload.get("original_color_bindings") == (colors or None)
+
 # Every role captures the exact fractional timing and only its requested pass.
 # Both serial and explicit DG retries restore each possible previous mode.
 for prior in ("parallel", "serial", "off"):

@@ -82,9 +82,22 @@ def check_contact_shadows():
             ) for vertex, center, radii in feet)
             return count, vertices, alpha, triangles
 
-        # No mesh, an airborne sole, and a deeply intersecting prop.
-        for h in (None, 26.9, 27.2):
+        # No mesh, an airborne sole, and deeply intersecting props.
+        for h in (None, 26.89, 27.09, 27.2):
             assert project(lambda point, distance: None if h is None else sample(point[0], h))[0] == 0
+        # Extend only the feather. The pressure at contact and at 2% of
+        # width must not increase. A real surface just past 4% gets a hint.
+        for gap, peak in ((0.0, 0.42), (0.04, 0.21), (0.06, 0.105), (0.09, 0.0065625)):
+            def plane(point, distance):
+                if abs(point[up] - (27 - gap)) > distance:
+                    return None
+                return sample(point[0], 27 - gap, point[3 - up])
+
+            count, vertices, alpha, triangles = project(plane)
+            assert count == 2 and abs(max(alpha) - peak) < 1e-8
+            edge = max(p[0] for p in vertices)
+            assert abs(edge - (1 + 1.15 * 0.34)) < 1e-6
+            assert max(a for p, a in zip(vertices, alpha) if p[0] >= 1.34) < 0.03
         # Only the left foot has a floor. No triangles may overhang its edge.
         count, vertices, alpha, triangles = project(
             lambda point, distance: point if point[0] <= -0.9 else None
@@ -841,6 +854,75 @@ def add_surface(fake, path, kind="mesh"):
     return path
 
 
+def check_original_colors(folder):
+    catalog = json.loads((ROOT / "resources/picker/HMB_Marker_Catalog.json").read_text("utf-8"))
+    fake = EyeMidgrayCmds(folder)
+    other = add_surface(fake, "|hero:ROOT2|body|shape")
+    fake.node_types["|empty"] = "transform"
+    fake.members["browSG"].insert(0, other)
+    scope = [fake.EYE_LEFT, fake.EYE_RIGHT, fake.BODY, fake.BROW, other]
+    before = fake.snapshot()
+    eyes = fake.authored_eye_snapshot()
+    rows = [{"subject_root": fake.BODY_OWNER, "color": "Green"},
+            {"subject_root": "|hero:ROOT", "color": "Pink"}]
+
+    def new_controller(bindings):
+        controller = controller_for(fake, scope)
+        controller.job.update(original_color_bindings=bindings, marker_catalog_snapshot=catalog,
+                              marker_catalog_version=catalog["version"])
+        return controller
+
+    def shader_for(shape):
+        group, = fake.listSets(type=1, object=shape)
+        return fake.connections[group + ".surfaceShader"].split(".")[0]
+
+    controller = new_controller(rows)
+    report = controller.apply()
+    assert report["original_color_shape_count"] == report["original_color_lambert_count"] == 2
+    assert report["temporary_lambert_count"] == 1
+    assert fake.authored_eye_snapshot() == eyes
+    for shape, rgb in ((fake.BROW, runner.MARKER_COLORS["Pink"]), (fake.BODY, (0., 1., 0.)),
+                       (other, (0.5, 0.5, 0.5))):
+        shader = shader_for(shape)
+        assert fake.values[shader + ".color"] == [rgb]
+        assert fake.values[shader + ".diffuse"] == 0.45
+        assert fake.values[shader + ".incandescence"] == [tuple(channel * 0.44 for channel in rgb)]
+    assert controller.finish()["restore_ok"]
+    assert fake.snapshot() == before
+
+    for invalid in ([dict(rows[0], color="Direction Checker")], [dict(rows[0], subject_root="|missing")],
+                    [dict(rows[0], subject_root="|empty")], [dict(rows[0], maya_uuid="old-object")],
+                    [rows[0], rows[0]]):
+        try:
+            new_controller(invalid).apply()
+        except RuntimeError:
+            assert fake.snapshot() == before
+        else:
+            raise AssertionError("Invalid Original color assignment accepted")
+
+    # Maya may move one face before reporting failure. Both levels of SG
+    # splitting must roll back, including the earlier shared eye/body split.
+    fake.split_moves = 0
+    fake.fail_split_after = len(fake.BODY_MEMBERS) + 1
+    try:
+        new_controller(rows).apply()
+    except RuntimeError:
+        assert fake.snapshot() == before
+    else:
+        raise AssertionError("Partial Original color assignment failure ignored")
+
+    fake.fail_split_after = 0
+    sibling = add_surface(fake, "|hero:ROOT2|body|secondShape")
+    fake.members["browSG"].append(sibling)
+    scope.append(sibling)
+    before = fake.snapshot()
+    direct = new_controller([{"subject_root": sibling, "color": "Green"}])
+    assert direct.apply()["original_color_shape_count"] == 1
+    assert fake.values[shader_for(sibling) + ".color"] == [(0., 1., 0.)]
+    assert fake.values[shader_for(other) + ".color"] == [(0.5, 0.5, 0.5)]
+    assert direct.finish()["restore_ok"] and fake.snapshot() == before
+
+
 def check_set_viewport_still(mask, shader, surface_input, utility, color_input, control):
     # The same Set graph must work in both passes, regardless of shader type.
     with mock.patch.object(Path, "write_bytes"):
@@ -1451,6 +1533,7 @@ with tempfile.TemporaryDirectory(prefix="hmb-authored-eye-") as texture_root:
         else:
             raise AssertionError("Unreadable pass-set membership must fail before material edits.")
 
+    check_original_colors(texture_directory)
     eyes = EyeMidgrayCmds(texture_directory)
     original_eye_graph = eyes.authored_eye_snapshot()
     all_before = eyes.snapshot()

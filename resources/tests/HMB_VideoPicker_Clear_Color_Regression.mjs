@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 
 const source = fs.readFileSync(new URL("../../widgets/HMBVideoPickerLibraryWidget_v032.js", import.meta.url), "utf8");
-const picker = await import(`data:text/javascript;base64,${Buffer.from(source + '\nexport { outlinerHtml };').toString('base64')}`);
+const picker = await import(`data:text/javascript;base64,${Buffer.from(source + '\nexport { outlinerHtml, normalize };').toString('base64')}`);
 const binding = (path, color) => ({ full_dag_path: path, maya_uuid: `uuid-${path}`, color, enabled: true, group_name: path, video_slot: 1 });
 const initial = {
   scene_path: "C:/scene.mb", active_picker_shot_uuid: "shot-1", active_slot_count: 1,
@@ -31,6 +31,51 @@ for (const key of ["outliner_nodes", "slot_visibility", "depth_settings", "picke
   assert.deepEqual(cleared[key], before[key], key);
 }
 assert.deepEqual(cleared.slot_assignments[1], before.slot_assignments[1]);
+
+// Original reuses the existing assignments independently of the Mask output.
+// A legacy save or a malformed checkbox value must retain the original materials.
+assert.equal(picker.normalize({}).original_use_mask_colors, false);
+assert.equal(picker.normalize({original_use_mask_colors:"false"}).original_use_mask_colors, false);
+const owner = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+const other = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+const shots = [owner, other].map((shot_uuid,i)=>({shot_uuid, number:i+1, name:"Shot "+(i+1)}));
+const authored = picker.normalize({
+  ...initial, runtime_instance_id:"original-colors", active_picker_shot_uuid:owner, picker_scene_owner_uuid:owner,
+  shot_publisher_instance_uuid:"11111111-1111-4111-8111-111111111111", channel_uuid:"22222222-2222-4222-8222-222222222222",
+  shot_uuid:owner, shot_selections:shots,
+  picker_shots:shots.map(({shot_uuid,...row})=>({...row, workspace_uuid:shot_uuid, bound_shot_uuid:shot_uuid})),
+  original_enabled:true, mask_enabled:false, original_use_mask_colors:true,
+});
+const otherShot = picker.hmbSwitchLocalPickerShot(authored, other);
+assert.equal(otherShot.active_picker_shot_uuid, other);
+assert.equal(otherShot.original_use_mask_colors, false);
+const reopened = picker.hmbSwitchLocalPickerShot(picker.normalize(JSON.stringify(otherShot)), owner);
+assert.equal(reopened.original_use_mask_colors, true);
+assert.equal(reopened.mask_enabled, false);
+assert.deepEqual(reopened.slot_assignments, authored.slot_assignments);
+const originalCleared = picker.hmbPickerClearOutlinerColor(reopened, "|A");
+assert.equal(originalCleared.original_use_mask_colors, true);
+assert.deepEqual(originalCleared.slot_assignments[0].bindings.map(b=>b.full_dag_path), ["|B","|A|Mesh"]);
+const colorsToggle = {checked:false, disabled:false}, maskToggle = {checked:true, disabled:false};
+const outputDom = {querySelector: selector => ({"#original-mask-colors-toggle":colorsToggle, "#mask-playblast-toggle":maskToggle})[selector]};
+picker.hmbApplyPickerOutputChoicesToDom(outputDom, reopened);
+assert.deepEqual(colorsToggle, {checked:true,disabled:false});
+assert.equal(maskToggle.checked, false);
+picker.hmbApplyPickerOutputChoicesToDom(outputDom, {...reopened, original_enabled:false});
+assert.deepEqual(colorsToggle, {checked:true,disabled:true}, "Omitting Original preserves the checkbox preference");
+picker.hmbApplyPickerOutputChoicesToDom(outputDom, reopened, true);
+assert.equal(colorsToggle.disabled, true);
+const draft = {};
+const stale = {...reopened, original_use_mask_colors:false};
+picker.hmbRememberPickerInteractionDraft(draft, reopened, stale);
+picker.hmbStampPickerInteractionDraft(draft, {...reopened,state_revision:8,state_published_at_ms:90});
+assert.equal(picker.hmbProtectPickerInteractionDraft(draft, stale).state.original_use_mask_colors, true);
+assert.equal(picker.hmbProtectPickerInteractionDraft(draft, otherShot).state.original_use_mask_colors, false);
+for (const action of ["render_snapshot", "run_video"]) {
+  const payload = source.split(`dispatchCommand("${action}", {`)[1]?.split('}, "", { reserveVisibility: true });')[0];
+  assert.match(payload, /authoring_state:\s*\{[^]*?original_use_mask_colors:\s*currentLocal\.original_use_mask_colors === true,/);
+  assert.match(payload, /slot_assignments: Array\.isArray\(currentLocal\.slot_assignments\)/);
+}
 
 const multi = picker.hmbPickerSelectOutlinerPath(state, "|B", { ctrlKey: true });
 const multiCleared = picker.hmbPickerClearOutlinerColor(multi, "|A");
