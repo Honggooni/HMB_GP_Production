@@ -651,6 +651,24 @@ async def exercise(engine, directory):
         node = flow.nodes[created.node_name]
         assert node is not old_node
         await await_bash_settled(engine)
+        # Only the editor may subscribe to the header. Simulate a stale
+        # canvas subscription and an absent header on a restored scene.
+        header = node.get_parameter_by_name(target.HEADER_PARAMETER)
+        editor = node.get_parameter_by_name("bash_image")
+        old_header, = header.find_elements_by_type(target.Widget)
+        old_editor, = editor.find_elements_by_type(target.Widget)
+        header.remove_trait(old_header)
+        old_editor.synced_parameters = ["output_file"]
+        node._hmb_restore_current_ui()
+        fixed_header, = header.find_elements_by_type(target.Widget)
+        fixed_editor, = editor.find_elements_by_type(target.Widget)
+        assert header.ui_options["widget"] == editor.ui_options["widget"] == "HMBImageBashWidget"
+        assert header.ui_options["library"] == editor.ui_options["library"] == "HMB_GP_Production"
+        assert not header.ui_options.get("synced_parameters")
+        assert editor.ui_options["synced_parameters"] == [target.HEADER_PARAMETER]
+        node._hmb_restore_current_ui()
+        assert list(header.find_elements_by_type(target.Widget)) == [fixed_header]
+        assert list(editor.find_elements_by_type(target.Widget)) == [fixed_editor]
         restored_project = node.get_parameter_value("bash_image")
         assert restored_project == committed, (restored_project, committed)
         assert node.get_parameter_value("comp_on_run") is False

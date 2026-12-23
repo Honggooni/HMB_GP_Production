@@ -145,8 +145,10 @@ BROWSER_CHECKS = (
     "HMB_Shot_Basket_Creation_Widget_Regression.mjs",
 )
 
+INDEPENDENCE_CHECK = "verify_hmb_local_independence.py"
 WORKFLOW_SCOPED_CHECKS = (
-    ("HMB_Team_Git_Offer_Host_Regression.py", {}),
+    ("HMB_Widget_Restore_Regression.py", {}),
+    (INDEPENDENCE_CHECK, {}),
     ("HMB_Desktop031_Workflow_Envelope_Host_Regression.py", {}),
     ("HMB_Seedance_Standalone_Host_Regression.py", {}),
     ("HMB_Agent_Model_Identity_Host_Regression.py", {}),
@@ -196,7 +198,8 @@ def check_inventory() -> dict[str, str]:
     if len(names) != len(set(names)) or set(LIBRARY_CHECKS.values()) - set(names):
         raise ValueError("Upgrade check coverage is duplicate or incomplete")
     for name in names:
-        if not (TESTS / name).is_file():
+        directory = ROOT / "tools" if name == INDEPENDENCE_CHECK else TESTS
+        if not (directory / name).is_file():
             raise ValueError(f"Missing mandatory upgrade check: {name}")
     descriptor = json.loads((ROOT / "griptape-nodes-library.json").read_bytes())
     shipped = {item["class_name"] for item in descriptor["nodes"]}
@@ -496,6 +499,7 @@ def _run_checks(candidate: Path, standard: Path, output: Path, receipts: Path, n
         result["reviewed_stock_entry_sha256"] = digest(reviewed_stock_entry)
         if legacy_editor_fixture is not None:
             result["legacy_fixture_sha256"] = digest(legacy_editor_fixture)
+        bundled_node_modules = Path.home() / ".cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules"
         for script, reports in host_checks:
             folder = output / Path(script).stem
             folder.mkdir()
@@ -504,6 +508,15 @@ def _run_checks(candidate: Path, standard: Path, output: Path, receipts: Path, n
             with (folder / "test.log").open("wb") as log:
                 try:
                     command = [str(python), "-B", str(TESTS / script)]
+                    if script == INDEPENDENCE_CHECK:
+                        # Use the candidate SDK and isolated homes. Reopen every
+                        # node before testing the actual restored widget controls.
+                        env.update({key: os.environ[key] for key in ("USERPROFILE", "LOCALAPPDATA", "APPDATA")})
+                        env.update(NODE_PATH=os.environ.get("NODE_PATH", str(bundled_node_modules)),
+                                   HMB_REVIEWED_SDK_VERSION=result["identity"]["sdk"])
+                        command = [str(python), "-I", "-B", "-X", "utf8", str(ROOT / "tools" / script),
+                                   "--desktop", str(candidate), "--library", str(ROOT), "--out", str(folder),
+                                   "--stage-overlay", str(reviewed_header), "--widgets-only", "--node", node]
                     if script in OUT_ARGUMENT_CHECKS:
                         command += ["--out", str(folder / "evidence")]
                     check = subprocess.run(command, cwd=folder, env=env,
@@ -511,7 +524,6 @@ def _run_checks(candidate: Path, standard: Path, output: Path, receipts: Path, n
                     result["checks"][script] = required_check_outcome(check.returncode, folder / "test.log")
                 except subprocess.TimeoutExpired:
                     result["checks"][script] = "timeout"
-        bundled_node_modules = Path.home() / ".cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules"
         for script in browser_checks:
             folder = output / Path(script).stem
             folder.mkdir()

@@ -577,7 +577,7 @@ def _saved_gallery_clips(target, record):
             continue
 
 
-def _binding_gallery_rows(node, cards, channel, current, shots, hidden):
+def _binding_gallery_rows(node, cards, channel, current, shots, hidden, scanned=None):
     """Read the Generator's own local Shot indexes for preview, never upload proof."""
     from _hmb_client_review_media import _expanded_records, _gallery_scope, _gallery_source
     from _hmb_generator_rows import HISTORY, key
@@ -599,6 +599,8 @@ def _binding_gallery_rows(node, cards, channel, current, shots, hidden):
             history = hidden[uid][1].get(HISTORY) if uid in hidden else {}
         else:
             continue
+        if scanned is not None:
+            scanned.add(uid)
         for card, rec in _expanded_records(scope, history if isinstance(history, dict) else {}).items():
             item = cards.items.get(card, {}) if uid == current else {}
             if item.get("unavailable"):
@@ -667,11 +669,46 @@ def _cut_update(state, entry, *, primary=False):
                       and existing.get("shot_uuid") != entry.get("shot_uuid"))
         existing.update({k: v for k, v in entry.items() if (v or k not in existing)
                          and not (keep_owner and k in {"shot_uuid", "shot_name", "model"})})
+        if entry.get("from_generator") is False:
+            existing["from_generator"] = False
+            existing.pop("timeline_only", None)
     if primary:
         state["cut_primary"] = entry["id"]
         if "timeline" not in state:
             state["timeline"] = [{"id": entry["id"], "b": 1, "e": entry["frames"],
                                   "g": normalize_settings(state["settings"]), "mute": False}]
+
+
+def _cut_sync_gallery(state, scanned, retained, replaced):
+    """Reconcile only the generator scopes actually read. Edits own their old clip IDs."""
+    if not scanned:
+        return False
+    cuts = {cut["id"] for cut in state.get("timeline", [])}
+    cuts.add(state.get("cut_primary"))
+    changed = False
+    kept = []
+    for row in state.get("gallery", []):
+        uid = row.get("shot_uuid", "")
+        # Older saves have no origin flag. Manual gallery imports have
+        # neither a shot owner nor a Generator model.
+        generated = row.get("from_generator", bool(uid) or row.get("model") not in ("", "Local", None))
+        if generated and uid in scanned and row["id"] not in retained:
+            if row["id"] not in cuts:
+                changed = True
+                continue
+            if not row.get("timeline_only"):
+                row["timeline_only"] = True
+                changed = True
+            if row["path"].casefold() in replaced and row.get("url"):
+                # The old cut must never silently play a new file at the same path.
+                row["url"] = ""
+                changed = True
+        elif row["id"] in retained and row.pop("timeline_only", None):
+            changed = True
+        kept.append(row)
+    if changed:
+        state["gallery"] = kept
+    return changed
 
 
 def _cut_selection(state, raw):
@@ -2582,7 +2619,11 @@ class HMBColorLUTLibrary(DataNode):
                 if (not path.is_absolute() or path.suffix.lower() not in {".mp4",".mov",".webm",".mkv",".avi",".m4v"}
                         or _digest([str(path).casefold(),r.get("stamp")]) != r.get("id")):
                     raise ValueError()
-                rows.append({k:r[k] for k in ("id","path","name","stamp","frames","fps","duration","model","shot_uuid","shot_name") if k in r})
+                row = {k:r[k] for k in ("id","path","name","stamp","frames","fps","duration","model","shot_uuid","shot_name") if k in r}
+                for flag in ("from_generator", "timeline_only"):
+                    if type(r.get(flag)) is bool:
+                        row[flag] = r[flag]
+                rows.append(row)
             if rows:
                 state["gallery"] = rows
                 # Binding can import sibling clips before its own Generator
@@ -2606,10 +2647,10 @@ class HMBColorLUTLibrary(DataNode):
                 state.pop(key, None)
             LOGGER.warning("Invalid saved cut list, restoring the active source only")
 
-    def _cut_candidates(self):
+    def _cut_candidates(self, *, scanned=None):
         """Only retained, visible cards from generators in this open flow."""
         return [(rec["path"], shot, rec.get("model", ""), url)
-                for rec, shot, url in self._cut_gallery_rows(public=False)]
+                for rec, shot, url in self._cut_gallery_rows(public=False, scanned=scanned)]
 
     def _cut_public_records(self):
         """Return copies of retained public generation records, never widget or timeline claims."""
@@ -2627,7 +2668,7 @@ class HMBColorLUTLibrary(DataNode):
             records.append(copy.deepcopy(rec))
         return records
 
-    def _cut_gallery_rows(self, *, public):
+    def _cut_gallery_rows(self, *, public, scanned=None):
         from _hmb_client_review_media import _gallery_index, _gallery_record_id, _gallery_scope
         from _hmb_shot_routing import _same_flow_nodes, _subscription_for
         state = self._hmb_color_lut_state
@@ -2658,10 +2699,12 @@ class HMBColorLUTLibrary(DataNode):
                 from _hmb_generator_rows import saved_shots
                 hidden = saved_shots(node, channel)
             if bound:
-                yield from _binding_gallery_rows(node, cards, channel, sub.shot_uuid, shots, hidden)
+                yield from _binding_gallery_rows(node, cards, channel, sub.shot_uuid, shots, hidden, scanned)
                 continue
             for uid in shots if hidden else (sub.shot_uuid,):
                 shot = shots.get(uid, {})
+                if scanned is not None:
+                    scanned.add(shot.get("shot_uuid", ""))
                 if uid == sub.shot_uuid:
                     if public:
                         scope = _gallery_scope({"channel_uuid": channel, "shot_uuid": uid}) if uid else ""
@@ -2713,34 +2756,64 @@ class HMBColorLUTLibrary(DataNode):
             if automatic and getattr(self,"_worker",None) and self._worker.is_alive():
                 return
             ticket = self._cut_refresh_id = uuid.uuid4().hex
-            existing = {row["path"]:row for row in state.get("gallery",[])}
-            choices = [(p, {}, "Local", "") for p in requested]
-            if not requested:
-                choices += [(p, {"name":r.get("shot_name"),"shot_uuid":r.get("shot_uuid")},r.get("model",""),"")
-                            for p,r in existing.items() if not r.get("url")]
+            existing = {row["path"].casefold():row for row in state.get("gallery",[])}
+            refresh = not requested and not automatic
             def current():
                 return (not self._hmb_node_deleted and ticket == self._cut_refresh_id and key == _selection_key(state)
                         and not (cancel and cancel.is_set()))
         def load():
             # Read persisted card IDs on the gallery worker to keep editor
             # clicks and render callbacks responsive.
+            scanned, retained, replaced = set(), set(), set()
+            choices = [(str(p), {}, "Local", "", "import") for p in requested]
             if not requested and current():
                 try:
-                    choices.extend(self._cut_candidates())
+                    choices.extend((*item, "generator") for item in self._cut_candidates(scanned=scanned))
                 except Exception:
+                    scanned.clear()
                     LOGGER.debug("Generator cards are not ready",exc_info=True)
+                # A fresh card at a reused filename takes precedence over
+                # reopening the now-stale version from a saved gallery.
+                choices.extend((r["path"], {"name":r.get("shot_name"),"shot_uuid":r.get("shot_uuid")},
+                                r.get("model",""), "", "restore")
+                               for r in existing.values() if not r.get("url"))
             seen = set()
             added = failed = 0
-            for p,shot,model,preview in choices:
+            pending = []
+            def include(record):
+                if not state["source"].get("path") and not state["shot"].get("shot_uuid") and not self._pending_source_key:
+                    self._queue_source({"path":record["path"]})
+                _cut_update(state, record)
+            for p,shot,model,preview,origin in choices:
                 if not current():
                     return
-                if p in seen or (automatic and existing.get(p,{}).get("url")):
+                path_key = p.casefold()
+                if path_key in seen:
                     continue
-                seen.add(p)
+                seen.add(path_key)
+                previous = existing.get(path_key)
                 try:
+                    if previous and origin == "generator" and previous.get("url"):
+                        if automatic:
+                            continue
+                        if previous["stamp"] == _cut_stamp(Path(p)):
+                            retained.add(previous["id"])
+                            continue
                     info = probe_source(p)
                     media = Path(info["path"])
                     record = _cut_entry({**info,"url":_media_url(media)},shot,model)
+                    if previous and previous["id"] != record["id"]:
+                        replaced.add(path_key)
+                        if origin == "restore":
+                            continue
+                    if origin == "generator":
+                        retained.add(record["id"])
+                    if origin == "import" and previous and previous.get("timeline_only"):
+                        # Explicitly re-importing a hidden timeline file
+                        # makes it a manual gallery source again.
+                        record["from_generator"] = False
+                    elif origin != "restore" and (not previous or previous["id"] != record["id"]):
+                        record["from_generator"] = origin == "generator"
                     if media.suffix.lower()==".mov" and (info.get("video_codec")!="h264" or info.get("pixel_format") not in ("yuv420p","yuvj420p")):
                         if preview:
                             record["url"] = preview
@@ -2750,26 +2823,31 @@ class HMBColorLUTLibrary(DataNode):
                             folder = Path(self._cut_preview_dir.name)/record["id"]
                             folder.mkdir(exist_ok=True)
                             record["url"] = _media_url(make_mov_preview(media,info,folder,cancel or self._cut_cancel))
+                    if refresh:
+                        # Reconcile the complete snapshot together. A later
+                        # refresh or Shot switch invalidates this ticket.
+                        pending.append(record)
+                        continue
                     with self._lock:
                         if not current():
                             return
-                        if not state["source"].get("path") and not state["shot"].get("shot_uuid") and not self._pending_source_key:
-                            self._queue_source({"path":str(media)})
-                        previous = existing.get(p)
-                        if previous and previous["id"] != record["id"] and not requested:
-                            failed += 1
-                            continue
-                        _cut_update(state,record)
+                        include(record)
                         added += 1
                         if added==1 or added%5==0:
                             state["revision"] += 1
                             self._publish()
                 except Exception:
+                    if previous and origin == "generator":
+                        retained.add(previous["id"])
                     failed += 1
                     LOGGER.debug("Color LUT gallery item unavailable",exc_info=True)
             with self._lock:
                 if current():
-                    if added or (failed and not automatic):
+                    for record in pending:
+                        include(record)
+                    added += len(pending)
+                    synced = refresh and _cut_sync_gallery(state, scanned, retained, replaced)
+                    if synced or added or (failed and not automatic):
                         state["revision"] += 1
                         self._remember_selection()
                         if failed and not automatic:
@@ -3240,9 +3318,6 @@ class HMBColorLUTLibrary(DataNode):
                 except ValueError as exc:
                     self._status("blocked", str(exc))
                     return
-            if action=="refresh_cut_gallery":
-                self._cut_load_gallery()
-                return
             if action in {"export", "export_upload", "browse_video", "upload_web"} and self._worker is not None and self._worker.is_alive():
                 self._status("busy", "A local operation is already running.")
                 return
@@ -3259,6 +3334,13 @@ class HMBColorLUTLibrary(DataNode):
             if isinstance(authored, Mapping) and _selection_key(authored) != _selection_key(captured):
                 # Delayed buttons belong to their original Project/Shot.
                 # Cancellation was handled above and may still stop that job.
+                return
+            if action == "refresh_cut_gallery":
+                # A cut can be inserted just before the click. Keep that
+                # edit even when the Generator has since removed its card.
+                if self._capture_picker_edits(authored):
+                    self._remember_selection()
+                    self._cut_load_gallery()
                 return
             if action in {"export_upload", "upload_web"} and "cut_scope" in value:
                 # Include recovery requests. A queued click must not undo a

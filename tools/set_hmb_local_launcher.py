@@ -110,12 +110,21 @@ def notify_repair_failure(detail):
 
 
 def notify_local_desktop_review(detail):
-    if os.name == "nt":
-        from ctypes import windll
+    if os.name != "nt":
+        return False
+    from ctypes import windll
 
-        windll.user32.MessageBoxW(None, "새 Griptape 설치를 유지합니다. 이 버전에서 HMB 편집기와 "
-                                  "라이브러리의 호환성을 확인한 뒤 Local 런처에 등록합니다.\n\n" + detail,
-                                  "HMB · Local 업데이트 검증 필요", 0x00010030)
+    _, selection, _, _, _ = reviewed_selection()
+    binding = selection["canonical_host"]
+    message = "현재 Griptape에서 로동마트와 HMB 화면을 확인할 수 없어 작업을 열지 않았습니다."
+    title = "HMB · Desktop 호환성 확인"
+    if not selection.get("private_editor") or not binding.get("recovery_files"):
+        windll.user32.MessageBoxW(None, message + "\n\n" + detail, title, 0x00010030)
+        return False
+    version = binding["desktop_version"]
+    message += (f"\n\n현재 설치와 대기 업데이트를 백업하고 검증된 Desktop {version} 및 "
+                "HMB 화면으로 복구한 뒤 실행할까요?\n아니오를 선택하면 설치와 다운로드를 그대로 둡니다.")
+    return windll.user32.MessageBoxW(None, message + "\n\n" + detail, title, 0x00010134) == 6
 
 
 def confirm_library_registration(_config):
@@ -721,12 +730,14 @@ def launch_current(current, helper, editor_dist=None, *, local_updates=False, re
     if editor_dist is not None:
         try:
             if local_updates:
-                # A pending vendor update may switch the engine on startup.
-                # Let that boot use the official editor until a new overlay is reviewed.
+                # Velopack can replace the engine before the editor loads.
+                # Never silently open production saves without the HMB UI.
                 if checks["pending_desktop_updates"](current):
-                    editor_dist = None
+                    raise LocalDesktopReviewRequired("시작 시 자동 적용될 Desktop 업데이트가 있습니다.")
             else:
                 checks["ensure_no_pending_desktop_update"](current)
+        except LocalDesktopReviewRequired:
+            raise
         except (OSError, ValueError, RuntimeError) as error:
             raise DesktopUpgradeRequired(str(error)) from error
     env = dict(os.environ)
@@ -962,8 +973,10 @@ def run_selected(*, verify_only=False):
                 current = verify_updated_local_stock(binding)
             except (BadZipFile, OSError, ValueError, KeyError) as stock_error:
                 raise LocalDesktopReviewRequired(f"{error}\n{stock_error}") from stock_error
-            editor_dist = None
-            print(f"Local Stable Desktop {desktop_version(current)} uses its official editor.")
+            raise LocalDesktopReviewRequired(
+                f"Desktop {desktop_version(current)}의 공식 편집기만 확인되었습니다. "
+                "해당 버전용 HMB 편집기 등록이 필요합니다."
+            ) from error
         registration = approved_registration(selection, receipt)
         if not verify_only:
             return launch_current(current, helper, editor_dist, local_updates=local_updates, registration=registration)
@@ -991,8 +1004,8 @@ def run_interactive(*, verify_only=False):
     except LocalDesktopReviewRequired as error:
         if verify_only:
             raise
-        notify_local_desktop_review(str(error))
-        return 0
+        if notify_local_desktop_review(str(error)) is not True:
+            return 0
     except DesktopUpgradeRequired as error:
         if verify_only:
             raise

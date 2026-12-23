@@ -11,11 +11,23 @@ const manifest = JSON.parse(fs.readFileSync(path.join(library, 'griptape-nodes-l
 const sdk = JSON.parse(fs.readFileSync(process.env.HMB_INDEPENDENT_SDK_DATA, 'utf8'));
 // Optional combined run. The SDK fixture may be populated with saved UI values
 // inside HMB_RUN_TEMP. No workflow code is imported and all traffic is intercepted.
-const combined = process.env.HMB_MULTI_NODE_CHECK === "1";
+const includeGrid = process.env.HMB_MULTI_NODE_CHECK === "1";
 const widgets = new Map(manifest.widgets.map(row => [row.name, path.resolve(library, row.path)]));
 const hash = value => createHash('sha256').update(value).digest('hex');
 assert.equal(widgets.size, 14);
-assert.deepEqual(new Set(sdk.widgets.map(row => row.name)), new Set(widgets.keys()));
+const bindingKeys = rows => rows.map(row => JSON.stringify([row.node,row.parameter,row.name])).sort();
+for (const rows of [sdk.widgets, sdk.reopened_widgets]) {
+  assert.equal(rows?.length, 27, 'Expected 26 native widget fields and one legacy Picker bridge');
+  assert.equal(new Set(rows.map(row=>JSON.stringify([row.node,row.parameter]))).size, 27);
+  assert.deepEqual(new Set(rows.map(row=>row.node)), new Set(manifest.nodes.map(row=>row.class_name)));
+  assert.deepEqual(new Set(rows.map(row=>row.name)), new Set(widgets.keys()));
+  for (const row of rows) {
+    assert.equal(row.options.widget,row.name,row.parameter);
+    assert.equal(row.options.library,manifest.name,row.parameter);
+    assert.deepEqual(row.options.synced_parameters || [],Object.keys(row.synced || {}),row.parameter);
+  }
+}
+assert.deepEqual(bindingKeys(sdk.reopened_widgets),bindingKeys(sdk.widgets));
 const stock = fs.readFileSync(process.env.HMB_STOCK_EDITOR_0130_SOURCE, 'utf8');
 // The code between the anchors is copied verbatim from the hash-checked stock
 // bundle, including React DOM, SDK value projection, mount, update and cleanup.
@@ -68,11 +80,11 @@ import {a as e,t as n} from "./rolldown-runtime-DSDNlrLa.js";
 import {t as ${profile.react}} from "./react-Cwox1F5v.js";
 import {${profile.imports}} from "./${profile.context}";
 ${stock.slice(reactStart, reactEnd)};`;
-const runtime = `
+const runtime = (bindings,combined) => `
 ${reactRuntime}
 const reactHooks=${profile.inline?'x':'Y'},jsxRuntime=${profile.jsx}(),fstore={liveValues:new Map,synced:new Map,clearNode(node){this.synced.delete(node)},
   registerSynced(node,keys){this.synced.set(node,keys);return ()=>this.synced.delete(node)}};
-const rows=${JSON.stringify(sdk.widgets)}, nodeLookup = new Map();
+const rows=${JSON.stringify(bindings)}, nodeLookup = new Map();
 const nextValues = rows.map(row=>{
   // Beauty is editable only after a live shot binding. Deliver the same
   // catalog and selection the host would send after opening a shot.
@@ -111,7 +123,8 @@ function App(){
     const url=broken&&row.name==="HMBSeedanceGenerationWidget"?"/broken.js":"/observe/"+row.name;
     const value=combined ? structuredClone(row.value) :
       row.name==="HMBPromptLibraryScopedBindingWidget"&&promptFixture ? promptFixture : revision?nextValues[i]:row.value;
-    return jsxRuntime.jsx("section",{className:combined?undefined:"react-flow__node","data-id":row.node,"data-widget":row.name,children:
+    return jsxRuntime.jsx("section",{className:combined?undefined:"react-flow__node","data-id":row.node,"data-widget":row.name,
+      "data-field":row.parameter,children:
       jsxRuntime.jsx(${profile.component},{nodeName:row.node,parameterName:row.parameter,ui_options:row.options,value,
         label:undefined,probeRevision:revision,
         onChange:v=>{window.changes.push(row.name);if(row.name==="HMBPromptLibraryScopedBindingWidget")window.promptOutput=v;},
@@ -127,9 +140,18 @@ const appRoot=${profile.dom}.createRoot(document.querySelector("#app"));appRoot.
 const browser = await nativeTestPlaywright().chromium.launch({executablePath:nativeTestBrowserPath(),headless:true,
   args:["--mute-audio","--disable-background-networking"]});
 try {
+  await runWidgets("created",sdk.widgets,false);
+  await runWidgets("reopened",sdk.reopened_widgets,false);
+  if (includeGrid) await runWidgets("reopened",sdk.reopened_widgets,true);
+} finally {
+  await browser.close();
+}
+
+async function runWidgets(phase,bindings,combined) {
   const page = await browser.newPage({viewport:{width:1500,height:1000},serviceWorkers:"block"});
   const errors = [], foreign = [];
   page.on('pageerror', e => errors.push(e.message));
+  await page.routeWebSocket('**/*', socket => socket.close());
   await page.route('**/*', route => {
     const u = new URL(route.request().url());
     if (u.origin !== 'http://127.0.0.1') { foreign.push(u.hostname); return route.abort(); }
@@ -141,7 +163,7 @@ try {
         : "section{width:900px;position:relative}";
       return route.fulfill({contentType:'text/html',body:'<style>'+layout+'.widget-container{width:100%}</style><div id="app"></div><script type="module" src="/test.js"></script>'});
     }
-    if (name === 'test.js') return js(runtime);
+    if (name === 'test.js') return js(runtime(bindings,combined));
     if (name === 'broken.js') return js('export default function(){throw Error("fixture: sibling mount failed")}');
     const [kind, id] = name.split('/');
     if (kind === 'observe' && widgets.has(id)) return js(`import mount from "/widget/${id}";
@@ -157,17 +179,42 @@ try {
     return route.fulfill({status:404});
   });
   await page.goto('http://127.0.0.1');
-  if (combined) await checkCombined(page, errors);
-  else await checkIndividual(page, errors, foreign);
-} finally {
-  await browser.close();
+  if (combined) await checkCombined(page, errors, bindings);
+  else await checkIndividual(page, errors, foreign, bindings, phase);
+  await page.close();
 }
 
-async function checkCombined(page, errors) {
+async function checkSurfaces(page, bindings, phase) {
+  // Empty shot placeholders have controls but no shot text. The two event
+  // bridges and the refresh dispatcher intentionally render no visual panel.
+  const rows = await page.locator('section[data-widget]').evaluateAll(sections => {
+    const visible = el => el?.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}) &&
+      el.getBoundingClientRect().width > 0 && el.getBoundingClientRect().height > 0;
+    return sections.map(section => {
+      const container = section.querySelector('.widget-container');
+      const controls = [...(container?.querySelectorAll('button,select,input,textarea') || [])];
+      const parameter = section.dataset.field;
+      const bridge = ['HMB_IMAGE_ASSET_THUMBNAIL_PATCH','HMB_PICKER_COMMAND','HMB_SEEDANCE_REFRESH_COMMAND'].includes(parameter);
+      const emptyRow = /^HMB_AGENT_SHOT_ROW_[1-5]$/.test(parameter);
+      const content = visible(container) && controls.length > 0 &&
+        (emptyRow ? !!container.querySelector('.hmb-agent-dashboard') :
+          (controls.some(visible) || !!container.innerText.trim()));
+      return {name:section.dataset.widget,node:section.dataset.id,parameter,mount:!!container,
+        buttons:controls.length,bridge,content:!!content,error:section.innerText.includes('Widget error')};
+    });
+  });
+  assert.deepEqual(bindingKeys(rows),bindingKeys(bindings),phase);
+  const broken = rows.filter(row=>!row.mount || row.error || (!row.bridge && !row.content));
+  assert.deepEqual(broken,[],phase+' missing or blank widget fields: '+JSON.stringify(broken));
+  return rows;
+}
+
+async function checkCombined(page, errors, bindings) {
   // Compare a grid of 11 nodes with the full registration, including Image Bash.
   // One SDK node can own multiple independent WidgetLoader instances.
   for (const size of [11, 12]) {
-    const expected = sdk.widgets.filter(row => size === 12 || row.node !== "HMBImageBash").length;
+    const active = bindings.filter(row => size === 12 || row.node !== "HMBImageBash");
+    const expected = active.length;
     await page.evaluate(size => window.setLimit(size), size);
     await page.waitForFunction(n => window.mounted?.length === n, expected, {timeout:30000});
     await page.waitForTimeout(600);
@@ -223,6 +270,7 @@ async function checkCombined(page, errors) {
     assert.equal(result.updates, expected * 40);
     assert.equal(result.errors, false);
     assert.ok(result.retained && result.controls > 0);
+    await checkSurfaces(page, active, 'combined '+size);
     // Image Bash may publish its initial refresh after mounting. No steady
     // state control may send the same command once per host update.
     assert.ok(result.callbacks.length < 40, "A host echo loop sent duplicate commands");
@@ -237,23 +285,20 @@ async function checkCombined(page, errors) {
   assert.deepEqual(errors, []);
 }
 
-async function checkIndividual(page, errors, foreign) {
-  await page.waitForFunction(expected => new Set((window.mounted||[]).map(row=>JSON.stringify(row))).size===expected, sdk.widgets.length, {timeout:15000})
+async function checkIndividual(page, errors, foreign, bindings, phase) {
+  await page.waitForFunction(expected => new Set((window.mounted||[]).map(row=>JSON.stringify(row))).size===expected, bindings.length, {timeout:15000})
     .catch(async error=>{
       console.error({errors,missing:await page.evaluate(()=>Array.from(document.querySelectorAll('section[data-widget]'))
-        .filter(el=>!window.mounted?.some(row=>row[2]===el.dataset.widget))
-        .map(el=>[el.dataset.widget,el.innerText.slice(0,250)]))});
+        .filter(el=>!window.mounted?.some(row=>row[0]===el.dataset.id && row[1]===el.dataset.field && row[2]===el.dataset.widget))
+        .map(el=>[el.dataset.widget,el.dataset.field]))});
       throw error;
     });
-  const rows = await page.locator('section[data-widget]').evaluateAll(sections=>sections.map(section=>({
-    name:section.dataset.widget, mount:!!section.querySelector('.widget-container'),
-    buttons:section.querySelectorAll('button, select, input, textarea').length,
-    error:section.innerText.includes('Widget error'),
-  })));
-  assert.ok(rows.every(row=>row.mount && !row.error),JSON.stringify(rows));
+  await page.evaluate(()=>new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(done))));
+  const rows = await checkSurfaces(page, bindings, phase);
   await page.evaluate(()=>window.refreshAll());
-  await page.waitForFunction(count=>new Set(window.updated.filter(row=>row[1]===1).map(row=>JSON.stringify(row[0]))).size===count, sdk.widgets.length);
-  const promptRow=sdk.widgets.find(row=>row.name==="HMBPromptLibraryScopedBindingWidget");
+  await page.waitForFunction(count=>new Set(window.updated.filter(row=>row[1]===1).map(row=>JSON.stringify(row[0]))).size===count, bindings.length);
+  await checkSurfaces(page, bindings, phase+' update');
+  const promptRow=bindings.find(row=>row.name==="HMBPromptLibraryScopedBindingWidget");
   const promptValue=JSON.parse(promptRow.value);
   const channel="10000000-0000-4000-8000-000000000001";
   const shot={channel_uuid:channel,shot_uuid:"10000000-0000-4000-8000-000000000002",name:"Field test",number:1,selected_source_uids:[]};
@@ -325,17 +370,18 @@ async function checkIndividual(page, errors, foreign) {
   assert.ok(await beauty.evaluate(el=>window.healthyInstance===el.closest('.widget-container')));
   await page.waitForFunction(()=>changes.includes('HMBFinishLookLibraryWidget'),null,{timeout:3000});
   await page.evaluate(()=>window.unmountAll());
-  const expected = sdk.widgets.map(row=>[row.node,row.parameter,row.name]);
+  const expected = bindings.map(row=>[row.node,row.parameter,row.name]);
   const keys = list=>list.map(row=>JSON.stringify(row)).sort();
   assert.deepEqual(keys(await page.evaluate(()=>mounted)), keys(expected));
   assert.deepEqual(keys(await page.evaluate(()=>cleaned)), keys(expected));
   assert.deepEqual(errors,[]);
-  const proof = {passed:true, editor_sha256:hash(stock), registered_widgets:widgets.size,
+  const proof = {passed:true, phase, editor_sha256:hash(stock), registered_widgets:widgets.size,
     bindings:rows, mounted:await page.evaluate(()=>mounted), widget_sha256:Object.fromEntries(
       [...widgets].map(([name,file])=>[name,hash(fs.readFileSync(file))])),
     updated:await page.evaluate(()=>Array.from(new Set(updated.filter(row=>row[1]===1).map(row=>JSON.stringify(row[0]))), key=>JSON.parse(key))),
     cleanup:await page.evaluate(()=>cleaned), sibling_failure_isolated:true, prompt_fields:{ labels, source_labels_verified:true,
       raw_text_preserved:true, other_project_and_only_checked:true }, uncaught_errors:errors, blocked_external_hosts:[...new Set(foreign)]};
-  fs.writeFileSync(path.join(process.env.HMB_LIFECYCLE_REPORT_DIR,'widgets.json'),JSON.stringify(proof,null,2));
-  console.log('14 registered HMB widget modules mounted in the native container; sibling failure isolation passed.');
+  const file = phase==='created' ? 'widgets.json' : 'widgets-reopened.json';
+  fs.writeFileSync(path.join(process.env.HMB_LIFECYCLE_REPORT_DIR,file),JSON.stringify(proof,null,2));
+  console.log(phase+': 27 HMB bindings and 14 modules mounted, sibling failure isolation passed.');
 }

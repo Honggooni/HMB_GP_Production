@@ -1,9 +1,8 @@
-"""Apply reviewed Team Git and Windows Desktop updates under the machine hold."""
+"""Update HMB on a reviewed Windows Desktop or install an explicitly supplied Desktop package."""
 from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
-from datetime import datetime, timezone
 from hashlib import file_digest, sha256
 from io import BytesIO
 import json
@@ -20,34 +19,18 @@ from urllib.request import Request, urlopen
 from zipfile import ZipFile
 
 import hmb_desktop_recovery as recovery
-import hmb_team_git_offer as git_offer
 from hmb_griptape_update_preflight import inspect_candidate, standard_identity
 from hmb_library_registration import ensure_hmb_registration
-from hmb_team_desktop_compatibility import CHANNEL, PACKAGE_ID, VERSION, load_team_compatibility
+from hmb_team_desktop_compatibility import load_team_compatibility
 from package_runtime_release import CANONICAL_CRLF_SOURCE_FILES, CANONICAL_LF_SOURCE_FILES, canonical_release_source_data
 import prepare_hmb_local_host as host
-from restore_rodong_local_editor import restore as restore_editor
+from restore_rodong_local_editor import atomic_write, restore as restore_editor
 
 
 AUDIT_URL = "https://api.github.com/repos/Honggooni/HMB_GP_Production/actions/workflows/release-audit.yml/runs"
-STABLE_URL = "https://downloads.griptapenodes.com/stable/"
-MAX_DESKTOP_PACKAGE_BYTES = 2 * 1024 * 1024 * 1024
-DESKTOP_EXIT_WAIT_SECONDS = 15 * 60
 
 
-def _require_machine_hold(program_data: Path) -> None:
-    policy = program_data / "GriptapeNodes/policy.json"
-    info = recovery._path_info(policy, missing=True)
-    try:
-        settings = (json.loads(policy.read_text(encoding="utf-8"), object_pairs_hook=recovery._unique_pairs)
-                    if info is not None and info.st_size <= 1024 * 1024 else None)
-    except (UnicodeError, ValueError) as error:
-        raise ValueError("The administrator Griptape policy is not valid UTF-8 JSON. Reapply the Team hold.") from error
-    if not isinstance(settings, dict) or settings.get("disableUpdates") is not True:
-        raise ValueError("Apply the administrator Griptape Desktop update hold before using Team managed update.")
-
-
-def _profile_at(current: Path, profiles: dict, *, require_overlay: bool = False) -> dict:
+def _profile_at(current: Path, profiles: dict, *, require_overlay: bool = False) -> tuple[dict, bool]:
     metadata = current / "sq.version"
     recovery._path_info(metadata)
     version = recovery._stock_version(metadata)
@@ -66,7 +49,7 @@ def _profile_at(current: Path, profiles: dict, *, require_overlay: bool = False)
         raise ValueError("The installed SDK and Editor differ from the approved Team profile.")
     if require_overlay and actual.get("editor_overlay") is not True:
         raise ValueError("The approved HMB Editor overlay is not active on disk.")
-    return profile
+    return profile, actual.get("editor_overlay") is True
 
 
 def _git_command(library: Path, *args: str) -> list[str]:
@@ -204,40 +187,36 @@ def _switch_hmb(library: Path, old: str, commit: str, inventory: dict):
 
 
 @contextmanager
-def _hold_pending(current: Path, pending: tuple[Path, ...], backup: Path):
-    if host.pending_desktop_updates(current) != pending:
-        raise ValueError("The cached Desktop updates changed during staging.")
-    moved = []
+def _ensure_editor(current: Path, profile: dict, active: bool, backup: Path):
+    """Recover a stock Editor in-place, keeping its original files through receipt commit."""
+    entry = current / recovery.STOCK_TARGET
+    asset = entry.parent / "assets" / f"index-hmb-rodong-{profile['overlay_sha256'][:16]}.js"
+    snapshots = {}
+    if not active:
+        host.ensure_desktop_closed()
+        for path in (entry, asset):
+            original = None
+            if recovery._path_info(path, missing=path == asset) is not None:
+                original = backup / path.name
+                shutil.copyfile(path, original)
+            snapshots[path] = original
     try:
-        for package in pending:
-            recovery._path_info(package)
-            destination = backup / package.name
-            package.rename(destination)
-            moved.append((package, destination))
-        if host.pending_desktop_updates(current):
-            raise ValueError("A new Desktop update appeared during the managed Team update.")
+        if not active:
+            restore_editor(entry.parent)
+        host.ensure_desktop_closed()
+        _profile_at(current, {"installed": profile}, require_overlay=True)
         yield
     except BaseException:
-        for package, destination in reversed(moved):
-            destination.rename(package)
+        # restore_editor writes the asset before switching the entry. Undo
+        # both, including a failed final receipt, without replacing Desktop.
+        for path, original in snapshots.items():
+            exists = recovery._path_info(path, missing=True) is not None
+            if original is None:
+                if exists and recovery._digest(path) == profile["overlay_sha256"]:
+                    path.unlink()
+            elif not exists or recovery._digest(path) != recovery._digest(original):
+                atomic_write(path, original.read_bytes())
         raise
-
-
-def quarantine_pending_desktop(current: Path, program_data: Path) -> dict:
-    """Keep a previously downloaded update from applying before the Team's first held launch."""
-    _require_machine_hold(program_data)
-    with recovery._exclusive_recovery(current.parent):
-        host.ensure_desktop_closed()
-        _require_machine_hold(program_data)
-        pending = host.pending_desktop_updates(current)
-        proof = {"status": "team_desktop_hold_ready", "held_packages": [item.name for item in pending]}
-        if not pending:
-            return proof
-        backup = Path(mkdtemp(prefix=".hmb-team-update-hold-", dir=current.parent))
-        with _hold_pending(current, pending, backup):
-            proof["backup"] = str(backup)
-            recovery._receipt(backup / "receipt.json", proof, proof["status"])
-        return proof
 
 
 def _stage_official_package(package: Path, gold: Path, target: dict) -> dict[str, str]:
@@ -263,7 +242,7 @@ def _stage_official_package(package: Path, gold: Path, target: dict) -> dict[str
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 with archive.open(info) as data, destination.open("xb") as output:
                     shutil.copyfileobj(data, output)
-    if _profile_at(gold, {"target": target}) != target:
+    if _profile_at(gold, {"target": target})[0] != target:
         raise ValueError("The staged official Desktop differs from the Local approval.")
     expected = host.stage_stock_recovery(gold, (gold / recovery.STOCK_TARGET).read_bytes())
     shutil.copyfile(host.__file__, gold / recovery.HELPER)
@@ -271,9 +250,8 @@ def _stage_official_package(package: Path, gold: Path, target: dict) -> dict[str
     return {**expected, **{f"current/{name}": digest for name, digest in target["application_sha256"].items()}}
 
 
-def apply(approval: dict, manifest: Path, library: Path, current: Path, program_data: Path, standard: Path,
-          *, desktop_package: Path | None = None, repair_registration: bool = False,
-          require_installed_team: bool = False) -> dict:
+def apply(approval: dict, manifest: Path, library: Path, current: Path, standard: Path,
+          *, desktop_package: Path | None = None, repair_registration: bool = False) -> dict:
     if repair_registration and desktop_package is not None:
         raise ValueError("Registration repair cannot change the installed Desktop package.")
     release = approval["release"]
@@ -295,20 +273,18 @@ def apply(approval: dict, manifest: Path, library: Path, current: Path, program_
     if version_numbers(installed_version) > version_numbers(target["desktop_version"]):
         return {"status": "compatibility_review_needed", "desktop": installed_version,
                 "max_team_desktop_version": target["desktop_version"], "team_version": release["team_version"]}
-    _require_machine_hold(program_data)
     host.ensure_desktop_closed()
     recovery._path_info(standard, directory=True)
     if standard_identity(standard) != approval["standard"]:
         raise ValueError("The installed Standard library differs from the Local-approved Team pair.")
-    before = _profile_at(current, profiles)
+    before, _ = _profile_at(current, profiles)
     commit = release["team_commit"]
     inventory = _runtime_inventory(manifest, release)
     manifest_record = inventory["griptape-nodes-library.json"]
     if repair_registration:
         with recovery._exclusive_recovery(current.parent):
             host.ensure_desktop_closed()
-            _require_machine_hold(program_data)
-            if _profile_at(current, profiles) != before or standard_identity(standard) != approval["standard"]:
+            if _profile_at(current, profiles)[0] != before or standard_identity(standard) != approval["standard"]:
                 raise ValueError("Desktop or Standard changed while Team registration repair was being staged.")
             _verify_installed_runtime(library, inventory)
             with _restore_registration(library, manifest_record) as registration:
@@ -316,17 +292,19 @@ def apply(approval: dict, manifest: Path, library: Path, current: Path, program_
                         "desktop": installed_version, "max_team_desktop_version": target["desktop_version"],
                         "team_version": release["team_version"], "approved_git_commit": commit}
     old = _clean_git_head(library)
-    if require_installed_team and old != commit:
-        raise ValueError("The installed HMB Team commit changed while awaiting the Desktop upgrade.")
     _git(library, "merge-base", "--is-ancestor", old, commit)
     _verify_git_runtime(library, commit, inventory)
     change_desktop = desktop_package is not None and before != target
     if desktop_package is not None:
         recovery._path_info(desktop_package)
-        if not change_desktop and recovery._digest(desktop_package) != target["desktop_package_sha256"]:
+        if recovery._digest(desktop_package) != target["desktop_package_sha256"]:
             raise ValueError("The supplied official package differs from the exact Local-released Desktop.")
-    if change_desktop and Path(sys.executable).resolve().is_relative_to(current):
-        raise ValueError("Run the managed update from Python outside the Desktop tree being replaced.")
+    if change_desktop:
+        if Path(sys.executable).resolve().is_relative_to(current):
+            raise ValueError("Run the managed update from Python outside the Desktop tree being replaced.")
+        _require_passed_audit(commit)
+        if not _confirm_desktop_upgrade(release["team_version"], target["desktop_version"]):
+            return {"status": "desktop_upgrade_declined", "desktop": installed_version}
     proof = {"schema": "hmb-team-managed-update-receipt/v1", "team_version": release["team_version"],
              "local_version": release["local_version"], "team_manifest_sha256": release["team_manifest_sha256"],
              "local_manifest_sha256": release["local_manifest_sha256"],
@@ -337,30 +315,25 @@ def apply(approval: dict, manifest: Path, library: Path, current: Path, program_
     if not change_desktop:
         with recovery._exclusive_recovery(current.parent):
             host.ensure_desktop_closed()
-            _require_machine_hold(program_data)
-            if _profile_at(current, profiles) != before:
-                raise ValueError("Desktop changed while the Team update was being staged.")
-            pending = host.pending_desktop_updates(current)
+            installed, overlay_active = _profile_at(current, profiles)
+            if installed != before or standard_identity(standard) != approval["standard"]:
+                raise ValueError("Desktop or Standard changed while the Team update was being staged.")
             backup = Path(mkdtemp(prefix=".hmb-team-update-", dir=current.parent))
-            record = {**proof, "held_packages": [item.name for item in pending], "backup": str(backup)}
-            with (_hold_pending(current, pending, backup),
-                  _switch_hmb(library, old, commit, inventory),
-                  _restore_registration(library, manifest_record) as registration):
-                if host.pending_desktop_updates(current):
-                    raise ValueError("A cached Desktop update appeared before Team verification.")
+            record = {**proof, "backup": str(backup), "editor_overlay_sha256": installed["overlay_sha256"]}
+            with (_switch_hmb(library, old, commit, inventory),
+                  _restore_registration(library, manifest_record) as registration,
+                  _ensure_editor(current, installed, overlay_active, backup)):
                 record["hmb_registration"] = registration
                 recovery._receipt(backup / "receipt.json", record, "hmb_updated")
             return {**record, "status": "hmb_updated"}
 
     def confirm_source():
-        _require_machine_hold(program_data)
-        if _profile_at(current, profiles) != before:
-            raise ValueError("Desktop changed while the Team update was being staged.")
+        if _profile_at(current, profiles)[0] != before or standard_identity(standard) != approval["standard"]:
+            raise ValueError("Desktop or Standard changed while the Team update was being staged.")
 
     @contextmanager
     def finish_pair(desktop_receipt: dict):
-        _require_machine_hold(program_data)
-        if _profile_at(current, profiles) != target:
+        if _profile_at(current, profiles)[0] != target:
             raise ValueError("The active official Desktop differs from the Local approval.")
         with (_switch_hmb(library, old, commit, inventory),
               _restore_registration(library, manifest_record) as registration):
@@ -370,11 +343,8 @@ def apply(approval: dict, manifest: Path, library: Path, current: Path, program_
             host.ensure_desktop_closed()
             restore_editor((current / recovery.STOCK_TARGET).parent)
             host.ensure_desktop_closed()
-            if _profile_at(current, profiles, require_overlay=True) != target:
+            if _profile_at(current, profiles, require_overlay=True)[0] != target:
                 raise ValueError("The Desktop changed during HMB Editor activation.")
-            _require_machine_hold(program_data)
-            if host.pending_desktop_updates(current):
-                raise ValueError("A cached Desktop update appeared before Team verification.")
             proof["editor_overlay_sha256"] = target["overlay_sha256"]
             proof["hmb_registration"] = registration
             desktop_receipt["team_pair"] = proof
@@ -407,256 +377,40 @@ def _require_passed_audit(commit: str) -> None:
             isinstance(run, dict) and (run.get("head_sha"), run.get("head_branch"), run.get("event"),
                                       run.get("status"), run.get("conclusion")) ==
             (commit, "main", "push", "completed", "success") for run in runs):
-        raise ValueError("The installed HMB Team commit has not passed its main release audit.")
+        raise ValueError("The approved HMB Team commit has not passed its main release audit.")
 
 
-def _download_approved_desktop(target: dict, directory: Path) -> Path:
-    version = target["desktop_version"]
-    if not VERSION.fullmatch(version):
-        raise ValueError("The reviewed Stable Desktop version is invalid.")
-    package = directory / f"{PACKAGE_ID}-{version}-{CHANNEL}-full.nupkg"
-    checksum = sha256()
-    received = 0
-    with urlopen(STABLE_URL + package.name, timeout=60) as response, package.open("xb") as output:
-        while chunk := response.read(4 * 1024 * 1024):
-            received += len(chunk)
-            if received > MAX_DESKTOP_PACKAGE_BYTES:
-                raise ValueError("The Desktop download exceeds its size limit.")
-            checksum.update(chunk)
-            output.write(chunk)
-    if checksum.hexdigest() != target["desktop_package_sha256"]:
-        raise ValueError("The official Desktop download does not match the approved package SHA-256.")
-    return package
-
-
-def _confirm_desktop_upgrade(team_version: str, desktop_version: str, *, download: bool, after_git: bool = False) -> bool:
+def _confirm_desktop_upgrade(team_version: str, desktop_version: str) -> bool:
     from ctypes import windll
 
-    action = "다운로드하고 설치할까요?" if download else "설치할까요?"
-    quit_notice = ("\n\n예를 선택한 뒤 작업을 저장하고 15분 안에 Desktop에서 Quit해 주세요. "
-                   "정상 종료를 확인하면 설치를 시작합니다." if after_git else "")
     return windll.user32.MessageBoxW(None,
-        f"HMB Team v{team_version} 설치와 배포 검사를 확인했습니다.\n\n"
-        f"승인된 공식 Griptape Desktop {desktop_version}을 {action}{quit_notice}",
+        f"HMB Team v{team_version} 배포 검사를 확인했습니다.\n\n"
+        f"지정한 공식 Griptape Desktop {desktop_version} 패키지와 HMB를 설치할까요?",
         "HMB · Griptape 업데이트", 0x00010124) == 6  # Yes/No, default No and foreground.
-
-
-def _wait_for_open_desktop(current: Path) -> None:
-    """Wait for this user's existing Desktop to quit, without closing it or polling."""
-    try:
-        host.ensure_desktop_closed()
-        return
-    except RuntimeError:
-        pass
-    if Path(sys.executable).resolve().is_relative_to(current):
-        raise ValueError("Start the Team update from Python outside the running Desktop.")
-    print("작업을 저장하고 Griptape Desktop에서 Quit하면 Team 업데이트 검사를 계속합니다. "
-          "15분이 지나면 이번 대기를 종료합니다.", file=sys.stderr, flush=True)
-    powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
-    script = """
-$ErrorActionPreference = 'Stop'
-$deadline = [Diagnostics.Stopwatch]::StartNew()
-$session = [Diagnostics.Process]::GetCurrentProcess().SessionId
-$expected = $env:HMB_TEAM_WAIT_EXECUTABLE
-$name = [IO.Path]::GetFileNameWithoutExtension($expected)
-foreach ($desktop in [Diagnostics.Process]::GetProcessesByName($name)) {
-    try {
-        if ($desktop.SessionId -ne $session -or $desktop.HasExited) { continue }
-        if ($desktop.MainModule.FileName -ine $expected) { exit 2 }
-        $remaining = [int]([int]$env:HMB_TEAM_WAIT_MILLISECONDS - $deadline.ElapsedMilliseconds)
-        if ($remaining -le 0 -or -not $desktop.WaitForExit($remaining)) { exit 3 }
-    } catch [System.InvalidOperationException] {
-        if (-not $desktop.HasExited) { throw }
-    } finally { $desktop.Dispose() }
-}
-"""
-    result = subprocess.run(
-        [str(powershell), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script],
-        env={**os.environ, "HMB_TEAM_WAIT_EXECUTABLE": str(current / recovery.EXECUTABLE),
-             "HMB_TEAM_WAIT_MILLISECONDS": str(DESKTOP_EXIT_WAIT_SECONDS * 1000)},
-        stdin=subprocess.DEVNULL, timeout=DESKTOP_EXIT_WAIT_SECONDS + 15,
-    )
-    if result.returncode == 3:
-        raise TimeoutError("Griptape Desktop is still open. The Team update wait expired.")
-    if result.returncode:
-        raise RuntimeError("The running Desktop did not match the current user's approved installation.")
-    # A different instance or session may have started during the wait.
-    host.ensure_desktop_closed()
-
-
-def offer_desktop_upgrade(approval: dict, manifest: Path, library: Path, current: Path,
-                          program_data: Path, standard: Path, *, desktop_package: Path | None = None,
-                          git_offer_receipt: Path | None = None, check_enrollment=None) -> dict:
-    """Offer only the reviewed Desktop for an already installed and audited Team release."""
-    _require_machine_hold(program_data)
-    if git_offer_receipt is None:
-        host.ensure_desktop_closed()
-    release = approval["release"]
-    profiles = approval["profiles"]
-    target = profiles["candidate_latest"]
-    commit = release["team_commit"]
-    if _clean_git_head(library) != commit:
-        raise ValueError(f"Install HMB Team v{release['team_version']} at the approved commit first.")
-    _verify_installed_runtime(library, _runtime_inventory(manifest, release))
-    if standard_identity(standard) != approval["standard"]:
-        raise ValueError("The installed Standard library differs from the Local-approved Team pair.")
-    before = _profile_at(current, profiles)
-    version = target["desktop_version"]
-    if before == target:
-        return {"status": "desktop_already_current", "desktop": version}
-    if Path(sys.executable).resolve().is_relative_to(current):
-        raise ValueError("Run the managed update from Python outside the Desktop tree being replaced.")
-    _require_passed_audit(commit)
-    prompt_options = {"download": desktop_package is None}
-    if git_offer_receipt is not None:
-        check_enrollment()
-        with git_offer_receipt.open("x", encoding="utf-8") as receipt:
-            json.dump({"team_commit": commit, "desktop": version}, receipt)
-        prompt_options["after_git"] = True
-    if not _confirm_desktop_upgrade(release["team_version"], version, **prompt_options):
-        return {"status": "desktop_upgrade_declined", "desktop": before["desktop_version"]}
-    try:
-        if git_offer_receipt is not None:
-            _wait_for_open_desktop(current)
-            check_enrollment()
-            _require_machine_hold(program_data)
-            if _clean_git_head(library) != commit:
-                raise ValueError("The installed HMB Team commit changed while awaiting normal Quit.")
-        if desktop_package is not None:
-            return apply(approval, manifest, library, current, program_data, standard,
-                         desktop_package=desktop_package, require_installed_team=True)
-        with TemporaryDirectory(prefix="hmb-team-desktop-download-") as temporary:
-            package = _download_approved_desktop(target, Path(temporary))
-            if check_enrollment is not None:
-                check_enrollment()
-            return apply(approval, manifest, library, current, program_data, standard,
-                         desktop_package=package, require_installed_team=True)
-    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
-        if git_offer_receipt is not None:
-            _report_git_offer_error(error)
-        raise
-
-
-def _report_git_offer_error(error: Exception) -> None:
-    from ctypes import windll
-
-    message = ("15분 동안 Desktop 종료를 확인하지 못해 이번 설치 대기를 끝냈습니다."
-               if isinstance(error, TimeoutError) else
-               f"승인된 Desktop 업데이트를 마치지 못했습니다.\n{error}")
-    windll.user32.MessageBoxW(None, message, "HMB · Griptape 업데이트", 0x00010030)
-
-
-def _report_git_offer_ready(result: dict) -> None:
-    from ctypes import windll
-
-    message = (f"Griptape Desktop {result['desktop']}와 HMB Team v{result['team_version']}을 준비했습니다.\n"
-               "이제 Griptape Desktop을 다시 실행하세요.")
-    windll.user32.MessageBoxW(None, message, "HMB · Griptape 업데이트 완료", 0x00010040)
-
-
-def offer_after_git_update(library: Path, current: Path) -> dict:
-    enrollment = git_offer.machine_enrollment()
-    if enrollment is None:
-        return {"status": "team_not_enrolled"}
-    python, pin, program_data = enrollment
-    if Path(sys.executable).resolve() != python:
-        raise ValueError("Use the external interpreter provisioned by the Team administrator.")
-    approval_file, manifest = git_offer.enrollment_files(program_data, pin)
-    _require_machine_hold(program_data)
-    info = recovery._path_info(approval_file)
-    if info.st_size > 1024 * 1024:
-        raise ValueError("The Team approval exceeds its size limit.")
-    approval = load_team_compatibility(approval_file, pin)
-    release = approval["release"]
-    version = approval["max_team_desktop_version"]
-    receipts = Path(os.environ["LOCALAPPDATA"]) / "HMB_GP_Production/team-desktop-offers"
-    receipts.mkdir(parents=True, exist_ok=True)
-    recovery._path_info(receipts, directory=True)
-    receipt = receipts / f"{release['team_commit']}-{version}.json"
-
-    def check_enrollment():
-        if (git_offer.machine_enrollment() != enrollment
-                or load_team_compatibility(approval_file, pin) != approval):
-            raise ValueError("The administrator's Team approval changed. Check the current release.")
-
-    # Separate from the Desktop installation lock. The OS releases this lock if
-    # the child exits. A per-release receipt also suppresses subsequent offers.
-    with recovery._exclusive_recovery(receipts):
-        if recovery._path_info(receipt, missing=True) is not None:
-            return {"status": "desktop_already_offered", "desktop": version}
-        return offer_desktop_upgrade(approval, manifest, library, current, program_data,
-                                     library.with_name("griptape-nodes-library-standard"),
-                                     git_offer_receipt=receipt, check_enrollment=check_enrollment)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--approval", type=Path)
-    parser.add_argument("--approval-sha256")
-    parser.add_argument("--team-manifest", type=Path)
+    parser.add_argument("--approval", type=Path, required=True)
+    parser.add_argument("--approval-sha256", required=True)
+    parser.add_argument("--team-manifest", type=Path, required=True)
     parser.add_argument("--library", type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument("--standard", type=Path)
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--after-git-update", action="store_true",
-                      help="Use the administrator's enrollment after the native HMB Git Update success event.")
     mode.add_argument("--desktop-package", type=Path,
-                      help="Offer the approved Desktop with an existing copy of the exact official package.")
+                      help="Install an approved official Desktop package with user confirmation.")
     mode.add_argument("--repair-registration", action="store_true",
                       help="Restore a missing startup entry for an already-approved HMB installation.")
-    mode.add_argument("--quarantine-pending-desktop", action="store_true",
-                      help="Preserve pre-existing pending Desktop updates outside the startup cache.")
-    mode.add_argument("--offer-desktop-upgrade", action="store_true",
-                      help="Offer the approved Desktop only after confirming the installed Team release and main audit.")
-    mode.add_argument("--offer-after-hmb-update", action="store_true",
-                      help="Apply the approved HMB update and then offer the approved Desktop (default).")
     args = parser.parse_args()
     if os.name != "nt":
         parser.error("The managed Team updater supports Windows only.")
     current = Path(os.environ["LOCALAPPDATA"]).absolute() / recovery.VENDOR / "current"
-    if args.after_git_update:
-        log_dir = current.parents[1] / "HMB_GP_Production/team-desktop-offers"
-        log_dir.mkdir(parents=True, exist_ok=True)
-        recovery._path_info(log_dir, directory=True)
-        log_file = log_dir / "managed-update.log"
-        recovery._path_info(log_file, missing=True)
-        with log_file.open("a", encoding="utf-8") as log:
-            stamp = datetime.now(timezone.utc).isoformat()
-            try:
-                result = offer_after_git_update(args.library.absolute(), current)
-            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
-                print(json.dumps({"at": stamp, "status": "desktop_offer_unavailable", "reason": str(error)},
-                                 ensure_ascii=False), file=log)
-                raise
-            print(json.dumps({"at": stamp, **result}, ensure_ascii=False), file=log)
-        if result["status"] == "desktop_and_hmb_updated":
-            _report_git_offer_ready(result)
-        return
-    program_data = Path(os.environ["ProgramData"]).absolute()
-    if args.quarantine_pending_desktop:
-        print(json.dumps(quarantine_pending_desktop(current, program_data), ensure_ascii=False, indent=2))
-        return
-    if not (args.approval and args.approval_sha256 and args.team_manifest):
-        parser.error("--approval, --approval-sha256 and --team-manifest are required for Team release operations.")
     approval = load_team_compatibility(args.approval.absolute(), args.approval_sha256)
     library = args.library.absolute()
     standard = args.standard.absolute() if args.standard else library.with_name("griptape-nodes-library-standard")
-    paths = (args.team_manifest.absolute(), library, current, program_data, standard)
-    if not args.repair_registration:
-        _require_machine_hold(program_data)
-        _runtime_inventory(paths[0], approval["release"])
-        _wait_for_open_desktop(current)
-    if args.offer_desktop_upgrade or args.desktop_package:
-        result = offer_desktop_upgrade(approval, *paths,
-                                       desktop_package=args.desktop_package.absolute() if args.desktop_package else None)
-    else:
-        result = apply(approval, *paths, repair_registration=args.repair_registration)
-        if result["status"] == "hmb_updated":
-            try:
-                result["desktop_offer"] = offer_desktop_upgrade(approval, *paths)
-            except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as error:
-                print(json.dumps({**result, "desktop_offer": {"status": "desktop_upgrade_unavailable",
-                                                               "reason": str(error)}}, ensure_ascii=False, indent=2))
-                raise SystemExit(1) from error
+    result = apply(approval, args.team_manifest.absolute(), library, current, standard,
+                   desktop_package=args.desktop_package.absolute() if args.desktop_package else None,
+                   repair_registration=args.repair_registration)
     print(json.dumps(result, ensure_ascii=False, indent=2))
     if result["status"] == "compatibility_review_needed":
         from ctypes import windll

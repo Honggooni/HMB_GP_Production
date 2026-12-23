@@ -26,6 +26,8 @@ const run = (...args) => {
 const media = run("-f", "lavfi", "-i", "testsrc2=size=128x72:rate=24:duration=4",
   "-f", "lavfi", "-i", "sine=frequency=440:duration=4", "-c:v", "libx264", "-g", "12",
   "-c:a", "aac", "-movflags", "frag_keyframe+empty_moov+default_base_moof", "-f", "mp4", "pipe:1");
+const originalMov = run("-f", "lavfi", "-i", "testsrc2=size=128x72:rate=24:duration=4",
+  "-c:v", "libx264", "-bf", "0", "-g", "60", "-movflags", "frag_keyframe+empty_moov+default_base_moof", "-f", "mov", "pipe:1");
 const poster = run("-f", "lavfi", "-i", "color=blue:size=320x180", "-frames:v", "1",
   "-c:v", "png", "-f", "image2pipe", "pipe:1");
 
@@ -59,13 +61,15 @@ try {
     requests.push(url.pathname);
     if (url.pathname === "/widget.js") return route.fulfill({ contentType: "text/javascript", body: source });
     if (url.pathname.endsWith(".png")) return route.fulfill({ contentType: "image/png", body: poster });
-    if (url.pathname.endsWith(".mov")) return route.fulfill({ contentType: "video/quicktime", body: "bad codec" });
-    if (url.pathname.endsWith(".mp4")) {
+    const mov = url.pathname === "/external/original.mov";
+    if (!mov && url.pathname.endsWith(".mov")) return route.fulfill({ contentType: "video/quicktime", body: "bad codec" });
+    if (mov || url.pathname.endsWith(".mp4")) {
+      const bytes = mov ? originalMov : media;
       const range = /^bytes=(\d+)-(\d*)$/.exec(route.request().headers().range || "");
-      const start = Number(range?.[1] || 0), end = Math.min(Number(range?.[2] || media.length-1),media.length-1);
+      const start = Number(range?.[1] || 0), end = Math.min(Number(range?.[2] || bytes.length-1),bytes.length-1);
       const headers = { "Accept-Ranges": "bytes" };
-      if (range) headers["Content-Range"] = "bytes "+start+"-"+end+"/"+media.length;
-      return route.fulfill({ contentType: "video/mp4", status: range ? 206 : 200, headers, body: media.subarray(start, end+1) });
+      if (range) headers["Content-Range"] = "bytes "+start+"-"+end+"/"+bytes.length;
+      return route.fulfill({ contentType: mov ? "video/quicktime" : "video/mp4", status: range ? 206 : 200, headers, body: bytes.subarray(start, end+1) });
     }
     return route.fulfill({ contentType: "text/html", body: `<!doctype html><meta charset=utf-8>
       <style>body{margin:0;background:#141414;color:#dbe5f1}.react-flow__pane{height:100vh}.react-flow__viewport{width:100%;height:100%;transform-origin:0 0}
@@ -188,6 +192,7 @@ try {
     // carrier. The visible row clips to that measurement, even if its painted
     // descendant claims 200px. See HMB_Image_Generation_Header_Regression.
     const hidden = document.createElement("div"), ref = document.createElement("div");
+    hidden.className = "absolute left-0 right-0 pointer-events-none";
     hidden.style.cssText = "position:absolute;visibility:hidden;pointer-events:none;width:680px";
     const wrapper = host.parentElement.cloneNode(true), probe = wrapper.firstElementChild;
     probe.removeAttribute("id");
@@ -196,9 +201,20 @@ try {
     const before = height(ref);
     const measuredWidget = mount(probe, { parameterName: "HMB_SEEDANCE_GALLERY",
       value: { ...value, runtime_id: "", revision: 0 } });
+    const emptyHeight = Math.ceil(height(ref));
+    measuredWidget.update(props({ ...value, activity: {phase:"running", live:true} }));
+    const runningHeight = Math.ceil(height(ref));
     measuredWidget.update(props(fixture));
     const hiddenLoad = !!probe.querySelector("video[src],[data-gallery-id],img[src]");
     const measured = Math.ceil(height(ref));
+    hidden.style.width = "956px";
+    hidden.style.transform = "scale(.675)";
+    const unscaledHeight = ref.offsetHeight;
+    hidden.style.transform = "";
+    const startHeight = Math.ceil(height(ref));
+    hidden.style.width = "320px";
+    const compactHeight = Math.ceil(height(ref));
+    hidden.style.width = "680px";
     document.querySelector("#row").style.height = measured + "px";
     measuredWidget.cleanup();
     const restored = height(ref);
@@ -219,13 +235,19 @@ try {
     };
     window.player = host.querySelector("video");
     window.last = () => calls.at(-1);
-    return { before, measured, hiddenLoad, restored, mounted, reapplied: height(host),
+    return { before, measured, emptyHeight, runningHeight, startHeight, unscaledHeight, compactHeight,
+      hiddenLoad, restored, mounted, reapplied: height(host),
       minimum: host.style.minHeight, priority: host.style.getPropertyPriority("min-height"),
       row: height(document.querySelector("#row")), content: height(host.querySelector(".hmb-video-gallery")) };
   }, fixture);
   assert.equal(geometry.before, 40);
   assert.equal(geometry.hiddenLoad, false);
-  assert.equal(geometry.measured, 216, "The hidden widget must reserve the entire gallery: " + JSON.stringify(geometry));
+  assert.equal(geometry.measured, 385, "The hidden widget must reserve the entire gallery: " + JSON.stringify(geometry));
+  assert.equal(geometry.emptyHeight, geometry.measured);
+  assert.equal(geometry.runningHeight, geometry.measured);
+  assert.equal(geometry.startHeight, 540);
+  assert.ok(Math.abs(geometry.unscaledHeight - geometry.startHeight) <= 1);
+  assert.equal(geometry.compactHeight, 216);
   assert.equal(geometry.minimum, "216px");
   assert.equal(geometry.priority, "important");
   assert.equal(geometry.restored, 40);
@@ -940,6 +962,33 @@ try {
   await setActivity(null,fixture.items);
   await open(0);
   await ready();
+  // Visit both clips well past frame one. A single click on the label, a
+  // click on the image, and fast keyboard navigation must not seek back.
+  await page.evaluate(() => { player.currentTime = 2; });
+  await ready();
+  await card(1).locator("small").click();
+  assert.equal(await card(1).getAttribute("aria-current"), "true");
+  await page.waitForFunction(() => player.currentSrc.endsWith("/b.mp4?v=1") && !player.paused && player.readyState >= 2);
+  await page.evaluate(() => { player.currentTime = 2; });
+  await ready();
+  await page.evaluate(() => {
+    window.clipStarts = [];
+    player.addEventListener("playing", () => clipStarts.push([player.currentSrc, player.currentTime]));
+  });
+  await open(0);
+  await page.waitForFunction(() => clipStarts.some(([url]) => url.endsWith("/a.mp4?v=1")));
+  assert.ok(await page.evaluate(() => clipStarts.at(-1)[1] < .5));
+  await page.keyboard.press("ArrowRight");
+  await page.waitForFunction(() => clipStarts.some(([url]) => url.endsWith("/b.mp4?v=1")));
+  assert.ok(await page.evaluate(() => clipStarts.at(-1)[1] < .5));
+  await page.evaluate(() => {
+    const buttons = boardDialog.querySelectorAll("[data-gallery-open]");
+    for (const index of [0,1,0,1,0]) buttons[index].click();
+  });
+  await page.waitForFunction(() => player.currentSrc.endsWith("/a.mp4?v=1")
+    && !player.paused && player.readyState >= 2 && !player.error);
+  assert.ok(await page.evaluate(() => player.currentTime < .5 && host.querySelector("video") === player));
+  console.log("PASS single caption click, fresh playback on clip switch, fast A-B-A with a single decoder");
   await page.evaluate(() => { player.pause(); player.currentTime = 1.25; });
   await ready();
   await viewer.locator('[data-gallery-nav="1"]').click();
@@ -1297,33 +1346,31 @@ try {
   assert.equal(await count(), 3);
   await accept({ ...receipt, request_id: closed.request_id, id: closed.id });
   assert.equal(await report.isVisible(), false);
-  await page.waitForFunction(() => last()?.action === "prepare_playback");
-  assert.equal((await command()).id, fixture.items[2].id);
-  await page.evaluate(() => update({ ...last(), status: "error", message: "Playback unavailable" }));
-  assert.match(await missing.textContent(), /재생용 영상/);
+  assert.match(await missing.textContent(), /재생할 수 없습니다/);
   assert.ok(await star.isDisabled());
   assert.ok(await remove.isEnabled());
   assert.equal(await card(2).getAttribute("data-unavailable"), "");
-  assert.equal(await count(), 4);
+  assert.equal(await count(), 3);
   await closeBoard();
-  // A manual reopen permits a retry, but only once the render lock clears.
+  // Reopening an unsupported original retries its own URL only, including
+  // under a render lock. There is no fallback transcode or replacement.
   await page.evaluate(() => update({}, true));
   await open(2);
   await page.waitForFunction(() => !!player.error);
-  assert.equal(await count(), 4);
+  assert.equal(await count(), 3);
+  assert.equal(await page.evaluate(() => player.currentSrc), fixture.items[2].video_url);
   await page.evaluate(() => controller.update(props(structuredClone(value))));
-  await page.waitForFunction(() => calls.length === 5 && last()?.action === "prepare_playback");
   await viewer.locator('[data-gallery-nav="-1"]').click();
   await ready();
   await page.evaluate(origin => {
     value.items[2].video_url = origin+"/external/c.mp4?v=2";
-    update({ ...last(), status: "ok", message: "로컬 재생용 영상 준비 완료" });
+    update({});
   }, origin);
   assert.ok(await page.evaluate(() => player.currentSrc.endsWith("/b.mp4?v=1")));
   await viewer.locator('[data-gallery-nav="1"]').click();
   await ready();
   assert.ok(await page.evaluate(() => player.currentSrc.endsWith("/c.mp4?v=2")));
-  assert.equal(await count(), 5);
+  assert.equal(await count(), 3);
   await closeBoard();
   await open(4);
   assert.equal(await page.locator("#host video[src]").count(), 0);
@@ -1339,7 +1386,35 @@ try {
   assert.equal(await rail.locator("[data-gallery-id]").count(), 4);
   await closeBoard();
   assert.equal(await page.locator("#native").getAttribute("data-raw-video-value"), "original");
-  console.log("PASS deferred decoder fallback after other request and render lock, manual retry, navigation, removal");
+  console.log("PASS original player only after decode error, manual retry, render lock, navigation, removal");
+
+  await page.evaluate(origin => {
+    window.savedUrl = value.items[1].video_url;
+    window.originalEvents = [];
+    player.addEventListener("loadeddata", () => {
+      if (player.currentSrc.endsWith("/original.mov")) window.movStart = [player.duration, player.currentTime, player.seeking];
+    });
+    for (const event of ["seeking", "play"]) player.addEventListener(event, () => {
+      if (player.currentSrc.endsWith("/original.mov")) originalEvents.push([event, player.currentTime, player.paused]);
+    });
+    value.items[1].video_url = origin+"/external/original.mov";
+    update({});
+  },origin);
+  await open(1);
+  await page.waitForFunction(() => player.currentSrc.endsWith("/original.mov") && !player.paused && player.currentTime > .08);
+  const events = await page.evaluate(() => originalEvents);
+  assert.deepEqual(events.map(e => e[0]), ["seeking","seeking","play"],JSON.stringify([events,await page.evaluate(() => window.movStart)]));
+  assert.ok(events[0][1] > 0 && events[0][2] && events[1][1] === 0 && events[1][2] && events[2][1] < .1);
+  await page.evaluate(() => {
+    const buttons = boardDialog.querySelectorAll("[data-gallery-open]");
+    for (const i of [0,1,0]) buttons[i].click();
+  });
+  await page.waitForFunction(() => player.currentSrc.endsWith("/a.mp4?v=1") && !player.paused && player.currentTime > .08);
+  assert.equal(await viewer.locator("[data-first-frame]").count(), 0);
+  assert.equal(await count(), 4);
+  await closeBoard();
+  await page.evaluate(() => { value.items[1].video_url = savedUrl; update({}); });
+  console.log("PASS MOV cold start seeks while paused and plays the original from zero, rapid selection cancels previous load");
 
   await page.setViewportSize({width:760,height:480});
   await page.evaluate(() => {
@@ -1361,7 +1436,7 @@ try {
   await sequence.click();
   assert.equal(await sequence.getAttribute("aria-pressed"), "true");
   await closeBoard();
-  assert.equal(await count(), 6);
+  assert.equal(await count(), 4);
   await page.evaluate(() => { headerHandle.update(headerProps); update({}); });
   console.log("PASS locked gallery remains readable, report and removal stay disabled");
   await open(1);
@@ -1392,7 +1467,7 @@ try {
   assert.equal(await page.locator("[data-gallery-id]").count(), 0);
   assert.ok(await activity.isHidden());
   assert.match(await localCount.textContent(), /로컬\s*0개/);
-  assert.equal(await count(), 7);
+  assert.equal(await count(), 5);
   assert.equal(previous.action, "preview_report");
   // The first card remains until an explicit removal, even if its source
   // becomes unavailable while a playable URL or a poster is still cached.
@@ -1423,7 +1498,7 @@ try {
   assert.match(await missing.textContent(), /읽을 수 없습니다/);
   assert.ok(await missing.evaluate(el => getComputedStyle(el,"::before").borderTopWidth === "2px"));
   assert.ok(await inlineRemove.isVisible());
-  assert.equal(await count(), 7);
+  assert.equal(await count(), 5);
   await inlineRemove.click();
   assert.equal((await command()).action, "remove");
   assert.equal((await command()).id, fixture.items[0].id);
@@ -1433,7 +1508,7 @@ try {
   await open(0);
   await ready();
   await page.evaluate(() => {
-    // DOM network errors do not qualify for the one-shot codec fallback.
+    // Network failures must also leave the original unchanged.
     Object.defineProperty(player,"error",{configurable:true,value:{code:2}});
     player.dispatchEvent(new Event("error"));
     delete player.error;
@@ -1444,7 +1519,7 @@ try {
   assert.ok(await star.isDisabled() && await remove.isEnabled());
   await closeBoard();
   assert.ok(await inlineRemove.isVisible());
-  assert.equal(await count(), 8);
+  assert.equal(await count(), 6);
   await page.evaluate(() => { value.items[0].video_url += "&updated=1"; update({}); });
   await ready();
   assert.ok(await inlineRemove.isHidden());
@@ -1573,7 +1648,7 @@ try {
     assert.equal(await activeBoard.count(),1);
     assert.equal(await mergedCard(n).getAttribute("aria-current"),"true");
     assert.equal(await activeBoard.locator("[data-gallery-rail] [aria-current=true]").count(),1);
-    assert.equal(await count(),8);
+    assert.equal(await count(), 6);
     assert.deepEqual(await page.evaluate(() => peerCommands),[]);
   }
   await shot("merged-selected");
@@ -1667,7 +1742,7 @@ try {
     snapshot.result={...peerCommands[3].command,status:"ok",message:"목록에서만 삭제했습니다."};
     handle.update(peerProps(3,snapshot));
   });
-  assert.equal(await count(),8);
+  assert.equal(await count(), 6);
   assert.equal(await page.evaluate(() => peerCommands.length),4);
   if (await activeBoard.count()) await page.keyboard.press("Escape");
   await expand();
@@ -1687,7 +1762,7 @@ try {
   assert.equal(await star.getAttribute("aria-pressed"),"true");
   assert.ok(await star.isDisabled());
   await star.evaluate(button => button.click());
-  assert.equal(await count(),8);
+  assert.equal(await count(), 6);
   assert.equal(await page.evaluate(() => peerCommands.length),4);
   console.log("PASS same saved video in two generators retains receipt without a second preview or submit");
   await closeBoard();
@@ -2114,7 +2189,7 @@ try {
   assert.deepEqual(await page.evaluate(() => carrierStyles()), await page.evaluate(() => beforeStyles));
   await nativePort.click();
   assert.equal(await page.evaluate(() => portClicks),6);
-  assert.equal(await count(),8);
+  assert.equal(await count(), 6);
   console.log("PASS gallery unmount and remount, open board cleanup, native output unchanged and still connectable");
   assert.deepEqual(errors, []);
   console.log("PASS disabled guard, runtime reset, cleanup", JSON.stringify({

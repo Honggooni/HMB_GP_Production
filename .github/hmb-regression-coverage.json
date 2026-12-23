@@ -136,11 +136,10 @@
       "required": true
     },
     {
-      "name": "HMB_Team_Git_Offer_Host_Regression.py",
-      "mode": "manual",
-      "coverage": "installed_sdk",
-      "required": true,
-      "reason": "Exercises the official Editor Git Update request and retained Engine post-dispatch after replacing the previous library bootstrap in a disposable checkout."
+      "name": "HMB_Widget_Restore_Regression.py",
+      "mode": "ci",
+      "coverage": "python_contract",
+      "required": true
     },
     {
       "name": "HMB_Team_Managed_Update_Regression.py",

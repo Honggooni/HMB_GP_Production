@@ -613,7 +613,11 @@ def _parameter_by_name(node: Any, name: str) -> Any:
 
 
 def _ensure_agent_output_language(node: Any) -> None:
-    if _parameter_exists(node, _AGENT_OUTPUT_LANGUAGE) or Widget is None:
+    if Widget is None:
+        return
+    existing = _parameter_by_name(node, _AGENT_OUTPUT_LANGUAGE)
+    if existing is not None:
+        _hmb.ensure_parameter_widget(existing, Widget, name=_AGENT_WIDGET_NAME, library=_AGENT_WIDGET_LIBRARY_NAME)
         return
     height = _AGENT_OUTPUT_LANGUAGE_HEIGHT
     parameter = Parameter(
@@ -631,7 +635,7 @@ def _ensure_agent_output_language(node: Any) -> None:
     # SDK 0.111 checks all descendants during registration, including the
     # shared widget name. Bind each local trait to its own registered parameter.
     node.add_parameter(parameter)
-    parameter.add_trait(Widget(name=_AGENT_WIDGET_NAME, library=_AGENT_WIDGET_LIBRARY_NAME))
+    _hmb.ensure_parameter_widget(parameter, Widget, name=_AGENT_WIDGET_NAME, library=_AGENT_WIDGET_LIBRARY_NAME)
     if callable(getattr(node, "move_element_to_position", None)):
         for schema_name in ("output_schema", "schema", "output"):
             try:
@@ -1025,21 +1029,7 @@ def _configure_agent_widget_parameter(parameter: Any) -> None:
                     pass
     except Exception:
         pass
-    if Widget is not None:
-        has_widget = False
-        try:
-            finder = getattr(parameter, "find_elements_by_type", None)
-            if callable(finder):
-                has_widget = bool(finder(Widget, find_recursively=True))
-        except Exception:
-            has_widget = False
-        if not has_widget:
-            try:
-                parameter.add_trait(
-                    Widget(name=_AGENT_WIDGET_NAME, library=_AGENT_WIDGET_LIBRARY_NAME)
-                )
-            except Exception:
-                pass
+    _hmb.ensure_parameter_widget(parameter, Widget, name=_AGENT_WIDGET_NAME, library=_AGENT_WIDGET_LIBRARY_NAME)
 
 
 def _move_agent_widget_below_ports(node: Any) -> None:
@@ -4244,24 +4234,21 @@ class HMBAgentLibrary(_BaseAgent):
                         _AGENT_PROJECT_POLICY_ABSENT_WARNING, _HMB_POLICY_WARNING_NAME, _HMB_TOPOLOGY_WARNING_NAME})]
         for number in range(1, 6):
             name = _AGENT_SHOT_ROW_PREFIX + str(number)
-            if _parameter_exists(self, name):
-                continue
-            options = {"is_full_width": True, "height": 42, "min_height": 42, "max_height": 42,
-                "widget_height": 42, "default_height": 42, "preferred_height": 42, "initial_height": 42,
-                "expandable": False, "resizable": False, "compact": True, "hide_handles": True}
-            kwargs = {"name": name, "type": "dict", "default_value": {}, "allowed_modes": {ParameterMode.PROPERTY},
-                "hide": True, "hide_property": True, "hide_label": True, "ui_options": options}
-            parameter = Parameter(**kwargs)
-            self.add_parameter(parameter)
-            if Widget is not None:
-                # Public SDK live values are presentation-only. Never synchronize
-                # provider, tools or a private runtime prompt through the row.
-                try:
-                    trait = Widget(name=_AGENT_WIDGET_NAME, library=_AGENT_WIDGET_LIBRARY_NAME,
-                                   synced_parameters=["prompt", "additional_context", "output"])
-                except TypeError:  # Older hosts retain the authoritative ACK path.
-                    trait = Widget(name=_AGENT_WIDGET_NAME, library=_AGENT_WIDGET_LIBRARY_NAME)
-                parameter.add_trait(trait)
+            parameter = _parameter_by_name(self, name)
+            if parameter is None:
+                options = {"is_full_width": True, "height": 42, "min_height": 42, "max_height": 42,
+                    "widget_height": 42, "default_height": 42, "preferred_height": 42, "initial_height": 42,
+                    "expandable": False, "resizable": False, "compact": True, "hide_handles": True}
+                kwargs = {"name": name, "type": "dict", "default_value": {}, "allowed_modes": {ParameterMode.PROPERTY},
+                    "hide": True, "hide_property": True, "hide_label": True, "ui_options": options}
+                parameter = Parameter(**kwargs)
+                self.add_parameter(parameter)
+            # A restored row may have retained its value but lost its widget.
+            # Only the public preview fields belong on this parameter.
+            _hmb.ensure_parameter_widget(
+                parameter, Widget, name=_AGENT_WIDGET_NAME, library=_AGENT_WIDGET_LIBRARY_NAME,
+                synced_parameters=["prompt", "additional_context", "output"],
+            )
         self._hmb_layout_shot_editor()
 
     def _hmb_layout_shot_editor(self, *, restored_catalog=None):
@@ -6353,7 +6340,9 @@ class HMBAgentLibrary(_BaseAgent):
         return bool(
             runtime_prompt
             and candidate
-            and hmac.compare_digest(candidate, runtime_prompt)
+            # compare_digest only accepts ASCII strings. Compare exact bytes
+            # so restoring a Korean prompt cannot interrupt widget hydration.
+            and hmac.compare_digest(candidate.encode("utf-8"), runtime_prompt.encode("utf-8"))
         )
 
     def _set_native_prompt_preview(self, value: Any, *, enabled: bool) -> None:

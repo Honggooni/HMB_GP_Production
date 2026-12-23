@@ -19,6 +19,10 @@ import _hmb_shot_routing as routing
 STORE = "HMB_GENERATOR_SHOT_STATES"
 ACTION = "hmb-generator-row-action"
 GEOMETRY = "hmb_generator_rows_height"
+START_WIDTH = 980
+BINDING_HEIGHT = 1304
+# Only keeps the prompt and three reference groups above the same player.
+ONLY_HEIGHT = BINDING_HEIGHT + 232
 MODE = "hmb_seedance_execution_mode"
 RECOVERY = "HMB_SEEDANCE_RECOVERY"
 OWNER = "HMB_SEEDANCE_DRAFT_OWNER"
@@ -333,9 +337,18 @@ def layout(node, parameter, count):
     prior = node.metadata.get(GEOMETRY, 0)
     if type(prior) is not int or prior not in {0, 4, 46, 88, 130, 172}:
         prior = 0
-    if prior != delta:
+    base = max(1, size["height"] - prior)
+    auto = getattr(node, "_hmb_generator_start_height", None)
+    if auto is not None:
+        # A saved or manually resized rectangle belongs to the author. Only
+        # untouched new nodes adapt their base when the catalog binds.
+        if size.get("width") != START_WIDTH or base != auto:
+            node._hmb_generator_start_height = None
+        else:
+            base = node._hmb_generator_start_height = BINDING_HEIGHT if count else ONLY_HEIGHT
+    if prior != delta or base + delta != size["height"]:
         node.metadata = {**node.metadata, GEOMETRY: delta, "size": {
-            **size, "height": max(1, size["height"] - prior) + delta}}
+            **size, "height": base + delta}}
 
 
 _DISPLAY_FIELDS = (

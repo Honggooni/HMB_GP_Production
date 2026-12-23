@@ -12,9 +12,9 @@ Desktop 호환성은 실제 SDK·Engine·Editor 및 Standard Library 조합으�
 
 새 Desktop에서 HMB 노드와 위젯을 먼저 검증할 때는 검증된 Local 패키지를 풀고 Desktop을 종료한 뒤 `./Install_HMB_GP_Production.ps1 -EditorIntegration LibraryOnly`로 설치할 수 있다. 설치기는 SDK와 패키지 파일을 확인하고 현재 편집기 파일을 보존한다. 이후 같은 설치기로 라이브러리만 갱신해도 이 선택을 유지한다. 로동마트 시작 화면과 통합 헤더까지 적용하려면 해당 Desktop용 확장 검증 후 `-EditorIntegration Managed`로 설치한다.
 
-Windows 시작 메뉴의 **HMB Griptape Local**은 `%LOCALAPPDATA%\HMB_GP_Production\Start-HMB.cmd`를 연다. `all`은 이 바로가기로 실행할 수 있는 승인된 HMB 라이브러리 버전을 가리킨다. 런처는 현재 라이브러리를 설치 영수증과 대조하고, 공식 Desktop의 셸·엔진·편집기·HMB 편집기 확장의 지문을 승인된 호스트와 비교한다. 지문이 일치하면 공식 설치의 `current` 폴더에서 Desktop을 실행한다. Desktop은 이 위치를 기준으로 상위 폴더의 업데이트 관리자를 찾는다. Desktop 업데이트 비활성 설정은 이 프로세스에서만 적용된다.
+Windows 시작 메뉴의 **HMB Griptape Local**은 `%LOCALAPPDATA%\HMB_GP_Production\Start-HMB.cmd`를 연다. `all`은 이 바로가기로 실행할 수 있는 승인된 HMB 라이브러리 버전을 가리킨다. 런처는 현재 라이브러리를 설치 영수증과 대조하고, 공식 Desktop의 셸·엔진·편집기·HMB 편집기 확장의 지문을 승인된 호스트와 비교한다. 지문이 일치하면 공식 설치의 `current` 폴더에서 Desktop을 실행한다. Desktop은 이 위치를 기준으로 상위 폴더의 업데이트 관리자를 찾는다. Local 검증용 실행기는 공식 업데이트 설정을 유지한다.
 
-Local 선행 검증 PC는 `--private-editor --all-versions --local-updates`로 런처를 등록한다. 검증 대상은 Desktop 0.34.0과 0.35.0이다. 승인된 Desktop에서는 HMB 편집기를 사용하고, 지원 목록에 있는 다음 Stable Desktop의 파일이 공식 업데이트 캐시와 일치하면 같은 바로가기에서 해당 버전의 공식 편집기와 승인된 HMB 라이브러리를 실행한다. 검토하지 않은 버전에서는 HMB 런처가 작업 파일을 열기 전에 안내하고 멈춘다. 새 버전용 HMB 편집기 확장 검증을 마치면 같은 바로가기에 등록한다. 승인된 버전 복구가 필요하면 런처의 `--restore-approved`를 사용한다.
+Local 선행 검증 PC는 `--private-editor --all-versions --local-updates`로 런처를 등록한다. 검증 대상은 Desktop 0.34.0과 0.35.0이다. 실행기가 Desktop, HMB 편집기, 라이브러리를 함께 확인한다. 시작 중 자동 전환될 업데이트가 있거나 새 Desktop에서 HMB 화면을 검증할 수 없으면 작업을 열기 전에 알린다. 복구를 선택하면 현재 설치와 대기 패키지를 백업하고 검증된 조합으로 연다. 기본 선택인 아니오를 누르면 변경 없이 종료한다. 일반 Griptape 바로가기는 이 실행기의 보호 범위 밖이다. 새 SDK와 편집기는 12개 노드의 생성 및 저장·재열기, 위젯 렌더링, 로동마트와 헤더를 검사하고 검증된 실행기에 등록한다.
 
 대기 다운로드를 다시 받으려면 작업을 저장하고 Desktop을 Quit한 뒤 Local 실행기 폴더의 `Reset-Desktop-Download.cmd`를 실행한다. 이 명령은 현재 버전보다 새 Stable 업데이트 다운로드를 보관 폴더로 옮긴다. 이후 Desktop의 공식 업데이트에서 다시 다운로드할 수 있다.
 
@@ -34,31 +34,20 @@ Local 선행 검증 PC는 `--private-editor --all-versions --local-updates`로 �
 
 ### Team 태그 게시 전 검사
 
-Team은 Windows 관리자 정책으로 Griptape 업데이트를 보류한다. Local에서 검증한 HMB 버전 하나를 기존 Griptape와 배포 대상 Griptape에서 각각 검사한다. 이전 Griptape에서는 라이브러리만 갱신한 뒤 저장본과 연결을 연다. 새 Griptape에서는 해당 버전에서 HMB 라이브러리를 적용해 동일한 저장본을 연다. Team이 적용하는 Griptape 상한은 Local이 이 검사를 완료하고 승인 기록에 넣은 정확한 Desktop 버전이다. Team 적용 시 공식 설치 패키지와 HMB Git 커밋을 승인 기록에 맞춰 대조한다.
-
 ### Team PC 설정과 업데이트
 
-Team v1.1.01의 지원 대상은 Desktop 0.34.0과 0.35.0이다. 0.33 이하는 새 설치와 복구 대상에서 제외한다. 0.33 이하를 사용 중인 PC는 작업을 저장하고 종료한 다음 먼저 공식 0.34.0으로 전환한다. 팀 PC 관리자는 첫 실행 전에 `tools/Set-GriptapeUpdateHold.ps1`을 관리자 권한으로 실행한다. 이 스크립트는 Griptape의 컴퓨터 정책을 적용해 이후 버전의 공식 자동 업데이트도 계속 보류하고, 현재 Windows 사용자에게 이미 내려받은 대기 패키지를 시작 캐시 밖에 보관한다. 관리자와 작업자가 다른 Windows 계정을 사용하면, 실제 작업자가 Griptape를 열기 전에 아래 명령으로 자신의 캐시를 확인한다. Local 검증 PC에는 Team 정책을 적용하지 않는다.
+검증 대상은 Desktop 0.34.0과 0.35.0이다. 두 버전에서 HMB와 Desktop의 갱신 순서는 자유롭다. Git Update는 Desktop 설치를 제안하거나 실행하지 않는다. 기존에 관리자 정책이 적용된 PC는 해당 설정을 유지한다. Desktop 0.33 이하는 지원하지 않는다.
+
+작업을 저장하고 렌더가 끝난 뒤 Desktop을 완전히 종료하고 다시 연다. 로동마트와 통합 헤더, 샷별 입력 및 미리보기가 표시되는지 확인한다. 오류 노드가 나타난 경우 해당 상태에서 원본을 덮어쓰지 않는다. 새 Desktop의 SDK나 편집기 검사가 실패하면 검증된 버전에서 다시 열고 새 버전의 호환성 검사를 진행한다.
+
+관리 도구는 승인된 커밋의 배포 검사와 Local에서 확보한 두 Desktop의 검사 기록을 사용한다. 설치 경로와 승인 지문을 확인한 뒤 Desktop을 닫고 실행한다.
 
 ```powershell
-python tools/hmb_team_managed_update.py --quarantine-pending-desktop
+python tools/hmb_team_managed_update.py --approval <승인파일> --approval-sha256 <승인SHA256> --team-manifest <Team매니페스트>
 ```
 
-관리자는 Team Git Update의 자동 안내를 다음과 같이 준비한다.
+일반 갱신은 현재 Desktop과 대기 다운로드를 유지한다. 승인된 Desktop 설치도 요청할 때만 `--desktop-package <공식패키지>`를 지정한다.
 
-1. 정확한 Team 커밋의 `main` 배포 감사가 성공한 뒤 릴리스 담당자에게서 `tools/hmb_team_desktop_compatibility.py`의 승인 JSON과 이 도구가 출력한 SHA-256을 받는다. 이 승인은 실제 Local 설치, 이전·대상 Desktop의 사전 검사와 실행 검사, 공식 Stable 패키지 두 개 및 Standard의 검증값을 포함한다. 같은 커밋의 Team 패키지에서 승인된 릴리스 매니페스트를 확보한다.
-2. IT 관리 권한으로 `%ProgramData%\GriptapeNodes\HMB-Team\<승인SHA256>\`에 승인 JSON을 `approval.json`, Team 릴리스 매니페스트를 `team-manifest.json`으로 배치한다. 폴더와 파일은 관리자·SYSTEM만 변경하고 팀원에게 읽기를 허용한다.
-3. 64비트 `HKLM\SOFTWARE\HMB_GP_Production\TeamDesktopOffer`에 문자열 값 `ExternalPython`(Desktop과 라이브러리 밖에 설치한 관리자 관리 Python 3.11 이상 실행 파일의 절대 경로)과 `ApprovalSha256`(배포 담당자가 확인한 64자리 소문자 해시)을 설정한다. 릴리스 교체 시 새 폴더를 먼저 완성하고 승인 해시를 마지막으로 전환한다. Local PC에는 등록하지 않는다.
-
-팀원은 평소처럼 Manage에서 설치된 HMB의 Git Update를 누른다. 승인된 릴리스의 설치와 배포 감사를 확인하면 Desktop을 열어 둔 상태에서 새 Griptape 버전과 설치 여부가 뜬다. 팀원이 예를 누르고 15분 안에 작업을 저장한 뒤 Quit하면 공식 패키지의 SHA-256을 검증하고 설치한다. 아니요를 선택하거나 시간이 지나면 작업 화면을 그대로 쓸 수 있다. 같은 Windows 사용자에게 같은 릴리스와 Desktop 버전의 자동 안내는 한 번만 표시한다. 수동 재시도와 관리 설치에는 다음 명령을 사용한다.
-
-```powershell
-python tools/hmb_team_managed_update.py --offer-desktop-upgrade --approval <승인파일> --approval-sha256 <승인SHA256> --team-manifest <Team매니페스트>
-```
-
-기본 관리 업데이트는 HMB 설치가 성공하면 같은 확인창을 연다. 기존 `--offer-after-hmb-update`도 같은 동작을 한다. 관리 도구는 설치된 HMB 파일과 승인 커밋, 해당 커밋의 `main` 배포 감사 성공, Standard 및 Desktop 호환성을 확인한다. 팀원이 설치를 선택하면 승인된 공식 Stable 패키지의 지정 버전을 다운로드하고 SHA-256을 검사한 뒤 설치한다. 관리 명령을 실행할 때 Desktop이 열려 있으면 정상 종료 이벤트를 최대 15분 기다린다. 시간이 지나면 작업을 보존하고 대기를 끝낸다.
-
-공식 Desktop 배너는 Team 컴퓨터 정책으로 계속 보류한다. 정책이 아직 없는 팀 PC는 관리자 설정부터 적용한다. 자동 안내 검사 기록은 작업자 계정의 `%LocalAppData%\HMB_GP_Production\team-desktop-offers\managed-update.log`에 남는다. 공식 패키지를 이미 보관한 경우 `--desktop-package <패키지>`를 사용한다. 먼저 같은 HMB 설치·감사를 확인하고 팀원이 동의하면 패키지를 적용한다. 관리 설치 도중 실패하면 이번 적용이 시작되기 전 설치로 복구한다.
 
 이전 HMB 버전에서 만들어진 Python 환경은 Git Update 뒤에도 남을 수 있다. 엔진보다 이전 패키지 경고가 남아 있으면 의존성 수정이 포함된 HMB를 먼저 설치한 뒤, **라이브러리 → HMB_GP_Production → 초기화**에서 해당 라이브러리의 Python 환경을 다시 준비한다. 이미 패키지가 로드됐다는 안내가 나오면 작업을 저장한 뒤 엔진을 재시작한다. 초기화가 끝나면 HMB 행의 문제 목록을 다시 확인한다.
 

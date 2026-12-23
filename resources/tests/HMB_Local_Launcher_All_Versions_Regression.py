@@ -689,7 +689,7 @@ class LocalLauncherAllVersionsTests(unittest.TestCase):
                 verify.assert_called_once_with(self.library, start.call_args.kwargs["env"], started_at=mock.ANY,
                                                desktop=start.return_value, current=self.current, token="fixture")
 
-    def test_local_uses_reviewed_editor_with_updates_enabled_and_stock_for_queued_update(self):
+    def test_local_keeps_updates_enabled_but_never_starts_bare_editor_on_pending_switch(self):
         editor = self.gold / launcher.EDITOR
         checks = {"ensure_desktop_closed": mock.Mock(), "verify_protocol": mock.Mock(),
                   "pending_desktop_updates": mock.Mock(side_effect=[(), (Path("queued.nupkg"),)])}
@@ -698,13 +698,13 @@ class LocalLauncherAllVersionsTests(unittest.TestCase):
               mock.patch.object(launcher.runpy, "run_path", return_value=checks),
               mock.patch.object(launcher.subprocess, "Popen") as start):
             launcher.launch_current(self.current, self.desktop_entry, editor, local_updates=True)
-            launcher.launch_current(self.current, self.desktop_entry, editor, local_updates=True)
-        old_env, queued_env = [call.kwargs["env"] for call in start.call_args_list]
-        self.assertEqual([call.kwargs["cwd"] for call in start.call_args_list], [self.vendor, self.vendor])
+            with self.assertRaises(launcher.LocalDesktopReviewRequired):
+                launcher.launch_current(self.current, self.desktop_entry, editor, local_updates=True)
+        start.assert_called_once()
+        old_env = start.call_args.kwargs["env"]
+        self.assertEqual(start.call_args.kwargs["cwd"], self.vendor)
         self.assertNotIn("GTN_DESKTOP_DISABLE_UPDATES", old_env)
-        self.assertNotIn("GTN_DESKTOP_DISABLE_UPDATES", queued_env)
         self.assertEqual(old_env["GRIPTAPE_NODES_EDITOR_DIST"], str(editor))
-        self.assertNotIn("GRIPTAPE_NODES_EDITOR_DIST", queued_env)
 
     def test_local_review_preserves_new_desktop_until_compatible_editor_is_registered(self):
         identity = ("1.0.38", {"mode": "all", "private_editor": True, "local_updates": True,
@@ -714,7 +714,7 @@ class LocalLauncherAllVersionsTests(unittest.TestCase):
               mock.patch.object(launcher, "approved_helper"),
               mock.patch.object(launcher, "verify_private_editor", side_effect=mismatch),
               mock.patch.object(launcher, "recover_selected_desktop") as restore,
-              mock.patch.object(launcher, "notify_local_desktop_review") as notify,
+              mock.patch.object(launcher, "notify_local_desktop_review", return_value=False) as notify,
               mock.patch.object(launcher, "launch_current") as start):
             self.assertEqual(launcher.run_interactive(), 0)
             with self.assertRaises(launcher.LocalDesktopReviewRequired):
@@ -724,6 +724,16 @@ class LocalLauncherAllVersionsTests(unittest.TestCase):
         restore.assert_not_called()
         start.assert_not_called()
 
+    def test_local_recovers_and_revalidates_only_after_explicit_choice(self):
+        with (mock.patch.object(launcher, "run_selected",
+                                side_effect=[launcher.LocalDesktopReviewRequired("changed"), 0]) as run,
+              mock.patch.object(launcher, "notify_local_desktop_review", return_value=True) as notify,
+              mock.patch.object(launcher, "recover_selected_desktop") as restore):
+            self.assertEqual(launcher.run_interactive(), 0)
+        notify.assert_called_once_with("changed")
+        restore.assert_called_once_with()
+        self.assertEqual(run.call_count, 2)
+
     def test_new_unreviewed_desktop_never_opens_a_production_flow(self):
         import hmb_review_upstream
         self.assertEqual(set(launcher.REVIEWED_LOCAL_DESKTOPS), set(hmb_review_upstream.REVIEWED_DESKTOP_COMPONENTS))
@@ -731,7 +741,7 @@ class LocalLauncherAllVersionsTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "node creation"):
                 launcher.verify_updated_local_stock({"desktop_version": "0.35.0"})
 
-    def test_newer_local_stable_desktop_launches_with_its_verified_stock_editor(self):
+    def test_stock_signature_alone_cannot_prove_rodong_and_hmb_are_ready(self):
         entry = f"{launcher.EDITOR}/index-editor.html"
         bundle = f"{launcher.EDITOR}/assets/index-stock.js"
         (self.current / "sq.version").write_text("<package><metadata><version>0.35.0</version></metadata></package>", encoding="utf-8")
@@ -752,8 +762,9 @@ class LocalLauncherAllVersionsTests(unittest.TestCase):
               mock.patch.object(launcher, "verify_private_editor", side_effect=launcher.DesktopUpgradeRequired("Desktop changed")),
               mock.patch.object(launcher, "approved_registration", return_value=None),
               mock.patch.object(launcher, "launch_current", return_value=0) as start):
-            self.assertEqual(launcher.run_selected(), 0)
-            start.assert_called_once_with(self.current, self.desktop_entry, None, local_updates=True, registration=None)
+            with self.assertRaises(launcher.LocalDesktopReviewRequired):
+                launcher.run_selected()
+            start.assert_not_called()
         (self.current / bundle).write_bytes(b"other editor")
         with self.assertRaisesRegex(ValueError, "differs from the Stable package"):
             launcher.verify_updated_local_stock(binding)

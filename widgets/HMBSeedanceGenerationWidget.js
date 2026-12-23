@@ -4044,6 +4044,7 @@ const galleryScope = value => typeof value === "string" && /^[0-9a-f]{64}$/.test
 function galleryLayout(container) {
   const style = container.style;
   const original = new Map();
+  const measuring = !!container.closest(".absolute.pointer-events-none");
   const own = (key, value) => {
     if (!original.has(key)) original.set(key, {
       value:style.getPropertyValue(key), priority:style.getPropertyPriority(key)
@@ -4055,6 +4056,12 @@ function galleryLayout(container) {
   const apply = () => {
     // Griptape owns height and flex-basis when it expands the actual row.
     own("min-height", "216px"); own("flex-shrink", "0"); own("box-sizing", "border-box");
+    // Only the SDK measurement copy needs a natural block height. Container
+    // units follow unscaled width without a JS layout read or resize callback.
+    if (measuring) {
+      own("container-type", "inline-size");
+      own("height", "auto");
+    }
   };
   apply();
   return { apply, restore() {
@@ -4117,6 +4124,9 @@ const HMB_GALLERY_MARKUP = `<style>
   :is(.hmb-video-gallery,.hmb-gallery-output-bar) button:enabled:active{outline:2px solid #ffaccf;outline-offset:-3px}
   .hmb-video-gallery,.hmb-video-gallery *{box-sizing:border-box}
   .hmb-video-gallery{width:100%;height:100%;min-width:0;min-height:0;container-type:inline-size;padding:10px;display:grid;grid-template-rows:26px minmax(0,1fr);gap:7px;color:#e6edf7;border:1px solid #754363;border-radius:9px;background:linear-gradient(150deg,#1d1727,#0c1220 65%);font:400 13px/1.35 "HMB Hangul UI","Malgun Gothic",system-ui,sans-serif;font-synthesis:none}
+  /* Reserve the docked 16:9 frame before loading. Same insets as
+     SEEDANCE_GALLERY_HEIGHT, even while the measuring copy is undocked. */
+  .absolute.pointer-events-none .widget-container > .hmb-video-gallery{height:max(216px,calc((100cqi - 22px)*9/16 + 14px))}
   .hmb-video-gallery [hidden]{display:none!important}
   .hmb-video-gallery button{padding:0;cursor:pointer;font:inherit;color:inherit;border:1px solid #52617a;border-radius:6px;background:#182338}
   .hmb-video-gallery button:focus-visible{outline:2px solid #f9a8d4;outline-offset:1px}
@@ -4254,7 +4264,7 @@ const HMB_GALLERY_MARKUP = `<style>
   .hmb-video-gallery [data-gallery-board] [data-gallery-activity]:not([hidden])~[data-gallery-idle]{display:none}
   .hmb-video-gallery [data-gallery-board] [data-activity-steps]{display:grid}
   .hmb-video-gallery [data-gallery-board] [data-gallery-rail]{grid-area:2/1}
-  .hmb-video-gallery [data-gallery-board] article{grid-template-rows:auto auto;padding:3px;gap:3px;align-self:start}
+  .hmb-video-gallery [data-gallery-board] article{grid-template-rows:auto auto;padding:3px;gap:3px;align-self:start;cursor:pointer}
   .hmb-video-gallery [data-gallery-board] [data-gallery-open]{width:100%;aspect-ratio:16/9;padding:0}
   .hmb-video-gallery [data-gallery-board] [data-gallery-open] b{font-size:11px;line-height:1.1;gap:2px}
   .hmb-video-gallery [data-gallery-board] [data-gallery-open] b::before{width:15px;height:15px}
@@ -4262,6 +4272,7 @@ const HMB_GALLERY_MARKUP = `<style>
   .hmb-video-gallery [data-gallery-viewer]{position:relative;display:flex;flex-direction:column;border:1px solid #465068;background:#0a101d;border-radius:8px;overflow:hidden}
   .hmb-video-gallery [data-gallery-viewer] [data-gallery-player]{position:relative;display:grid;place-items:center;min-height:0;flex:1;overflow:hidden;background:#050911}
   .hmb-video-gallery [data-gallery-viewer] video{position:absolute;inset:0;height:100%;max-height:none}
+  .hmb-video-gallery [data-first-frame]{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;pointer-events:none;background:#050911}
   .hmb-video-gallery [data-gallery-viewer] [data-gallery-missing]{position:relative;padding:12px;max-width:95%;color:#c5cfe1;text-align:center}
   .hmb-video-gallery [data-gallery-viewer] footer{gap:6px;margin:0;padding:7px}
   .hmb-video-gallery [data-gallery-viewer] footer strong{margin-right:auto;flex:1;min-width:0}
@@ -4364,12 +4375,13 @@ function hmbSeedanceGalleryWidget(container, initialProps) {
   // Decoder errors belong to this local URL, never to a replacement or a new runtime.
   const playbackErrors = new Map();
   const report = q("[data-gallery-report]"), submit = q("[data-gallery-submit]");
-  const cards = new Map(), positions = new Map(), retired = new Set(), attempted = new Set();
+  const cards = new Map(), positions = new Map(), retired = new Set();
   const boardPositions = new Map();
-  let resumeInline = "";
+  let resumeInline = "", playbackRevision = 0;
+  let firstFrame = null;
   let props = initialProps, runtime = "", revision = -1, items = [], activeId = "";
   let pending = null, confirmation = null, disposed = false, autoplayRequested = false;
-  let deferredPlayback = null, overdueReport = null;
+  let overdueReport = null;
   let ticker = 0, currentActivity = null, supersededRecovery = null, pendingPreviewId = "";
   const headerPreview = () => visibleGalleryPreview(node);
   const paintPanel = (activity, header, other) => {
@@ -4770,6 +4782,7 @@ function hmbSeedanceGalleryWidget(container, initialProps) {
   const byId = id => items.find(item => item.id === id);
   const title = item => [item.model, item.label].filter(Boolean).join(" · ");
   const unavailable = item => item?.unavailable || playbackErrors.has(item?.id);
+  // Use the original file for every selection, including after a decode error.
   const playbackUrl = item => unavailable(item) ? "" : item?.video_url || "";
   const playable = item => !!playbackUrl(item) && !(activeId === item.id && player.error
     && player.getAttribute("src") === item.video_url);
@@ -4796,7 +4809,8 @@ function hmbSeedanceGalleryWidget(container, initialProps) {
     setElementText(report.querySelector("p"), "");
   };
   const remember = () => {
-    if (byId(activeId) && player.readyState >= 1 && !player.error && Number.isFinite(player.currentTime)) {
+    if (!firstFrame && byId(activeId) && player.currentSrc === player.getAttribute("src")
+        && player.readyState >= 1 && !player.error && Number.isFinite(player.currentTime)) {
       const position = { url: player.getAttribute("src"), time: player.ended ? 0 : player.currentTime };
       (isExpanded() ? boardPositions : positions).set(activeId, position);
     }
@@ -4809,7 +4823,7 @@ function hmbSeedanceGalleryWidget(container, initialProps) {
   const micros = seconds => Math.round(seconds * 1000000);
   function playableFrame() {
     const item = byId(activeId);
-    return !disposed && !pending && canUse(item) && !ownerOf(item).props().locked && typeof ownerOf(item).props().onChange === "function"
+    return !disposed && !firstFrame && !pending && canUse(item) && !ownerOf(item).props().locked && typeof ownerOf(item).props().onChange === "function"
       && !report.open && playable(item) && item.video_url === player.currentSrc
       && item.video_url === player.getAttribute("src") && !player.hidden && !player.error
       && player.readyState >= 2 && !player.seeking && Number.isFinite(player.duration) && player.duration > 0
@@ -4961,11 +4975,12 @@ function hmbSeedanceGalleryWidget(container, initialProps) {
     });
   }
   const resetSelection = () => {
+    playbackRevision++;
     endFrameDrag(false);
     remember();
+    clearFirstFrame();
     inlineRemove.hidden = true;
     sequence.setAttribute("aria-pressed", "false");
-    deferredPlayback = null;
     activeId = "";
     autoplayRequested = false;
   };
@@ -5028,23 +5043,75 @@ function hmbSeedanceGalleryWidget(container, initialProps) {
     }
     if (confirmation && !playable(byId(confirmation.id))) dismiss();
     setElementFlag(submit, "disabled", pending || !confirmation || !canUse(byId(confirmation.id)));
-    if (deferredPlayback && !disposed && canUse(current) && !pending && !report.open
-        && (board.open || (surface.parentNode === track && !surface.hidden))
-        && current?.id === deferredPlayback.id && current.video_url === deferredPlayback.source
-        && current.video_url === player.getAttribute("src") && [3, 4].includes(player.error?.code)
-        && typeof ownerOf(current).props().onChange === "function") {
-      deferredPlayback = null;
-      attempted.add(current.id);
-      setElementText(missing, "로컬 재생용 MP4를 준비하고 있습니다.");
-      send("prepare_playback", current);
-    }
   };
+  const playSelected = () => {
+    const revision = playbackRevision;
+    if (!autoplayRequested || disposed || report.open || surface.hidden || track.hasAttribute("data-await-shot")) return;
+    player.play()?.catch(() => {
+      if (!disposed && revision === playbackRevision && player.paused && !player.error) {
+        autoplayRequested = false;
+        missing.hidden = false;
+        setElementText(missing, "재생 버튼을 눌러 영상을 재생하세요.");
+      }
+    });
+  };
+  function clearFirstFrame() {
+    if (!firstFrame) return;
+    firstFrame.cover.remove();
+    win.clearTimeout(firstFrame.timer);
+    firstFrame = null;
+  }
+  // A cold HEVC MOV decoder can paint corrupt blocks until the next keyframe
+  // without firing an error. Seek inside the first GOP while paused, then
+  // rewind the same original to zero before revealing it or starting audio.
+  const prepareFirstFrame = (url, poster) => {
+    const cover = doc.createElement(poster ? "img" : "div");
+    cover.dataset.firstFrame = "";
+    if (poster) { cover.alt = ""; cover.src = poster; }
+    surface.append(cover);
+    const request = firstFrame = {url, cover, phase:"load"};
+    request.timer = win.setTimeout(() => {
+      if (firstFrame !== request) return;
+      clearFirstFrame();
+      autoplayRequested = false;
+      missing.hidden = false;
+      setElementText(missing, "원본 영상이 준비되면 재생 버튼을 눌러 주세요.");
+    }, 15000);
+  };
+  const advanceFirstFrame = event => {
+    const request = firstFrame;
+    if (!request || disposed || request.url !== player.currentSrc || player.error || player.seeking || player.readyState < 2) return;
+    if (request.phase === "load" && event.type === "loadeddata") {
+      if (player.duration > 0 && Number.isFinite(player.duration) && player.currentTime === 0) {
+        request.phase = "advance";
+        player.currentTime = Math.min(1/24, player.duration/2);
+        return;
+      }
+    } else if (event.type === "seeked" && request.phase === "advance") {
+      request.phase = "rewind";
+      player.currentTime = 0;
+      return;
+    } else if (event.type !== "seeked" || request.phase !== "rewind") return;
+    clearFirstFrame();
+    syncFrameDrag();
+    playSelected();
+  };
+  player.addEventListener("loadeddata", advanceFirstFrame);
+  player.addEventListener("seeked", advanceFirstFrame);
+  player.addEventListener("play", () => {
+    if (!firstFrame || player.paused) return;
+    autoplayRequested = true;
+    player.pause();
+  });
   const show = (item, autoplay) => {
     if (!item) return;
+    playbackRevision++;
     endFrameDrag();
     remember();
-    deferredPlayback = null;
     const changed = activeId !== item.id;
+    // A different clip selected for playback starts at its first frame.
+    // Paused comparisons and the independent inline player keep their seeks.
+    if (board.open && changed && autoplay) boardPositions.delete(item.id);
     activeId = item.id;
     autoplayRequested = autoplay;
     const url = playbackUrl(item);
@@ -5053,25 +5120,33 @@ function hmbSeedanceGalleryWidget(container, initialProps) {
     if (!url) setElementText(missing, mediaReason(item));
     // Bridge the first decoded frame with this exact local result only.
     // Never reuse a previous shot's poster or open another player.
-    const poster = url && !board.open && item.thumbnail_url;
+    const poster = url && item.thumbnail_url;
     if (poster) setElementAttribute(player, "poster", poster);
     else player.removeAttribute("poster");
+    const reload = url !== (player.getAttribute("src") || "") || changed || player.error;
+    if (reload) {
+      clearFirstFrame();
+      const mov = url && decodeURIComponent(new URL(url).pathname).toLowerCase().endsWith(".mov");
+      player.preload = mov ? "auto" : "metadata";
+      const saved = (isExpanded() ? boardPositions : positions).get(activeId);
+      if (mov && !(saved?.url === url && saved.time > 0)) prepareFirstFrame(url, poster);
+    }
     if (url !== (player.getAttribute("src") || "")) {
-      if (url) player.setAttribute("src", url);
+      if (url) {
+        player.setAttribute("src", url);
+        // Drop the old decoder synchronously before play(), including on
+        // fast A → B → A changes within one turn of the event loop.
+        if (board.open && changed) player.load();
+      }
       else { player.removeAttribute("src"); player.load(); }
-    } else if (url && changed) {
+    } else if (url && (changed || player.error)) {
       // A new generation can reuse the previous output's exact local URL.
       // Reset the decoder only when the stored media identity changes.
       player.load();
     } else if (url && player.readyState >= 1) restore();
     if (board.open) viewer.hidden = false;
     syncButtons();
-    if (url && autoplay) player.play()?.catch(() => {
-      if (!disposed && activeId === item.id && player.paused && !player.error) {
-        missing.hidden = false;
-        setElementText(missing, "재생 버튼을 눌러 영상을 재생하세요.");
-      }
-    });
+    if (url && !firstFrame) playSelected();
   };
   // LocalVideoGallery publishes the newest result first. Share a single
   // decoder with the expanded viewer and never restart it on status echoes.
@@ -5090,15 +5165,17 @@ function hmbSeedanceGalleryWidget(container, initialProps) {
     } else if (!playbackUrl(latest)) setElementText(missing, mediaReason(latest));
   };
   const restore = () => {
+    if (firstFrame || player.currentSrc !== player.getAttribute("src")) return;
     const saved = (isExpanded() ? boardPositions : positions).get(activeId);
-    const time = saved?.url === player.getAttribute("src") ? saved.time : 0;
+    if (!saved || saved.url !== player.currentSrc) return;
+    const time = saved.time;
     if (player.readyState && time < player.duration && time !== player.currentTime) {
       try { player.currentTime = time; } catch {}
     }
   };
   const navigate = step => {
     const index = items.findIndex(item => item.id === activeId);
-    if (index >= 0 && items.length > 1) show(items[(index + step + items.length) % items.length], !player.paused);
+    if (index >= 0 && items.length > 1) show(items[(index + step + items.length) % items.length], autoplayRequested || !player.paused);
   };
   player.addEventListener("loadedmetadata", restore);
   player.addEventListener("ended", () => {
@@ -5112,22 +5189,21 @@ function hmbSeedanceGalleryWidget(container, initialProps) {
     boardPositions.delete(next.id);
     show(next, true);
   });
-  player.addEventListener("playing", () => { missing.hidden = true; autoplayRequested = false; });
+  player.addEventListener("playing", () => {
+    if (player.paused || player.currentSrc !== player.getAttribute("src")) return;
+    missing.hidden = true;
+    autoplayRequested = false;
+  });
   player.addEventListener("error", () => {
     if (disposed || !activeId || !player.error) return;
     const item = byId(activeId);
     if (!item?.video_url || item.video_url !== player.getAttribute("src")
         || (player.currentSrc && item.video_url !== player.currentSrc)) return;
+    clearFirstFrame();
     player.pause();
     player.hidden = true;
     missing.hidden = false;
-    if ([3, 4].includes(player.error.code) && item?.video_url
-        && item.video_url === player.getAttribute("src") && !attempted.has(item.id)) {
-      deferredPlayback = { id: item.id, source: item.video_url };
-      setElementText(missing, "다른 작업이 끝나면 로컬 재생용 MP4를 준비합니다.");
-      syncButtons();
-      return;
-    }
+    autoplayRequested = false;
     playbackErrors.set(item.id, { source: item.video_url, message: "이 영상을 재생할 수 없습니다. 원본 경로와 코덱을 확인하세요." });
     syncButtons();
   });
@@ -5163,17 +5239,12 @@ function hmbSeedanceGalleryWidget(container, initialProps) {
       report.showModal();
     }
     feedback(({ remove: "목록에서 삭제 중…", frame_to_loader: "프레임 저장 중…", preview_report: "서버에서 보고 대상 확인 중…",
-      submit_report: "로동보고 제출 중…", prepare_playback: "로컬 재생용 MP4 준비 중…" })[action]);
+      submit_report: "로동보고 제출 중…" })[action]);
     syncButtons();
     const failed = () => {
       if (disposed || ticket !== pending) return;
       finish();
       feedback("응답을 확인하지 못했습니다. 처리 상태를 확인하세요.");
-      if (action === "prepare_playback") {
-        attempted.delete(id);
-        if (byId(id)?.video_url === ticket.source)
-          playbackErrors.set(id, {source:ticket.source, retry:true, message:"재생용 영상 준비 상태를 확인하세요."});
-      }
       syncButtons();
     };
     if (action === "preview_report" || action === "submit_report") {
@@ -5189,7 +5260,7 @@ function hmbSeedanceGalleryWidget(container, initialProps) {
           failed();
         }, 90000);
       }, 30000);
-    } else ticket.timer = win.setTimeout(failed, action === "prepare_playback" ? 190000 : ticket.drop ? 100000 : 30000);
+    } else ticket.timer = win.setTimeout(failed, ticket.drop ? 100000 : 30000);
     try {
       Promise.resolve(owner.props().onChange(command)).then(result => {
         if (result?.success === false || result?.ok === false) failed();
@@ -5206,7 +5277,6 @@ function hmbSeedanceGalleryWidget(container, initialProps) {
     const raw = typeof result.message === "string" ? result.message.trim().slice(0, 4096) : "";
     const message = result.status !== "error" ? raw : galleryFailureMessage(raw, ({
       frame_to_loader: "현재 프레임을 이미지 로더에 담지 못했습니다. 원본 영상과 저장 위치를 확인하세요.",
-      prepare_playback: "재생용 영상을 준비하지 못했습니다. 원본 경로와 코덱을 확인하세요.",
       remove: "목록에서 삭제하지 못했습니다. 영상 목록을 다시 확인하세요.",
       preview_report: "로동보고 대상과 권한을 확인할 수 없습니다.",
       submit_report: "로동보고 결과를 확인할 수 없습니다. 다시 제출하기 전에 보고 내역을 확인하세요.",
@@ -5224,14 +5294,6 @@ function hmbSeedanceGalleryWidget(container, initialProps) {
       feedback("로동보고 대상 확인");
       setElementText(report.querySelector("p"), message);
       return;
-    }
-    if (ticket.action === "prepare_playback") {
-      // A later manual reopen can retry a failed conversion. Never loop on a broken proxy.
-      if (ticket.source === item?.video_url) {
-        attempted.delete(ticket.id);
-        playbackErrors.set(ticket.id, {source:ticket.source, retry:true,
-          message:result.status === "error" ? message : "재생용 영상을 준비하지 못했습니다."});
-      }
     }
     feedback(message || (result.status === "error" ? "요청을 처리하지 못했습니다." : "처리 완료"));
   };
@@ -5348,7 +5410,6 @@ function hmbSeedanceGalleryWidget(container, initialProps) {
       positions.clear();
       boardPositions.clear();
       resumeInline = "";
-      attempted.clear();
       playbackErrors.clear();
       feedback("");
       selectedId = "";
@@ -5432,7 +5493,7 @@ function hmbSeedanceGalleryWidget(container, initialProps) {
       card.element.remove();
       cards.delete(id);
     }
-    for (const cache of [positions,boardPositions,attempted,playbackErrors])
+    for (const cache of [positions,boardPositions,playbackErrors])
       for (const id of cache.keys()) if (!retained.has(id)) cache.delete(id);
     dockHeading();
     setElementText(count, "로컬 " + items.length + "개");
@@ -5449,7 +5510,7 @@ function hmbSeedanceGalleryWidget(container, initialProps) {
         if (nextItem) show(nextItem, false);
         else { closeViewer(); viewer.hidden = true; }
       } else if (playbackUrl(current) !== (player.getAttribute("src") || "")) {
-        show(current, autoplayRequested && pending?.id === activeId && pending.action === "prepare_playback");
+        show(current, autoplayRequested);
       } else if (!playbackUrl(current)) setElementText(missing, mediaReason(current));
     }
     if (report.open) {
@@ -5459,7 +5520,10 @@ function hmbSeedanceGalleryWidget(container, initialProps) {
     syncButtons();
   };
   const click = event => {
-    const button = event.target.closest?.("button");
+    // Include the caption and padding in the thumbnail hit area. The
+    // existing button remains the sole keyboard target for each result.
+    const button = event.target.closest?.("button") ||
+      event.target.closest?.("article[data-gallery-id]")?.querySelector("[data-gallery-open]");
     if (disposed || !button || button.disabled || !root.contains(button)) return;
     event.stopPropagation();
     const id = button.closest("article")?.dataset.galleryId || activeId;
@@ -5478,9 +5542,9 @@ function hmbSeedanceGalleryWidget(container, initialProps) {
       sequence.setAttribute("aria-pressed", String(enabled));
       if (enabled && player.paused && player.hasAttribute("src")) player.play()?.catch(() => {});
     } else if (button.hasAttribute("data-gallery-open")) {
-      // A deliberate reopen may retry a failed codec conversion. A missing
-      // original stays a read-only detail card with a list-only removal.
-      if (playbackErrors.get(id)?.retry) playbackErrors.delete(id);
+      // Only an explicit click retries the same original after a player error.
+      // Missing files remain unavailable until the gallery verifies them.
+      playbackErrors.delete(id);
       show(item, true);
     }
     else if (button.hasAttribute("data-gallery-nav")) navigate(Number(button.dataset.galleryNav));
@@ -5528,7 +5592,6 @@ function hmbSeedanceGalleryWidget(container, initialProps) {
     cards.clear();
     positions.clear();
     boardPositions.clear();
-    attempted.clear();
     if (container.__hmbSeedanceGallery === handle) delete container.__hmbSeedanceGallery;
   } };
   container.__hmbSeedanceGallery = handle;

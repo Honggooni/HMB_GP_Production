@@ -204,6 +204,94 @@ class ColorLUTNodeRegression(unittest.TestCase):
                              {"manual.mp4", *(f"take-{n}.mp4" for n in range(1, 6))})
             self.assertEqual(state["source"], {})
 
+            # Edits may reach the engine with the button command before a
+            # separate property change. Remove a free clip and an edited
+            # clip, replace a third at the same path, and add a fifth take.
+            original = {row["name"]: row["id"] for row in state["gallery"]}
+            authored = copy.deepcopy(state)
+            authored["revision"] += 1
+            authored["timeline"] = target._cut_selection(state, [
+                dict(id=original[f"take-{n}.mp4"], b=2, e=5, mute=True,
+                     g=dict(state["settings"], enabled=True, exposure=0.5)) for n in (2, 3, 2)])
+            for node in nodes[1:4]:
+                cards = node._hmb_video_gallery
+                gallery._gallery_index(cards.scope, remove=list(cards.records))
+            Path(self.media("take-3.mp4")).write_bytes(b"new version of take three")
+            generator("take-3.mp4", shots[2]["shot_uuid"])
+            generator("fifth-new.mp4", shots[4]["shot_uuid"])
+            with mock.patch.object(routing, "assert_shot_editable"):
+                self.node._command(dict(id="sync-five", action="refresh_cut_gallery", state=authored))
+                self.drain()
+            visible = {r["name"]: r["id"] for r in state["gallery"] if not r.get("timeline_only")}
+            hidden = {r["id"]: r for r in state["gallery"] if r.get("timeline_only")}
+            self.assertEqual(set(visible), {"manual.mp4", "take-3.mp4", "take-4.mp4", "take-5.mp4", "fifth-new.mp4"})
+            self.assertNotEqual(visible["take-3.mp4"], original["take-3.mp4"])
+            self.assertEqual(set(hidden), {original["take-2.mp4"], original["take-3.mp4"]})
+            self.assertTrue(hidden[original["take-2.mp4"]]["url"])
+            self.assertEqual(hidden[original["take-3.mp4"]]["url"], "")
+            self.assertEqual(state["timeline"], authored["timeline"])
+            self.assertTrue((self.root / "take-1.mp4").exists())
+            with self.assertRaisesRegex(ValueError, "편집 원본이 변경"):
+                target._cut_verify_sources(target._cut_sources(dict(state, cut_render={"scope":"all"})))
+            before = copy.deepcopy(state["gallery"])
+            self.node._cut_load_gallery()
+            self.drain()
+            self.assertEqual(state["gallery"], before)
+            self.node._cut_restore(copy.deepcopy(state))
+            self.assertEqual({row["id"] for row in state["gallery"] if row.get("timeline_only")}, set(hidden))
+            self.assertEqual(state["timeline"], authored["timeline"])
+            self.node._cut_load_gallery([self.media("take-2.mp4")])
+            self.node._cut_load_gallery()
+            self.drain()
+            imported = next(r for r in state["gallery"] if r["id"] == original["take-2.mp4"])
+            self.assertFalse(imported.get("timeline_only"))
+            self.assertFalse(imported["from_generator"])
+            self.assertEqual(state["timeline"], authored["timeline"])
+
+    def test_only_refresh_preserves_manual_sources_and_requires_a_live_gallery_for_removal(self):
+        self.node._cut_load_gallery([self.media("manual.mp4")])
+        self.drain()
+        state = self.node._hmb_color_lut_state
+        timeline = copy.deepcopy(state["timeline"])
+        cards = types.SimpleNamespace(scope="", records={"take":{"path":self.media("only.mp4"), "model":"Kling"}},
+                                      items={"take":{"id":"take"}})
+        generator = types.SimpleNamespace(_hmb_video_gallery=cards)
+        nodes = [self.node, generator]
+        sub = types.SimpleNamespace(kind="seedance", channel_uuid="", shot_uuid="", enabled=False)
+        with (mock.patch.object(routing, "_same_flow_nodes", return_value=("flow", nodes)),
+              mock.patch.object(routing, "_subscription_for", return_value=sub)):
+            self.node._cut_load_gallery()
+            self.drain()
+            self.assertEqual([r["name"] for r in state["gallery"]], ["manual.mp4", "only.mp4"])
+            nodes.pop()
+            self.node._cut_load_gallery()
+            self.drain()
+            self.assertEqual(len(state["gallery"]), 2)
+            nodes.append(generator)
+            cards.records.clear()
+            cards.items.clear()
+            self.node._cut_load_gallery()
+            self.drain()
+            self.assertEqual([r["name"] for r in state["gallery"]], ["manual.mp4"])
+            self.assertEqual(state["timeline"], timeline)
+
+    def test_gallery_refresh_cancelled_during_probe_never_applies_a_partial_snapshot(self):
+        self.node._cut_load_gallery([self.media("manual.mp4")])
+        self.drain()
+        before = self.node._cut_save()
+        cancel = threading.Event()
+        def probe(p):
+            if Path(p).name == "second.mp4":
+                cancel.set()
+            return self.probe(p)
+        candidates = [(self.media(n + ".mp4"), {}, "Kling", "") for n in ("first", "second")]
+        with (mock.patch.object(self.node, "_cut_candidates", return_value=candidates),
+              mock.patch.object(target, "probe_source", side_effect=probe)):
+            self.node._cut_load_gallery(cancel=cancel)
+            self.drain()
+        self.assertTrue(cancel.is_set())
+        self.assertEqual(self.node._cut_save(), before)
+
     def test_binding_only_expands_indexed_legacy_unopened_and_late_worker_cards(self):
         import _hmb_client_review_media as gallery
         import _hmb_generator_rows as rows

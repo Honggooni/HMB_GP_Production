@@ -18,7 +18,7 @@ ROOT = Path(os.environ.get("HMB_MODE_TEST_LIBRARY_ROOT", Path(__file__).resolve(
 STANDARD = Path(os.environ.get("HMB_GRIPTAPE_STANDARD_LIBRARY_PATH",
     Path.home() / "Documents/GriptapeNodes/libraries/griptape-nodes-library-standard"))
 sys.path[:0] = [str(ROOT), str(STANDARD)]
-START = {"width": 980, "height": 1260 + 40 + 4}
+START = {"width": 980, "height": 1536}
 
 
 async def exercise(engine):
@@ -49,7 +49,9 @@ async def exercise(engine):
         gallery = node.get_parameter_by_name(video.VIDEO_GALLERY)
         options = gallery.ui_options
         assert options["expandable"] is True and options["resizable"] is False
-        assert [options[field] for field in ("height", "min_height", "widget_height")] == [216] * 3
+        assert options["height"] == options["widget_height"] == 540
+        assert options["min_height"] == 216
+        assert 0 <= options["height"] - 14 - (START["width"] - 24 - 22) * 9 / 16 < 1
         assert "max_height" not in options and not gallery.serializable
         return node
 
@@ -76,12 +78,28 @@ async def exercise(engine):
 
         new = create(request("New generator"))
         assert new.metadata["size"] == START
-        check_serialized_size(new, START)
+        restored_default = check_serialized_size(new, START)
+        # Even a save at the exact default is now user-owned. Changes to
+        # the number of bound shots may add their rows, never rebase it.
+        def check_row_delta(node, expected):
+            header = node.get_parameter_by_name(video.SEEDANCE_SHOT_WIDGET_PARAMETER)
+            for count in (5, 5, 1, 0, 0):
+                video._rows.layout(node, header, count)
+                assert node.metadata["size"] == {
+                    **expected, "height": expected["height"] + max(0, 42 * count - 38),
+                }
+
+        check_row_delta(restored_default, START)
+        manual = create(request("Resized before binding"))
+        taller = {"width": 980, "height": 1777}
+        send(engine, SetNodeMetadataRequest(node_name=manual.name, metadata={"size": taller}))
+        check_row_delta(manual, taller)
         previous = {"width": 750, "height": 1400}
         legacy = create(request("Saved at former default", previous))
         assert legacy.metadata["size"] == previous
         check_serialized_size(legacy, previous)
-        for version, width, height in [("0.7.78", 635, 1770), ("1.0.50", 661, 1576), ("pre-route", 980, 1260)]:
+        for version, width, height in [("0.7.78", 635, 1770), ("1.0.50", 661, 1576),
+                                        ("pre-route", 980, 1260), ("pre-gallery", 980, 1304)]:
             size = {"width": width, "height": height}
             old = create(request("Saved with " + version, size))
             check_serialized_size(old, size)
@@ -96,7 +114,7 @@ async def exercise(engine):
         assert restored.metadata["position"] == initial["position"]
         assert restored.metadata["fixture"] == initial["fixture"]
         assert legacy.metadata["size"] == previous and new.metadata["size"] == START
-        print("PASS SDK new 980x1304, prior 980x1260, 750x1400, 635x1770, 661x1576, native resize, six serialized replays, expandable gallery")
+        print("PASS SDK new 980x1536, prior 980x1304, 980x1260, 750x1400, 635x1770, 661x1576, native resize, seven serialized replays, 16:9 gallery")
 
 
 if __name__ == "__main__":

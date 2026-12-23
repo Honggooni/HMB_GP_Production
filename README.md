@@ -58,9 +58,8 @@ Agent와 Video Generation 상단에서 **바인딩** 또는 **Only**를 선택�
 
 Desktop 0.33 지원은 종료했습니다. 기존 파일은 보존하고 [Desktop 0.35 변경 내역](docs/HMB_GRIPTAPE_RELEASE_HISTORY_KO.md)을 확인하세요.
 
-1. 팀 PC 관리자는 Griptape Desktop을 열기 전에 `tools/Set-GriptapeUpdateHold.ps1`을 실행합니다. 이미 내려받은 대기 패키지는 시작 캐시 밖에 보관합니다. [팀 PC 설정](docs/GRIPTAPE_UPGRADE_ROLLOUT.md#team-pc-설정과-업데이트)
-2. Griptape Desktop 0.34.0 또는 0.35.0과 Standard 라이브러리를 준비합니다. Griptape에서 HMB Git 라이브러리를 등록한 뒤 작업을 저장하고 Griptape를 완전히 종료·재시작합니다.
-3. 재시작 후 통합 헤더, 연결 관리, 로동마트 및 ‘로동 작업 계속’ 이미지가 표시되는지 확인합니다. 운영 서버를 사용하는 기능에는 팀원 본인의 인증이 필요합니다.
+1. Griptape Desktop 0.34.0 또는 0.35.0과 Standard 라이브러리를 준비합니다. Griptape에서 HMB Git 라이브러리를 등록한 뒤 작업을 저장하고 Griptape를 완전히 종료·재시작합니다.
+2. 재시작 후 통합 헤더, 연결 관리, 로동마트 및 ‘로동 작업 계속’ 이미지가 표시되는지 확인합니다. 운영 서버를 사용하는 기능에는 팀원 본인의 인증이 필요합니다.
 
 ## 팀 PC 업데이트 안내
 
@@ -68,8 +67,6 @@ Desktop 0.33 지원은 종료했습니다. 기존 파일은 보존하고 [Deskto
 
 Team 업데이트는 Git으로 배포합니다. GitHub Releases의 기존 v1.0.31은 마지막 Runtime ZIP입니다.
 
-팀 PC는 Griptape의 공식 자동 업데이트를 계속 보류합니다. 업데이트를 등록한 Team PC에서 설치된 HMB의 `main` 커밋이 배포 감사를 통과하고 관리자 승인과 일치하면 공식 Desktop 0.35.0 설치를 제안합니다. 설치 확인을 누르면 해당 패키지만 다운로드하고 SHA-256을 대조해 설치합니다.
-
-관리자가 해당 릴리스의 승인 파일과 고정 해시를 배치한 Team PC에서는 HMB의 Git Update가 성공한 뒤 승인된 Griptape 설치 안내가 뜹니다. 예를 선택하고 작업을 저장한 뒤 15분 안에 Quit하면 공식 패키지를 검증하고 설치합니다. Local 검증 PC는 Griptape 공식 업데이트를 사용합니다. [Team PC 설정과 업데이트](docs/GRIPTAPE_UPGRADE_ROLLOUT.md#team-pc-설정과-업데이트)
+지원 대상인 Desktop 0.34.0과 0.35.0에서는 HMB와 Desktop을 어느 순서로 갱신해도 됩니다. 기존에 관리자가 적용한 Windows 정책은 유지됩니다. 새 버전의 호환성 확인 및 복원은 [Team PC 설정과 업데이트](docs/GRIPTAPE_UPGRADE_ROLLOUT.md#team-pc-설정과-업데이트)를 참조하세요.
 
 자세한 배포 절차와 확인 범위는 [Griptape Desktop 업데이트 검증](docs/GRIPTAPE_UPGRADE_ROLLOUT.md)에 있습니다.

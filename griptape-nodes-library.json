@@ -728,20 +728,20 @@
         "icon": "Sparkles",
         "group": "create",
         "width": 980,
-        "height": 1304,
+        "height": 1536,
         "default_width": 980,
-        "default_height": 1304,
+        "default_height": 1536,
         "initial_width": 980,
-        "initial_height": 1304,
+        "initial_height": 1536,
         "ui_options": {
           "width": 980,
-          "height": 1304,
+          "height": 1536,
           "default_width": 980,
-          "default_height": 1304,
+          "default_height": 1536,
           "initial_width": 980,
-          "initial_height": 1304,
-          "node_size": { "width": 980, "height": 1304 },
-          "initial_size": { "width": 980, "height": 1304 }
+          "initial_height": 1536,
+          "node_size": { "width": 980, "height": 1536 },
+          "initial_size": { "width": 980, "height": 1536 }
         },
         "tags": [
           "video",

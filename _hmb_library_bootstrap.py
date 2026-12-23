@@ -2689,36 +2689,6 @@ class _Registration:
 
 
 class HMBProductionLibrary(AdvancedNodeLibrary):
-    def _connect_team_git_update(self, engine: Any) -> None:
-        if os.name != "nt" or getattr(self, "_hmb_team_git_hook", None) is not None:
-            return
-        from griptape_nodes.retained_mode.events.library_events import UpdateLibraryRequest, UpdateLibraryResultSuccess
-
-        manager = engine.event_manager
-
-        async def completed(request: Any, result: Any) -> None:
-            if (request.library_name != _LIBRARY_NAME or not isinstance(result, UpdateLibraryResultSuccess)
-                    or getattr(self, "_hmb_team_git_hook", None) is None):
-                return
-            root = Path(__file__).resolve().parent
-            if root != _hmb_native_editor_documents_path() / "GriptapeNodes/libraries" / _LIBRARY_NAME:
-                return
-            info = engine.library_manager.get_library_info_by_library_name(_LIBRARY_NAME)
-            if (not info or Path(info.library_path).resolve() != root / "griptape-nodes-library.json"
-                    or not (root / ".git").exists()):
-                return
-            # Load the Team Git utility only for the installed checkout's completed
-            # update. A normal library load, Update Check or workflow never starts it.
-            path = root / "tools/hmb_team_git_offer.py"
-            spec = importlib.util.spec_from_file_location("_hmb_team_git_offer", path)
-            if spec is not None and spec.loader is not None:
-                module = importlib.util.module_from_spec(spec)
-                spec.loader.exec_module(module)
-                await asyncio.to_thread(module.launch, root)
-
-        manager.add_post_dispatch_hook(UpdateLibraryRequest, completed)
-        self._hmb_team_git_hook = (manager, UpdateLibraryRequest, completed)
-
     def __init__(self) -> None:
         self._registrations: set[_Registration] = set()
         # The SDK may log and continue after a before-load hook throws. Arm
@@ -2848,8 +2818,6 @@ class HMBProductionLibrary(AdvancedNodeLibrary):
         engine = current_engine() if callable(current_engine) else None
         if getattr(getattr(engine, "library_manager", None), "is_worker", None) is not False:
             return
-        with _optional_host_feature("Team Git Update notification"):
-            self._connect_team_git_update(engine)
         if getattr(self, "_hmb_image_warmup_stop", None) is not None:
             return
         stop = threading.Event()
@@ -2867,11 +2835,6 @@ class HMBProductionLibrary(AdvancedNodeLibrary):
             logging.getLogger(__name__).warning("[HMB_SOUND_CATALOG_STARTUP] %s", exc)
 
     def before_library_unregistered(self, _library_data: Any, _library: Any) -> None:
-        hook = getattr(self, "_hmb_team_git_hook", None)
-        if hook is not None:
-            self._hmb_team_git_hook = None
-            with _optional_host_feature("release Team Git Update notification"):
-                hook[0].remove_post_dispatch_hook(hook[1], hook[2])
         stop = getattr(self, "_hmb_image_warmup_stop", None)
         if stop is not None:
             stop.set()

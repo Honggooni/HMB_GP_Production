@@ -20,6 +20,82 @@ from unittest.mock import patch
 
 TESTS = Path(__file__).resolve().parents[1] / "resources/tests"
 
+# A module can own multiple parameters on the same node. Its presence on a
+# single field cannot prove that the other rows survived SDK name allocation.
+AGENT_ROWS = tuple(f"HMB_AGENT_SHOT_ROW_{n}" for n in range(1, 6))
+WIDGET_FIELDS = {
+    "HMBColorLUTLibrary": ("HMB_COLOR_LUT_UI_STATE",),
+    "HMBAgentLibrary": ("HMB_AGENT_UI", *AGENT_ROWS, "output_language"),
+    "HMBFinishLookLibrary": ("HMB_FINISH_LOOK_UI_STATE",),
+    "HMBImageAssetLibrary": ("HMB_IMAGE_ASSET_STATE", "HMB_IMAGE_ASSET_THUMBNAIL_PATCH"),
+    "HMBImageBash": ("HMB_IMAGE_BASH_UI", "bash_image"),
+    "HMBImageGeneration": ("HMB_IMAGE_GENERATION_UI", "HMB_IMAGE_GENERATION_GALLERY"),
+    "HMBImageLoader": ("HMB_IMAGE_LOADER_UI",),
+    "HMBSeedanceGeneration": ("HMB_SEEDANCE_SHOT_UI", "HMB_SEEDANCE_REFRESH_COMMAND", "broker_server_url",
+                              "HMB_SEEDANCE_ONLY_SHOT_UI", "kling_audio_source", "HMB_SEEDANCE_GALLERY"),
+    "HMBAnalysisAgent": ("HMB_ANALYSIS_UI_STATE",),
+    "HMBSoundLibrary": ("HMB_SOUND_UI_STATE",),
+    "HMBPromptLibrary": ("HMB_UI_STATE",),
+    "HMBVideoPickerLibrary": ("HMB_PICKER_STATE",),
+}
+WIDGET_OVERRIDES = {
+    "HMB_IMAGE_ASSET_THUMBNAIL_PATCH": "HMBImageAssetThumbnailPatchBridgeWidget",
+    "HMB_UI_STATE": "HMBPromptLibraryScopedBindingWidget",
+}
+SYNCED_FIELDS = {**{row: ["prompt", "additional_context", "output"] for row in AGENT_ROWS},
+                 "bash_image": ["HMB_IMAGE_BASH_UI"]}
+
+
+def widget_snapshot(engine, runtime, classes, schema, phase):
+    """Read the same per-parameter widget identity that the editor receives."""
+    from griptape_nodes.exe_types.core_types import Parameter
+    from griptape_nodes.traits.widget import Widget
+
+    assert classes.keys() == WIDGET_FIELDS.keys(), (phase, classes.keys())
+    rows = []
+    for name, fields in WIDGET_FIELDS.items():
+        node = engine.node_manager.get_node_by_name_in(runtime, name)
+        assert type(node) is classes[name], (phase, name, type(node))
+        actual = []
+        for parameter in node.parameters:
+            if not isinstance(parameter, Parameter):
+                continue
+            key = parameter.name
+            traits = list(parameter.find_elements_by_type(Widget, find_recursively=False))
+            if key not in fields:
+                assert not any(t.library == schema.name for t in traits), (phase, name, key, "unexpected widget")
+                continue
+            actual.append(key)
+            expected = WIDGET_OVERRIDES.get(key, name + "Widget")
+            sync = SYNCED_FIELDS.get(key, [])
+            assert len(traits) == 1, (phase, name, key, "direct widgets", len(traits))
+            trait = traits[0]
+            assert (trait.name, trait.library, trait.synced_parameters) == (expected, schema.name, sync), (
+                phase, name, key, trait.name, trait.library, trait.synced_parameters)
+            ui = parameter.ui_options
+            assert (ui.get("widget"), ui.get("library"), ui.get("synced_parameters", [])) == (
+                expected, schema.name, sync), (phase, name, key, "rendered widget options")
+            assert all(node.get_parameter_by_name(field) is not None for field in sync), (phase, name, key, sync)
+            if key == fields[0] or key in ("HMB_IMAGE_GENERATION_GALLERY", "bash_image", "HMB_SEEDANCE_GALLERY"):
+                assert not parameter.hide and not parameter.hide_property, (phase, name, key, "hidden")
+            rows.append({"name": expected, "node": name, "parameter": key,
+                         "options": {k: ui[k] for k in ("widget", "library", "synced_parameters") if k in ui},
+                         "value": node.get_parameter_value(key),
+                         "synced": {field: node.get_parameter_value(field) for field in sync}, "binding": "native"})
+        assert sorted(actual) == sorted(fields), (phase, name, actual, fields)
+
+    # The current Picker owns a hidden command parameter. Its legacy bridge
+    # remains registered for older saves, and is exercised as an explicit mount.
+    picker = engine.node_manager.get_node_by_name_in(runtime, "HMBVideoPickerLibrary")
+    command = picker.get_parameter_by_name("HMB_PICKER_COMMAND")
+    assert command is not None and command.hide_property
+    bridge = "HMBVideoPickerCommandBridgeWidget"
+    rows.append({"name": bridge, "node": picker.name, "parameter": command.name,
+                 "options": {"widget": bridge, "library": schema.name}, "value": picker.get_parameter_value(command.name),
+                 "binding": "registered legacy module, explicit mount"})
+    assert len(rows) == 27 and {w["name"] for w in rows} == {row.name for row in schema.widgets}, phase
+    return rows
+
 
 def fingerprint(path):
     return sha256(path.read_bytes()).hexdigest()
@@ -39,13 +115,11 @@ class AbsentStandard:
 async def exercise_sdk(engine, library_path, stack, *, stock_editor):
     import _hmb_project
     import _hmb_library_bootstrap as bootstrap
-    from griptape_nodes.exe_types.core_types import Parameter
     from griptape_nodes.node_library.library_registry import LibraryRegistry, LibrarySchema
     from griptape_nodes.retained_mode.events.context_events import CloseWorkflowRequest, EnsureWorkflowAndFlowRequest
     from griptape_nodes.retained_mode.events.flow_events import SerializeFlowToCommandsRequest
     from griptape_nodes.retained_mode.events.node_events import CreateNodeRequest
     from griptape_nodes.retained_mode.events.workflow_events import RunWorkflowFromScratchRequest, SaveWorkflowFileFromSerializedFlowRequest
-    from griptape_nodes.traits.widget import Widget
     from HMB_Desktop031_Workflow_Envelope_Host_Regression import check_basket_envelopes, draft_final
 
     projects = Path(os.environ["GTN_CONFIG_WORKSPACE_DIRECTORY"]) / "fixture-projects"
@@ -91,7 +165,7 @@ async def exercise_sdk(engine, library_path, stack, *, stock_editor):
     opened = await send(EnsureWorkflowAndFlowRequest(flow_name="Independent library"))
     assert opened.succeeded(), opened.result_details
     runtime = engine.open_workflows.get(opened.workflow_id)
-    widgets, node_names = [], []
+    node_names = []
     with engine.bind_workflow(runtime):
         for name, cls in classes.items():
             created = await send(CreateNodeRequest(node_type=name, node_name=name, specific_library_name=schema.name,
@@ -103,29 +177,7 @@ async def exercise_sdk(engine, library_path, stack, *, stock_editor):
                 assert any(parent.__module__ == "_hmb_native_agent.agents.agent" for parent in cls.__mro__), cls.__mro__
                 assert node.get_parameter_by_name("model") and node._model_access.model_choices
             node_names.append(name)
-            for parameter in node.parameters:
-                if not isinstance(parameter, Parameter):
-                    continue
-                for trait in parameter.find_elements_by_type(Widget, find_recursively=True):
-                    if trait.library != schema.name:
-                        continue
-                    widgets.append({"name": trait.name, "node": name, "parameter": parameter.name,
-                        "options": trait.ui_options_for_trait(), "value": node.get_parameter_value(parameter.name),
-                        "synced": {key: node.get_parameter_value(key) for key in (trait.synced_parameters or [])},
-                        "binding": "native"})
-    bound_names = {w["name"] for w in widgets}
-    registered_names = {row.name for row in schema.widgets}
-    # The VideoPicker dashboard uses the command parameter directly. Its registered
-    # legacy bridge can still be mounted explicitly by an older saved node.
-    bridge = "HMBVideoPickerCommandBridgeWidget"
-    assert bound_names == registered_names - {bridge}, {"missing": registered_names-bound_names, "extra": bound_names-registered_names}
-    picker = engine.node_manager.get_node_by_name_in(runtime, "HMBVideoPickerLibrary")
-    command = picker.get_parameter_by_name("HMB_PICKER_COMMAND")
-    assert command is not None and command.hide_property
-    widgets.append({"name": bridge, "node": picker.name, "parameter": command.name,
-        "options": {"widget": bridge, "library": schema.name}, "value": picker.get_parameter_value(command.name),
-        "binding": "registered legacy module, explicit mount"})
-    assert "HMBImageLoaderWidget" in registered_names and len(registered_names - {"HMBImageLoaderWidget"}) == 13
+        widgets = widget_snapshot(engine, runtime, classes, schema, "created")
     serialized = await send(SerializeFlowToCommandsRequest(flow_name="Independent library"), runtime.workflow_id)
     assert serialized.succeeded(), serialized.result_details
     saved = Path(os.environ["GTN_CONFIG_WORKSPACE_DIRECTORY"]) / "portable_nodes.py"
@@ -139,14 +191,13 @@ async def exercise_sdk(engine, library_path, stack, *, stock_editor):
     restored = engine.open_workflows.get(reopened.workflow_id)
     assert restored is not runtime
     with engine.bind_workflow(restored):
-        for name, cls in classes.items():
-            assert type(engine.node_manager.get_node_by_name_in(restored, name)) is cls, name
+        reopened_widgets = widget_snapshot(engine, restored, classes, schema, "reopened")
         generator = engine.node_manager.get_node_by_name_in(restored, "HMBSeedanceGeneration")
         references = ["asset://Studio-still_1", "https://assets.example.net/frame.png"]
         prepared = generator._prepare_video_references_for_run(
             {"_hmb_stock_mixed_references": True, "reference_images": references}, cloud_driver=None)
         assert prepared["reference_images"] == references
-    return {"nodes": node_names, "widgets": widgets, "basket_create_reopen": True,
+    return {"nodes": node_names, "widgets": widgets, "reopened_widgets": reopened_widgets, "basket_create_reopen": True,
         "saved_reopened_nodes": node_names, "offline_mixed_reference_preflight": True,
         "offline_draft_final_requests": 1, "offline_bound_shot_requests": 1}
 
@@ -160,6 +211,9 @@ def main():
     mode.add_argument("--stage-overlay", type=Path, help="Reviewed candidate overlay for a stock staging editor")
     mode.add_argument("--stock-only", action="store_true", help="Exercise the official stock bundle without any HMB editor overlay")
     parser.add_argument("--expected-version", help="Require this HMB library version")
+    parser.add_argument("--node", default=shutil.which("node"))
+    parser.add_argument("--widgets-only", action="store_true",
+                        help="Skip the header and Rodong checks already run by the Desktop preflight")
     args = parser.parse_args()
     root, desktop, output = (item.resolve() for item in (args.library, args.desktop, args.out))
     output.mkdir(parents=True, exist_ok=True)
@@ -231,15 +285,16 @@ def main():
     browser_env.update(HMB_STOCK_EDITOR_0130_SOURCE=str(stock),
         HMB_LIFECYCLE_REPORT_DIR=str(output), HMB_REVIEWED_STOCK_ENTRY=str(stock_entry),
         HMB_INDEPENDENT_LIBRARY=str(root), HMB_INDEPENDENT_SDK_DATA=str(sdk))
-    node = shutil.which("node")
+    node = args.node
     assert node, "Node.js is required for the isolated Chromium checks"
     tests = ["_hmb_independent_widget_container.mjs"]
     if overlay:
         browser_env["HMB_HEADER_0130_CANDIDATE"] = str(overlay)
+    if overlay and not args.widgets_only:
         tests.extend(("HMB_Editor_0130_Integrated_Header_Regression.mjs", "HMB_Editor_0132_Rodong_Launch_Regression.mjs"))
     for test in tests:
         subprocess.run([node, str(TESTS / test)], check=True, cwd=output, env=browser_env, timeout=90)
-    proof = {"passed": True, "library": str(root), "version": version, "manifest_sha256": fingerprint(manifest),
+    proof = {"passed": True, "browser_checks": tests, "library": str(root), "version": version, "manifest_sha256": fingerprint(manifest),
         "nodes": len(result["nodes"]), "widgets": len(data["widgets"]), "external_standard_imports": guard.attempts,
         "stock_editor_sha256": fingerprint(stock), "stock_only": args.stock_only,
         "active_installed_overlay": bool(overlay and not args.stage_overlay), "overlay_sha256": fingerprint(overlay) if overlay else None,

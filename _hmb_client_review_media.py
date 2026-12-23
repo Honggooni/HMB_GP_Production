@@ -812,7 +812,7 @@ def _gallery_stamped_preview(record, driver):
 
 
 def _gallery_frame(record, time_us, duration_us):
-    """Decode the saved full-resolution video, even if the viewer needs a proxy."""
+    """Decode the saved full-resolution video."""
     from _hmb_video_tools import _find_ffmpeg, extract_paused_video_frame
     with _GALLERY_SLOTS:
         source, _ = _gallery_source(record, verify=True)
@@ -878,11 +878,16 @@ async def _gallery_frame_to_loader(node, record, value, require_current):
 
 
 def _gallery_media(record, driver, *, playback=False):
-    """Generate one small poster. Encode a proxy only on a decoder error."""
+    """Produce a still thumbnail only. Playback always uses the verified original."""
     from _hmb_project import local_original_preview_url
     from _hmb_video_tools import _find_ffmpeg
     folder = _gallery_root() / "cache"
-    output = folder / (record["sha256"] + (".mp4" if playback else ".jpg"))
+    if playback:
+        # Older widgets can still request prepare_playback on a codec error.
+        # Resolve the original again, never substitute a cached derivative.
+        source, details = _gallery_source(record)
+        return {"video_url": local_original_preview_url(driver, source, details)}
+    output = folder / (record["sha256"] + ".jpg")
     # Concurrent graph restores can request the same derivative. Wait outside
     # the decoder slots and still verify each caller's own source and URL.
     with _GALLERY_INDEX_LOCK:
@@ -899,20 +904,16 @@ def _gallery_media(record, driver, *, playback=False):
                 folder.mkdir(exist_ok=True, parents=True)
                 temp = output.with_name(uuid4().hex + output.suffix)
                 try:
-                    args = (["-map", "0:a:0?", "-vf", "scale=w='min(iw,1280)':h='min(ih,720)':"
-                             "force_original_aspect_ratio=decrease:force_divisible_by=2",
-                             "-c:v", "libx264", "-preset", "veryfast", "-crf", "19", "-pix_fmt", "yuv420p",
-                             "-c:a", "aac", "-movflags", "+faststart"] if playback else
-                            ["-frames:v", "1", "-an", "-vf", "scale=320:-2", "-q:v", "4"])
+                    args = ["-frames:v", "1", "-an", "-vf", "scale=320:-2", "-q:v", "4"]
                     # Output -threads alone leaves the decoder reading ahead
                     # many full 4K frames to produce a single small poster.
-                    decoder = [] if playback else ["-threads", "1", "-filter_threads", "1"]
+                    decoder = ["-threads", "1", "-filter_threads", "1"]
                     subprocess.run([_find_ffmpeg(), "-nostdin", "-loglevel", "error", *decoder,
                                     "-protocol_whitelist", "file,pipe", "-i", str(source), "-map", "0:v:0",
                                     *args, "-threads", "2", str(temp)], stdin=subprocess.DEVNULL,
                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                                   check=True, timeout=180 if playback else 15)
+                                   check=True, timeout=15)
                     if not temp.stat().st_size or _gallery_stamp(source) != record["stamp"]:
                         raise ValueError("Video changed")
                     os.replace(temp, output)
@@ -935,12 +936,10 @@ def _gallery_media(record, driver, *, playback=False):
                 cached = output.stat()
             url = local_original_preview_url(driver, output, cached)
         except (OSError, subprocess.SubprocessError, RuntimeError):
-            if playback:
-                raise
             url = ""
         if _gallery_stamp(source) != record["stamp"]:
             raise ValueError("Video changed")
-        return {"video_url": url} if playback else {"video_url": source_url, "thumbnail_url": url}
+        return {"video_url": source_url, "thumbnail_url": url}
 
 
 def _gallery_report_target(record):
@@ -1373,17 +1372,9 @@ class LocalVideoGallery:
             try:
                 driver = node.engine.static_files_manager.storage_driver
                 previous_stamp = record.get("stamp")
-                previous_item = self.items[key]
                 fields = await asyncio.to_thread(_gallery_media, record, driver)
                 if self.records.get(key) is not record or getattr(node, "_hmb_node_deleted", False):
                     continue
-                # A decoder error on the early original may already have
-                # installed a playable proxy while the poster was in flight.
-                current = self.items[key]
-                if (current is not previous_item and current.get("video_url") and fields.get("video_url")
-                        and previous_item.get("video_url") and current["video_url"] != previous_item["video_url"]
-                        and previous_stamp == record.get("stamp")):
-                    fields["video_url"] = current["video_url"]
                 if not record["private"] and previous_stamp != record.get("stamp"):
                     # Reopening a graph can use the prior verified local stamp
                     # without rereading every video. Reporting rehashes always.
@@ -1579,7 +1570,7 @@ class LocalVideoGallery:
         except review.GalleryReportError as exc:
             self.result.update(status="error", message=str(exc))
         except Exception:
-            self.result.update(status="error", message=("영상 재생용 파일을 준비할 수 없습니다." if action == "prepare_playback"
+            self.result.update(status="error", message=("원본 영상을 확인할 수 없습니다." if action == "prepare_playback"
                                else "프레임을 담지 못했습니다. 원본 영상과 저장 폴더를 확인하세요." if action == "frame_to_loader"
                                else "영상 원본과 게시 상태를 확인하세요. 자동으로 재전송하지 않습니다."))
         finally:

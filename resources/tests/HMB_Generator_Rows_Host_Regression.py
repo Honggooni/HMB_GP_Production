@@ -60,6 +60,7 @@ async def exercise(engine, temp):
             n._hmb_reconcile_shot_routing(catalog)
             n._sync_seedance_shot_widget(emit_change=True)
         assert extra._hmb_seedance_routing_mode() == "only"
+        assert extra.metadata["size"] == {"width": 980, "height": 1536}
         assert extra._hmb_reset_selected_shot() is False
         assert not extra._hmb_available_seedance_shot_catalog(catalog).get("shots")
         assert node._hmb_seedance_routing_mode() == "shot"
@@ -266,7 +267,7 @@ async def exercise(engine, temp):
         assert not ui()["shot_manager"]["rows"]
         node.set_parameter_value("duration", 9)
         node.set_parameter_value("output_file", "only.mov")
-        assert node.metadata["size"] == {"width": 980, "height": 1304}
+        assert node.metadata["size"] == {"width": 980, "height": 1536}
         modes.select(engine, g, node, SHOTS[3]["shot_uuid"])
         assert node.get_parameter_value("duration") == 7
         assert node.get_parameter_value("output_file") == "my_4.mov"

@@ -103,7 +103,7 @@ def _run_regression():
     visible_editor = visible.rstrip()
     # The private Prompt payload is deliberately opaque here. UI isolation must be
     # based on exact active bytes, not recognizable headers or content markers.
-    machine = "PRIVATE RUNTIME PROMPT\nopaque authenticated bytes\n"
+    machine = "PRIVATE RUNTIME PROMPT\n비공개 실행문 🎬\nopaque authenticated bytes\n"
     node.set_parameter_value(agent._AGENT_SHOT_PROMPT_INPUT_PARAMETER, visible)
     node._hmb_shot_channel_subscription = lambda: {"enabled": True}
     node._refresh_routed_prompt_preview()

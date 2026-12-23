@@ -122,6 +122,7 @@ export function hmbColorLUTState(input = {}) {
     upload_episodes: Array.isArray(s.upload_episodes) ? s.upload_episodes.filter(e => typeof e === "string" && /^e[0-9]{3}$/.test(e)) : [],
     gallery: (Array.isArray(s.gallery) ? s.gallery : []).filter(row => row && row.id && row.path).map(row => ({
       id: clean(row.id,128), path: clean(row.path), name: clean(row.name,256), url: clean(row.url), model: clean(row.model,64),
+      timeline_only: row.timeline_only === true,
       fps: finite(row.fps,24), frames: finite(row.frames), duration: finite(row.duration),
       shot_uuid: clean(row.shot_uuid,128), shot_name: clean(row.shot_name,128), peaks: Array.isArray(row.peaks) ? row.peaks : [],
     })),
@@ -390,7 +391,6 @@ export function hmbRenderColorLUTWidget(input = {}) {
 .hmb-color-lut .cl-input{padding:3px 13px;min-height:24px;font-size:11px}
 .hmb-color-lut :is(button,select,input[type=range]):enabled:active:not([aria-disabled=true]), .hmb-lut-picker button:enabled:active{outline:2px solid var(--cl-accent,#f7a1cc);outline-offset:-2px;transition:none}
 .hmb-color-lut .cl-input [data-source]{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.hmb-color-lut .cl-input button[data-action="refresh_cut_gallery"]{min-height:19px;height:19px;line-height:15px;padding:1px 6px;white-space:nowrap;font-size:11px}
 .hmb-color-lut .cl-work .cl-note{display:none}
 @container(min-width:721px){
   .hmb-color-lut .cl-transport{display:flex;align-items:center;gap:10px;padding:5px 10px}
@@ -433,7 +433,7 @@ export function hmbRenderColorLUTWidget(input = {}) {
 @container(max-width:720px){.hmb-color-lut .cl-work{grid-template-columns:minmax(0,1fr)}}
 </style><div class="hmb-color-lut nodrag" data-language="${s.language}" data-shot-number="${hmbColorLUTShotOptions(s).find((x) => x.selected)?.number || 0}" tabindex="0">
 <header class="cl-head group"><div class="cl-mark" aria-hidden="true">CL</div><div class="cl-brand"><strong>HMB Color LUT</strong><small data-text="subtitle">${t.subtitle}</small></div><div class="cl-native-identity" data-hmb-native-identity></div><div class="cl-native-actions nodrag" data-hmb-native-actions></div><label class="cl-shot-shell nodrag"><select data-shot-selector aria-label="${t.shot}">${shotMarkup(s)}</select></label></header>
-<div class="cl-input nodrag"><span class="cl-dot"></span><span class="cl-source" data-source></span><small data-source-revision></small><button data-action="browse_video" type="button" style="display:none">${label("browse")}</button><button data-action="refresh_cut_gallery" type="button" title="현재 작업의 제네레이터 영상 다시 읽기">갤러리 갱신</button></div>
+<div class="cl-input nodrag"><span class="cl-dot"></span><span class="cl-source" data-source></span><small data-source-revision></small><button data-action="browse_video" type="button" style="display:none">${label("browse")}</button></div>
 <div data-cut-gallery class="nodrag nowheel"></div>
 <main class="cl-work nodrag"><section class="cl-preview"><div class="cl-panel-head">${label("preview")}<div class="cl-mode">${["original", "compare", "graded", "boundary"].map((view) => `<button type="button" data-view="${view}" aria-pressed="${view === "compare"}">${view==="boundary"?(s.language==="ko"?"컷 경계":"Boundary"):label(view)}</button>`).join("")}</div></div><div class="cl-screen"><canvas data-preview width="960" height="540" role="img" aria-label="${t.preview}"></canvas><div data-cut-screen></div><div class="cl-seek"><input data-seek type="range" min="0" max="0" value="0" step="1" aria-label="${t.seek}" disabled><input aria-label="편집본 재생 위치" class="ct-scrub" type="range" min="0" step="1" max="0" value="0"></div><span class="cl-label cl-before" data-text="original">${t.original}</span><span class="cl-label cl-after" data-text="graded">${t.graded}</span><div class="cl-seam"><button type="button" data-wipe-handle role="slider" aria-label="${t.wipe}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50">↔</button></div><div class="cl-empty" data-empty>${cutHint("preview", "영상 미리보기", t.empty)}</div></div><div data-cut-transport></div><div class="cl-transport"><div class="cl-player-row"><button data-play type="button" disabled>${t.play}</button><button data-step type="button" disabled>${label("step")}</button><small data-frame></small></div></div><div class="cl-note"><span data-preview-note></span>${label("live")}</div></section>
 <aside class="cl-side"><nav class="cl-tabs"><button type="button" data-cut-tab="color" aria-pressed="true">${s.language==="ko"?"컬러":"Color"}</button><button type="button" data-cut-tab="upload" aria-pressed="false">${s.language==="ko"?"업로더":"Uploader"}</button></nav><div class="cl-panels">
@@ -1146,7 +1146,8 @@ function hmbNativeUiImplementation(container, props = {}) {
   };
   if (root?.querySelector?.("[data-cut-gallery]") && typeof hmbMountCutEditor === "function") {
     editor=hmbMountCutEditor(root,{
-      getState:()=>state,browse:()=>command("browse_video",{gallery:true}),say,
+      getState:()=>state,browse:()=>command("browse_video",{gallery:true}),
+      refresh:()=>{if(!pendingEdit || publish())command("refresh_cut_gallery");},say,
       getView:()=>({mode,wipe}),pauseSource:pause,canDraw,
       onGrade:g=>{
         state.settings=hmbColorLUTSettings(g);
@@ -2153,20 +2154,25 @@ function hmbMountCutEditor(root, options) {
   };
   bar.innerHTML = `<style>
 .hmb-color-lut [data-cut-gallery],.hmb-color-lut [data-cut-timeline],.hmb-color-lut [data-cut-transport]{font-family:"HMB Hangul UI","Malgun Gothic",system-ui,sans-serif;min-width:0;font-variant-numeric:tabular-nums}
-.hmb-color-lut :is([data-cut-gallery],.cl-head,.cl-work){--ct-gap:8px;--ct-tile:clamp(50px,(100cqw - 134px - 6 * var(--ct-gap)) * 9 / 112 + 6px,156px)}
+.hmb-color-lut :is([data-cut-gallery],.cl-head,.cl-work){--ct-gap:8px;--ct-pad:4px;--ct-inset:3px;--ct-tile:clamp(64px,((100cqw - 134px - 6 * var(--ct-gap)) / 7 - 2 * var(--ct-inset)) * 9 / 16 + 2 * var(--ct-inset),156px)}
 .hmb-color-lut [data-cut-gallery]{display:grid;grid-template-columns:minmax(0,1fr) 100px;gap:10px;align-items:start;padding:5px 12px 0;background:var(--cl-panel);border-bottom:1px solid var(--cl-line)}
-.hmb-color-lut .ct-gallery-wrap{display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:var(--ct-tile) 14px;gap:2px}
-.hmb-color-lut .ct-gallery{min-width:0;display:flex;gap:var(--ct-gap);overflow-x:auto;overflow-y:hidden;overscroll-behavior-x:contain;scrollbar-width:none;overflow-anchor:none}
+.hmb-color-lut .ct-gallery-wrap{display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:calc(var(--ct-tile) + 2 * var(--ct-pad)) 14px;gap:2px}
+.hmb-color-lut .ct-gallery{min-width:0;display:flex;gap:var(--ct-gap);padding-block:var(--ct-pad);overflow-x:auto;overflow-y:hidden;overscroll-behavior-x:contain;scrollbar-width:none;overflow-anchor:none}
 .hmb-color-lut .ct-gallery::-webkit-scrollbar{display:none}
-.hmb-color-lut [data-cut-gallery] button.ct-source{flex:0 0 calc((100% - 6 * var(--ct-gap)) / 7);min-width:0;height:100%;display:block;overflow:hidden;border:1px solid var(--cl-line);border-left:3px solid var(--ct-color);border-radius:7px;padding:2px;background:var(--cl-bg);touch-action:none;user-select:none;cursor:grab}
-.hmb-color-lut [data-cut-gallery] button.ct-source[aria-pressed=true]{box-shadow:inset 0 0 0 1px var(--ct-color);border-color:var(--ct-color);background:color-mix(in srgb,var(--ct-color) 12%,var(--cl-bg))}
+.hmb-color-lut [data-cut-gallery] button.ct-source{flex:0 0 calc((100% - 6 * var(--ct-gap)) / 7);min-width:0;height:100%;display:block;overflow:hidden;border:2px solid color-mix(in srgb,var(--ct-color) 42%,var(--cl-line));border-radius:7px;box-shadow:none;padding:calc(var(--ct-inset) - 2px);background:var(--cl-bg);touch-action:none;user-select:none;cursor:grab}
+.hmb-color-lut [data-cut-gallery] button.ct-source[aria-pressed=true]{border-color:var(--ct-color);background:var(--cl-bg)}
+.hmb-color-lut [data-cut-gallery] button.ct-source:focus-visible{outline-color:#fff;outline-offset:-2px}
 .hmb-color-lut [data-cut-gallery] .ct-source canvas,.hmb-color-lut [data-cut-timeline] canvas{position:static;object-fit:contain;display:block;width:100%;height:100%;min-width:0;max-height:52px;pointer-events:none}
 .hmb-color-lut [data-cut-gallery] .ct-source canvas{max-height:none;border-radius:4px;background:#050811}
 .hmb-color-lut .ct-caption b,.hmb-color-lut .ct-playing{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .hmb-color-lut [data-cut-gallery] input.ct-scroll{appearance:none;display:block;height:8px;min-height:0;padding:0;align-self:center;border:none;border-radius:5px;background:var(--cl-line);cursor:ew-resize}
 .hmb-color-lut .ct-scroll::-webkit-slider-thumb{appearance:none;width:var(--ct-thumb,100%);height:7px;background:#8291a8;border-radius:5px}
 .hmb-color-lut .ct-scroll::-moz-range-thumb{width:var(--ct-thumb,100%);height:7px;background:#8291a8;border:0;border-radius:5px}
-.hmb-color-lut [data-cut-gallery] button.ct-load{display:flex;gap:5px;white-space:nowrap;padding-inline:4px;align-items:center;justify-content:center;font-size:14px;font-weight:700;color:#f3abce;background:#39273d;border:1px solid #774967;height:var(--ct-tile);border-radius:8px}
+.hmb-color-lut .ct-gallery-actions{display:grid;grid-template-rows:minmax(0,2fr) minmax(0,1fr);gap:4px;height:var(--ct-tile);margin-top:var(--ct-pad)}
+.hmb-color-lut [data-cut-gallery] .ct-gallery-actions button{display:flex;min-height:0;gap:5px;white-space:nowrap;padding:0 4px;align-items:center;justify-content:center;font-size:13px;line-height:1.2;font-weight:700;border-radius:7px}
+.hmb-color-lut [data-cut-gallery] button.ct-load{font-size:14px;color:#f3abce;background:#39273d;border-color:#774967}
+.hmb-color-lut [data-cut-gallery] button.ct-refresh{color:#d3e0f2;background:#192435;border-color:#374c66}
+.hmb-color-lut [data-cut-gallery] .ct-gallery-actions button:enabled:hover{border-color:currentColor}
 .hmb-color-lut .ct-none,.hmb-color-lut .ct-rail .ct-drop{flex:1;min-width:0;display:grid;align-content:center;justify-content:center;grid-template-columns:auto minmax(0,max-content);gap:2px 12px;padding:4px 10px;border-radius:8px;text-align:left;font-size:12px;line-height:1.4}
 .hmb-color-lut :is(.ct-none,.ct-drop) svg{grid-row:span 2;align-self:center;width:26px;height:26px}
 .hmb-color-lut :is(.ct-none,.ct-drop) strong{font-size:14px}
@@ -2222,7 +2228,7 @@ function hmbMountCutEditor(root, options) {
    outer frame height for its spacing. Keep the preview at 16:9. */
 @container cl-frame (min-width:760px){
   .hmb-color-lut :is(.cl-head,.cl-work,[data-cut-timeline]){--ct-film-space:clamp(0px,1cqh - 8.45px,1.5px)}
-  .hmb-color-lut :is(.cl-head,.cl-work){--ct-room:calc(100cqh - 304px - var(--ct-tile) - 13*var(--ct-film-space));--ct-space:clamp(0px,(var(--ct-room) - 38.5cqw) / 25,var(--ct-film-space))}
+  .hmb-color-lut :is(.cl-head,.cl-work){--ct-room:calc(100cqh - 304px - var(--ct-tile) - 2*var(--ct-pad) - 13*var(--ct-film-space));--ct-space:clamp(0px,(var(--ct-room) - 38.5cqw) / 25,var(--ct-film-space))}
   .hmb-color-lut .cl-head{height:calc(50px + 12*var(--ct-space))}
   .hmb-color-lut .cl-input{padding-block:2px}
   .hmb-color-lut .cl-work{--ct-height:calc(var(--ct-room) - 25*var(--ct-space));grid-template-columns:minmax(0,min(100% - 330px,clamp(54%,var(--ct-height)*16/9,70% - 7px))) minmax(320px,1fr);padding-block:4px}
@@ -2259,19 +2265,23 @@ function hmbMountCutEditor(root, options) {
 }
 @container (max-width:570px){
   .hmb-color-lut [data-cut-gallery]{grid-template-columns:minmax(0,1fr) 69px;padding-inline:4px;gap:4px}
-  .hmb-color-lut [data-cut-gallery] button.ct-load{font-size:12px;padding-inline:2px}
-  .hmb-color-lut [data-cut-gallery] button.ct-load svg{display:none}
+  .hmb-color-lut [data-cut-gallery] .ct-gallery-actions button{font-size:12px;padding-inline:2px}
+  .hmb-color-lut [data-cut-gallery] .ct-gallery-actions svg{display:none}
 }
 @container ct-card (max-width:109px){.hmb-color-lut .ct-caption small{display:none}}
 @container ct-card (max-width:84px){.hmb-color-lut .ct-caption:before{display:none}.hmb-color-lut .ct-caption{padding-left:4px;font-size:11px}}
 </style>
 <div class="ct-gallery-wrap"><div class="ct-gallery" role="group" aria-label="영상 갤러리"></div><input class="ct-scroll" aria-label="갤러리 좌우 스크롤" type="range" min="0" max="1" step="1" value="0" hidden></div>
-<button type="button" class="ct-load" data-cut-load><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M3 18V5h7l2 3h9v3M3 19L6 11H22L19 19H3Z"/></svg>불러오기</button>`;
+<div class="ct-gallery-actions">
+<button type="button" class="ct-load" data-cut-load><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M3 18V5h7l2 3h9v3M3 19L6 11H22L19 19H3Z"/></svg>불러오기</button>
+<button type="button" class="ct-refresh" data-action="refresh_cut_gallery" title="제네레이터에서 추가하거나 삭제한 영상을 목록에 반영합니다."><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2 6M20 5v6h-6"/></svg>새로고침</button>
+</div>`;
   area.innerHTML = `<div class="ct-title"><b>타임라인</b><small class="ct-total"></small><small class="ct-info" role="status"></small></div><div class="ct-rail" aria-label="편집 순서"></div>`;
   const status=q(".cl-status");
   if (status) q(".ct-total").after(status);
   controls.innerHTML = `<button type="button" data-cut-prev aria-label="이전 프레임">−1f</button><button type="button" data-cut-play aria-label="재생">▶</button><button type="button" data-cut-next aria-label="다음 프레임">+1f</button><button type="button" data-cut-split title="현재 프레임 앞에서 분할 (S)">분할</button><button type="button" data-cut-mute>음소거</button><span class="ct-playing"></span><small class="ct-position"></small>`;
   const gallery = q(".ct-gallery"), scroll = q(".ct-scroll"), rail = q(".ct-rail"), scrub = q(".ct-scrub");
+  const refreshButton = q(".ct-refresh");
   const load = q("[data-cut-load]"), prev = q("[data-cut-prev]"), play = q("[data-cut-play]"), next = q("[data-cut-next]");
   const split = q("[data-cut-split]"), mute = q("[data-cut-mute]"), info = q(".ct-info");
   const canvas = node("canvas"), boundary = node("div","ct-boundary"), message = node("span","ct-message");
@@ -2763,7 +2773,7 @@ function hmbMountCutEditor(root, options) {
   }
   function add(id,after) {
     const s=sources.get(id);
-    if(locked || !s)return;
+    if(locked || !s || s.timeline_only)return;
     remember();index=clamp(after+1,0,clips.length);
     const g=hmbColorLUTSettings(s.settings);
     clips.splice(index,0,{id,b:1,e:s.frames,mute:false,g});
@@ -2849,7 +2859,7 @@ function hmbMountCutEditor(root, options) {
     if (!appendFrom) gallery.replaceChildren();
     let i=0;
     for(const s of sources.values()){
-      if (i++<appendFrom) continue;
+      if (i++<appendFrom || s.timeline_only) continue;
       const el=button("ct-source","",title(s),()=>{
         stop();picked=s.id;audition=picked!==current()?.id;auditionFrame=1;decorate();previewFrame();
         display("두 번 누르거나 타임라인으로 끌어 놓으면 새 컷으로 추가됩니다.");
@@ -2861,7 +2871,8 @@ function hmbMountCutEditor(root, options) {
       el.onkeydown=e=>{if(e.shiftKey&&e.key==="Enter"){e.preventDefault();add(s.id,clips.length?index:-1);}};
       drag(el,null,s.id);gallery.append(el);poster(image,s,1);
     }
-    if (!sources.size) {
+    if (gallery.querySelector(".ct-source")) gallery.querySelector(".ct-none")?.remove();
+    else if (!gallery.children.length) {
       const hint=node("div","ct-none");
       hint.innerHTML=cutHint("gallery","영상 갤러리","영상을 연결하거나 오른쪽에서 불러오세요.");
       gallery.append(hint);
@@ -2919,7 +2930,7 @@ function hmbMountCutEditor(root, options) {
   function renderRail() {
     const prior=rail.scrollLeft; rail.replaceChildren();
     if(!clips.length) {
-      const available=sources.has(picked);
+      const available=sources.has(picked) && !sources.get(picked).timeline_only;
       const drop=available ? button("ct-drop","","선택한 영상 추가",()=>add(picked,-1)) : node("div","ct-drop");
       if (available) drop.disabled=locked;
       drop.innerHTML=cutHint("timeline",available?"선택한 영상 추가":"편집할 컷이 없습니다",
@@ -2958,6 +2969,7 @@ function hmbMountCutEditor(root, options) {
   }
   function normalView() { if(view().mode==="boundary")q('[data-view="graded"]')?.click(); }
   load.onclick=()=>{if(!locked){stop();options.browse();}};
+  listen(refreshButton,"click",()=>{if(!refreshButton.disabled)options.refresh();});
   function stepPreview(dir) {if (!interaction) {normalView();step(dir);}}
   prev.onclick=()=>stepPreview(-1);next.onclick=()=>stepPreview(1);
   play.onclick=()=>{
@@ -3072,16 +3084,23 @@ function hmbMountCutEditor(root, options) {
       galleryUI(appendFrom);
       scope=nextScope;galleryKey=nextGallery;
     }
-    const invalid=edits.some(c=>!source(c)||!Number.isInteger(c.b)||!Number.isInteger(c.e)||c.b<1||c.e<c.b||c.e>source(c).frames);
+    const invalidClip=c=>!source(c)||!Number.isInteger(c.b)||!Number.isInteger(c.e)||c.b<1||c.e<c.b||c.e>source(c).frames;
+    const invalid=edits.some(invalidClip);
     const readOnly=disabled||invalid;
     const lockChanged=locked!==readOnly;
-    locked=readOnly;load.disabled=disabled;
+    locked=readOnly;load.disabled=refreshButton.disabled=disabled;
     if(adopt){
-      stop();history=[];audition=false;editTime=-Infinity;
+      // A catalog-only refresh must not rewind an edit or make Undo depend
+      // on a source that no longer exists in this workspace.
+      const sameEdit=!changed && !invalid && editKey===nextEdit && clips.length===edits.length;
+      stop();editTime=-Infinity;
+      history=sameEdit ? history.filter(snapshot=>!snapshot.clips.some(invalidClip)) : [];
+      audition=Boolean(sameEdit && audition && sources.has(picked) && !sources.get(picked).timeline_only);
+      if (audition) auditionFrame=clamp(auditionFrame,1,sources.get(picked).frames);
       clips=invalid ? [] : copy(edits);editKey=nextEdit;
       index=changed?0:clamp(index,0,Math.max(0,clips.length-1));
-      picked=current()?.id || sources.keys().next().value || "";
-      frame=current()?.b||1;
+      if (!audition) picked=current()?.id || gallery.querySelector(".ct-source")?.dataset.source || "";
+      frame=sameEdit && current() ? clamp(frame,current().b,current().e) : current()?.b||1;
       display(invalid?"타임라인 원본과 프레임 범위를 확인하세요.":clips.length?"양끝 드래그 · I / O 시작과 끝 · S 분할 · Ctrl+Z 취소":"");
     }
     if (adopt||lockChanged){

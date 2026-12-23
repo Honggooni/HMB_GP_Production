@@ -449,6 +449,18 @@ async def exercise(engine, directory):
         assert_preserved_edges()
         for name, (path, task_id, checkpoint, original, prompt, model_settings, parameter_names, model_id, slot) in expected.items():
             node = flow.nodes[name]
+            header = node.get_parameter_by_name(target._IMAGE_UI)
+            gallery = node.get_parameter_by_name(target._IMAGE_GALLERY)
+            old_header, = header.find_elements_by_type(target.Widget)
+            old_gallery, = gallery.find_elements_by_type(target.Widget)
+            header.remove_trait(old_header)
+            gallery.add_trait(target.Widget(name="StaleGallery", library="obsolete"))
+            node._hmb_post_hydration_state_restore()
+            fixed_header, = header.find_elements_by_type(target.Widget)
+            assert header.ui_options["library"] == gallery.ui_options["library"] == "HMB_GP_Production"
+            node._hmb_post_hydration_state_restore()
+            assert list(header.find_elements_by_type(target.Widget)) == [fixed_header]
+            assert list(gallery.find_elements_by_type(target.Widget)) == [old_gallery]
             attach(node)
             await billing_selection(node, restored=True)
             assert node._checkpoint() == checkpoint

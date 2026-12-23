@@ -523,6 +523,44 @@ class NativeTransport(unittest.TestCase):
                                               "synced_parameters": synced}])
             self.assertEqual(len({id(widget) for widget in widgets}), len(names))
 
+    def test_restore_repairs_only_broken_agent_widgets_and_keeps_shot_sync_local(self):
+        names = ["HMB_AGENT_UI", "output_language", *(f"HMB_AGENT_SHOT_ROW_{i}" for i in range(1, 6))]
+        fields = [self.node.get_parameter_by_name(name) for name in names]
+
+        def widgets(field):
+            return field.find_elements_by_type(hmb.Widget, find_recursively=False)
+
+        def states():
+            return [[entry["trait_state"] for entry in field.trait_states() if entry["trait_name"] == "Widget"]
+                    for field in fields]
+
+        self.node.set_parameter_value("output_language", "ko")
+        original = states()
+        valid = [widgets(field)[0] for field in fields]
+        for field in fields[:3]:
+            field.remove_trait(widgets(field)[0])
+        fields[1].ui_options = {**fields[1].ui_options, "synced_parameters": ["tools"]}
+        fields[3].add_trait(hmb.Widget(name="obsolete", library="other"))
+        widgets(fields[4])[0].apply_state({"synced_parameters": ["tools"]})
+        widgets(fields[5])[0].apply_state({"name": "obsolete", "library": "other"})
+        self.assertNotEqual(states(), original)
+
+        with mock.patch("_hmb_shot_routing.schedule_post_hydration_reconcile", return_value=False):
+            self.node.after_deserialize()
+            repaired = [widgets(field)[0] for field in fields]
+            self.assertIs(repaired[3], valid[3])
+            self.assertIs(repaired[6], valid[6])
+            self.assertEqual(states(), original)
+            self.node.after_deserialize()
+        self.assertEqual(states(), original)
+        self.assertEqual(self.node.get_parameter_value("output_language"), "ko")
+        for name, field, widget in zip(names, fields, repaired):
+            with self.subTest(parameter=name):
+                self.assertIs(self.node.get_parameter_by_name(name), field)
+                self.assertIs(widgets(field)[0], widget)
+                synced = ["prompt", "additional_context", "output"] if name.startswith("HMB_AGENT_SHOT_ROW_") else []
+                self.assertEqual(field.ui_options.get("synced_parameters", []), synced)
+
     def test_only_output_language_reaches_native_request_without_changing_the_prompt(self):
         self.node._clear_hmb_runtime_policy()
         self.node.set_parameter_value(hmb._AGENT_WIDGET_PARAMETER, {"execution_mode": "only"})

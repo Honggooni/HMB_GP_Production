@@ -833,6 +833,9 @@ SEEDANCE_ONLY_SHOT_ACTION_SCHEMA = "hmb-seedance-only-shot-action"
 SEEDANCE_SHOT_WIDGET_NAME = "HMBSeedanceGenerationWidget"
 SEEDANCE_SHOT_WIDGET_LIBRARY_NAME = "HMB_GP_Production"
 SEEDANCE_SHOT_WIDGET_HEIGHT = 64
+# A docked gallery has 12px node gutters, 11px horizontal insets per
+# side and 14px total vertical padding/border. Round up the 16:9 frame.
+SEEDANCE_GALLERY_HEIGHT = ((_rows.START_WIDTH - 2 * (12 + 11)) * 9 + 15) // 16 + 14
 SEEDANCE_REFRESH_COMMAND_PARAMETER = "HMB_SEEDANCE_REFRESH_COMMAND"
 SEEDANCE_PREFLIGHT_PARAMETER = "HMB_SEEDANCE_PREFLIGHT"
 SEEDANCE_PREFLIGHT_SCHEMA = "hmb-seedance-render-preflight"
@@ -4028,12 +4031,19 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
     def _hmb_row_execution_type(self):
         return _GeneratorRowExecution
 
-    def _add_widget_parameter(self, parameter: Parameter) -> None:
-        # SDK 0.111 checks all child names when a parameter is registered.
-        # Each field uses its own trait but shares the same widget module.
-        self.add_parameter(parameter)
-        if Widget is not None:
-            parameter.add_trait(Widget(name=SEEDANCE_SHOT_WIDGET_NAME, library=SEEDANCE_SHOT_WIDGET_LIBRARY_NAME))
+    def _ensure_generation_widgets(self) -> None:
+        # Bind only after registration. SDK 0.111 checks child names too,
+        # while each field needs its own instance of the same widget module.
+        if not _HAS_GRIPTAPE or Widget is None or getattr(self, "_hmb_node_deleted", False):
+            return
+        for name in (SEEDANCE_SHOT_WIDGET_PARAMETER, SEEDANCE_REFRESH_COMMAND_PARAMETER,
+                     BROKER_SERVER_URL_PARAMETER, SEEDANCE_ONLY_SHOT_PARAMETER,
+                     "kling_audio_source", VIDEO_GALLERY):
+            parameter = self.get_parameter_by_name(name)
+            if parameter is not None:
+                _hmb_runtime.ensure_parameter_widget(
+                    parameter, Widget, name=SEEDANCE_SHOT_WIDGET_NAME, library=SEEDANCE_SHOT_WIDGET_LIBRARY_NAME,
+                )
 
     def __init__(self, **kwargs: Any) -> None:
         metadata = kwargs.get("metadata")
@@ -4041,11 +4051,11 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             metadata = {}
         # The SDK replays the user's last resize in metadata, including the
         # previous default size. Only nodes with no saved geometry need a size.
-        if isinstance(metadata, dict) and "size" not in metadata:
-            # Reserve one native Render Route row (40px + 4px spacing) once,
-            # independently of Binding's variable shot rows and model switches.
-            kwargs["metadata"] = {**metadata, "size": {"width": 980, "height": 1304}}
+        fresh_size = isinstance(metadata, dict) and "size" not in metadata
+        if fresh_size:
+            kwargs["metadata"] = {**metadata, "size": {"width": _rows.START_WIDTH, "height": _rows.ONLY_HEIGHT}}
         super().__init__(**kwargs)
+        self._hmb_generator_start_height = _rows.ONLY_HEIGHT if fresh_size else None
         self.category = "HMB_GP_Production"
         self.description = "Generate video with Seedance 2.5 or 2.6 through FN AI Broker or with Kling 4.0 through Griptape Cloud."
         self._temporary_video_uploads: list[
@@ -4377,7 +4387,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                 "compact": True,
             },
         }
-        self._add_widget_parameter(Parameter(**shot_widget_kwargs))
+        self.add_parameter(Parameter(**shot_widget_kwargs))
 
         # Retain the old read-only inspection channel for saved hosts. Recheck
         # is now invoked by Reset and its results are shown on the shot rows.
@@ -4423,7 +4433,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                 "hide_handles": True,
             },
         }
-        self._add_widget_parameter(Parameter(**refresh_command_kwargs))
+        self.add_parameter(Parameter(**refresh_command_kwargs))
 
         self.add_parameter(
             ParameterString(
@@ -4470,7 +4480,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                 "hide_handles": True,
             },
         }
-        self._add_widget_parameter(ParameterString(**broker_url_kwargs))
+        self.add_parameter(ParameterString(**broker_url_kwargs))
         _BROKER_SETTING_NODES[str(id(self))] = self
         _broker_config.subscribe_broker_changes(self._on_shared_broker_address_changed)
         self.add_parameter(
@@ -4509,7 +4519,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                         "is_full_width": True, "height": 38, "min_height": 38, "max_height": 38,
                         "widget_height": 38, "expandable": False, "resizable": False},
         )
-        self._add_widget_parameter(shot_picker)
+        self.add_parameter(shot_picker)
         # Keep private Only controls beside its explicit selection. The native
         # status/Broker/recovery footer must remain the final UI children.
         _my_box_node.install_parameters(self)
@@ -4621,7 +4631,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         if Widget is not None:
             audio_source.update_ui_options({"hide_label": True, "height": 34, "min_height": 34, "max_height": 34,
                                             "widget_height": 34, "expandable": False, "resizable": False})
-        self._add_widget_parameter(audio_source)
+        self.add_parameter(audio_source)
         self.add_parameter(
             ParameterList(
                 name="reference_images",
@@ -5160,14 +5170,15 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             )
         )
         if Widget is not None:
-            self._add_widget_parameter(Parameter(
+            self.add_parameter(Parameter(
                 name=VIDEO_GALLERY, type="dict", input_types=["dict"], hide_label=True,
                 default_value=self._hmb_video_gallery.value(default=True), serializable=False,
                 allowed_modes={ParameterMode.PROPERTY},
                 ui_options={"display_name": "", "is_full_width": True, "hide_label": True, "hide_handles": True,
-                            "height": 216, "min_height": 216, "widget_height": 216,
+                            "height": SEEDANCE_GALLERY_HEIGHT, "min_height": 216, "widget_height": SEEDANCE_GALLERY_HEIGHT,
                             "expandable": True, "resizable": False},
             ))
+        self._ensure_generation_widgets()
         self._create_status_parameters(
             result_details_tooltip=(
                 "FN AI Broker task result, local output path, or a safe error message."
@@ -9276,6 +9287,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
     def _hmb_post_hydration_state_restore(self) -> None:
         """Restore durable preview state after the newest serialized replay."""
 
+        self._ensure_generation_widgets()
         saved = _seedance_recovery_value(self.get_parameter_value(SEEDANCE_RECOVERY_PARAMETER))
         retired = getattr(self, "_hmb_retired_model_value", "")
         if saved["task_id"] and not saved.get("model_id") and retired in RETIRED_SEEDANCE_MODEL_VALUES:
@@ -10848,6 +10860,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
     def _restore_seedance_shot_route(self) -> None:
         """Re-arm routing only after serialized prompt/Shot state is hydrated."""
 
+        self._ensure_generation_widgets()
         # Workflows saved before Task existed serialize only input_mode. Migrate
         # that legacy field once unless an authored Task was replayed explicitly.
         if (

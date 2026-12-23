@@ -227,10 +227,9 @@ class HMBImageGeneration(SuccessFailureNode):
         self._billing_loading = False
         self._billing_notice = ""
 
-        header_traits = {Widget(name="HMBImageGenerationWidget", library="HMB_GP_Production")} if Widget is not None else set()
         self.add_parameter(ParameterString(name=_IMAGE_UI, hide_label=True, default_value='{"busy":false,"revision":0}',
             settable=False, serializable=False, allowed_modes={ParameterMode.PROPERTY},
-            traits=header_traits, ui_options={"display_name": "", "hide_label": True,
+            ui_options={"display_name": "", "hide_label": True,
                 "hide_handles": True, "is_full_width": True,
                 "height": 64, "min_height": 64, "max_height": 64, "widget_height": 64,
                 "expandable": False, "resizable": False, "compact": True}))
@@ -286,17 +285,15 @@ class HMBImageGeneration(SuccessFailureNode):
                 "hide_handles": False, "hmb_blue_image_output": True},
             tooltip="Original image selected in the gallery."))
         if Widget is not None:
-            gallery = ParameterString(name=_IMAGE_GALLERY, hide_label=True,
+            self.add_parameter(ParameterString(name=_IMAGE_GALLERY, hide_label=True,
                 # The SDK compares element defaults to a fresh node even when
                 # the parameter value itself is excluded from serialization.
                 default_value=self._gallery_value(active_job_count=0, include_runtime=False), serializable=False,
                 allowed_modes={ParameterMode.PROPERTY},
                 ui_options={"display_name": "", "hide_label": True, "hide_handles": True, "is_full_width": True,
                     "height": 200, "min_height": 200, "max_height": 200, "widget_height": 200,
-                    "expandable": False, "resizable": False})
-            self.add_parameter(gallery)
-            # The header and gallery share a widget module, not a parameter.
-            gallery.add_trait(Widget(name="HMBImageGenerationWidget", library="HMB_GP_Production"))
+                    "expandable": False, "resizable": False}))
+        self._hmb_post_hydration_state_restore()
         self.add_parameter(ParameterDict(name=_IMAGE_HISTORY, default_value={}, settable=False,
             allowed_modes={ParameterMode.PROPERTY}, hide=True, hide_property=True,
             ui_options={"hide": True, "hide_handles": True}))
@@ -354,6 +351,16 @@ class HMBImageGeneration(SuccessFailureNode):
         self._select_model_ui(initial_model, remember_current=False)
         from _hmb_shot_routing import schedule_post_registration_reconcile
         schedule_post_registration_reconcile(self)
+
+    def _hmb_post_hydration_state_restore(self) -> None:
+        if self._deleted or Widget is None:
+            return
+        for name in (_IMAGE_UI, _IMAGE_GALLERY):
+            parameter = self.get_parameter_by_name(name)
+            if parameter is not None:
+                _hmb_runtime.ensure_parameter_widget(
+                    parameter, Widget, name="HMBImageGenerationWidget", library="HMB_GP_Production",
+                )
 
     def _billing_view(self, *, restore_choice: bool = True) -> dict[str, Any]:
         project, episode, problem = self._billing_source

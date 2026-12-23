@@ -488,14 +488,12 @@ class HMBImageBash(DataNode):
         for name in ("canvas_size", "width", "height", "background_color", "comp_on_run", "output_file", "HMB_BASH_STATUS"):
             parameter = self.get_parameter_by_name(name)
             parameter.ui_options = {**parameter.ui_options, "hide_handles": True}
-        header = Parameter(name=HEADER_PARAMETER, type="dict", default_value={},
+        self.add_parameter(Parameter(name=HEADER_PARAMETER, type="dict", default_value={},
             serializable=False, allowed_modes={ParameterMode.PROPERTY},
             ui_options={"display_name": "", "hide_label": True, "hide_handles": True,
                 "is_full_width": True, "height": 64, "min_height": 64, "max_height": 64,
-                "widget_height": 64, "expandable": False, "resizable": False, "compact": True})
-        self.add_parameter(header)
-        # The canvas already uses this widget module on its own parameter.
-        header.add_trait(Widget(name="HMBImageBashWidget", library="HMB_GP_Production"))
+                "widget_height": 64, "expandable": False, "resizable": False, "compact": True}))
+        self._hmb_restore_current_ui()
         self.move_element_to_position(HEADER_PARAMETER, "first")
         self._hmb_header_publishing = False
         self._hmb_last_output = None
@@ -569,13 +567,24 @@ class HMBImageBash(DataNode):
             default_value={"value": _EMPTY_CANVAS, "name": "Canvas Project", "meta": {"input_images": [],
                 "konva_json": {"images": [], "lines": []}, "viewport": {"x": 0, "y": 0, "scale": 1,
                     "center_x": 960, "center_y": 540}}},
-            traits={Widget(name="HMBImageBashWidget", library="HMB_GP_Production", synced_parameters=[HEADER_PARAMETER])},
             ui_options={"display_name": "", "hide_label": True, "hide_handles": True, "is_full_width": True,
                         "height": 40, "min_height": 40, "max_height": 40, "expandable": False}))
         self.add_parameter(Parameter(name="comp_on_run", type="bool", default_value=False,
             allowed_modes={ParameterMode.INPUT, ParameterMode.PROPERTY}))
         self._output_file = ProjectFileParameter(node=self, name="output_file", default_filename="image_bash.png")
         self._output_file.add_parameter()
+
+    def _hmb_restore_current_ui(self) -> None:
+        # Only the canvas subscribes to the header, never the reverse.
+        if getattr(self, "_hmb_node_deleted", False):
+            return
+        for name in (HEADER_PARAMETER, "bash_image"):
+            parameter = self.get_parameter_by_name(name)
+            if parameter is not None:
+                _hmb_runtime.ensure_parameter_widget(
+                    parameter, Widget, name="HMBImageBashWidget", library="HMB_GP_Production",
+                    synced_parameters=[HEADER_PARAMETER] if name == "bash_image" else None,
+                )
 
     def _remote_sources(self) -> list[tuple[Any, dict]]:
         from _hmb_shot_routing import _same_flow_nodes

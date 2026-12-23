@@ -72,6 +72,55 @@ def require_griptape_adapter(loaded: bool) -> None:
         raise RuntimeError("이 작업에는 Griptape Nodes SDK가 필요합니다.")
 
 
+def ensure_parameter_widget(
+    parameter: Any, widget_type: Any, *, name: str, library: str,
+    synced_parameters: list[str] | None = None,
+) -> bool:
+    """Bind one HMB widget to an already registered, HMB-owned field.
+
+    Attaching it before node.add_parameter makes SDK 0.111 compare its
+    module name with widgets on other rows. Only inspect this field's direct
+    traits and keep a valid instance in place across repeated restore calls.
+    """
+    if widget_type is None:
+        return False
+    expected = list(synced_parameters or ())
+    find = getattr(parameter, "find_elements_by_type", None)
+    widgets = list(find(widget_type, find_recursively=False)) if callable(find) else []
+    keep = next((w for w in widgets if getattr(w, "name", None) == name and getattr(w, "library", None) == library
+                 and getattr(w, "synced_parameters", expected) == expected), None)
+    if keep is None:
+        if expected:
+            try:
+                replacement = widget_type(name=name, library=library, synced_parameters=expected)
+            except TypeError as exc:
+                if "synced_parameters" not in str(exc):
+                    raise
+                replacement = widget_type(name=name, library=library)
+        else:
+            replacement = widget_type(name=name, library=library)
+    removed = []
+    try:
+        for widget in widgets:
+            if widget is not keep:
+                parameter.remove_trait(widget)
+                removed.append(widget)
+        if keep is None:
+            parameter.add_trait(replacement)
+    except Exception:
+        # A host rejecting a replacement must leave the original field usable.
+        for widget in removed:
+            parameter.add_trait(widget)
+        raise
+    changed = bool(removed) or keep is None
+    # An empty sync list is omitted from Widget's rendered keys. A stale
+    # authored key would otherwise expose unrelated fields after restoring.
+    if not expected and (getattr(parameter, "ui_options", None) or {}).get("synced_parameters"):
+        parameter.remove_ui_options_key("synced_parameters")
+        changed = True
+    return changed
+
+
 class GriptapeNodeUnavailable:
     """Expose pure module helpers without constructing a substitute node."""
 

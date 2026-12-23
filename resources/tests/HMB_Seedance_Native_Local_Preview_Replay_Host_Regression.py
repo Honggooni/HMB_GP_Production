@@ -125,6 +125,13 @@ async def exercise(engine, temporary):
                 assert_last_frame_snapshot(engine, node, canonical_frame, expected_id=native_frame.id)
             assert node.get_parameter_value('resolution') == '480p'
             assert identity(Path(path)) == originals
+        # After checking native replay unassisted, simulate a stale editor
+        # snapshot on one node only. Other shots still own their own widgets.
+        assert_widget_repair(node, target)
+        assert node.parameter_output_values['VIDEO_OUT'].value == path
+        assert node.parameter_output_values['generation_id'] == task_id
+        for name in saved:
+            assert_widget_bindings(flow.nodes[name], target)
         assert not ATTEMPTS
         print('HMB_NATIVE_PREVIEW_REPLAY_HOST=PASS (5 nodes; native snapshots and serialize/delete/reopen; browser local routes return exact PNGs; canonical MOV/PNG/Task unchanged; render/network/user-save0)')
     finally:
@@ -143,6 +150,27 @@ def assert_widget_bindings(node, target):
         trait, = parameter.find_elements_by_type(target.Widget)
         widgets.append(trait)
     assert len({id(widget) for widget in widgets}) == len(fields)
+    return widgets
+
+
+def assert_widget_repair(node, target):
+    widgets = assert_widget_bindings(node, target)
+    audio = node.get_parameter_by_name('kling_audio_source')
+    choices, = audio.find_elements_by_type(target.Options)
+    audio.remove_trait(widgets[4])
+    node.get_parameter_by_name(target.VIDEO_GALLERY).add_trait(
+        target.Widget(name=target.SEEDANCE_SHOT_WIDGET_NAME, library=target.SEEDANCE_SHOT_WIDGET_LIBRARY_NAME))
+    widgets[0].library = 'obsolete'
+    widgets[1].name = 'ObsoleteWidget'
+    # Exercise only the widget part of hydration. The replay safety guard
+    # intentionally prohibits scheduling a media refresh in this fixture.
+    node._ensure_generation_widgets()
+    repaired = assert_widget_bindings(node, target)
+    assert repaired[2] is widgets[2] and repaired[3] is widgets[3]
+    node._ensure_generation_widgets()
+    assert all(a is b for a, b in zip(repaired, assert_widget_bindings(node, target)))
+    retained, = audio.find_elements_by_type(target.Options)
+    assert retained is choices and list(retained.choices) == ['stock', 'sound_library']
 
 
 def assert_snapshot(engine, node, canonical, *, expected_id=None):

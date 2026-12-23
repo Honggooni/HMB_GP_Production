@@ -352,7 +352,7 @@ async def row_open_preview(media, review, driver, clip):
     assert all(event["items"][0]["video_url"] == expected for event in updates)
     assert gallery.items[key]["can_report"] and gallery.items[key]["thumbnail_url"]
 
-    # A browser may request a proxy before the original's poster is ready.
+    # An older viewer may request playback before the original's poster is ready.
     worker = asyncio.to_thread
     async def delayed_poster(fn, row, storage, **options):
         if fn is media._gallery_media and not options and row is gallery.records[key]:
@@ -363,7 +363,7 @@ async def row_open_preview(media, review, driver, clip):
     with patch.object(media.asyncio, "to_thread", delayed_poster):
         gallery = open_row()
         await settle(gallery)
-    assert record["sha256"] + ".mp4" in gallery.items[key]["video_url"] and gallery.items[key]["thumbnail_url"]
+    assert gallery.items[key]["video_url"] == expected and gallery.items[key]["thumbnail_url"]
     failed = {"phase": "failed", "model": "Seedance"}
     gallery = open_row(failed)
     assert updates[0]["activity"] == failed and not updates[0]["items"][0]["video_url"]
@@ -406,7 +406,7 @@ async def row_open_preview(media, review, driver, clip):
             with patch.object(ctypes.windll.kernel32, "GetDriveTypeW", return_value=4):
                 assert not media._gallery_stamped_preview(record, driver)
         probe.assert_not_called()
-    print("PASS stamped first preview, delayed poster and proxy, failed activity, unverified, changed, missing, removed and UNC")
+    print("PASS stamped first preview, delayed poster and original playback, failed activity, unverified, changed, missing, removed and UNC")
 
 
 async def shot_history(engine, schema, seed, kling):
@@ -965,17 +965,18 @@ async def exercise(engine, folder):
             assert a == b and a["thumbnail_url"] and a["video_url"] and run.call_count == 1
             cmd = run.call_args.args[0]
             assert cmd.index("-threads") < cmd.index("-i") and cmd[cmd.index("-threads") + 1] == "1"
+            original_url = a["video_url"]
             a, b = await prepare_pair(True)
-            assert a == b and a["video_url"] and run.call_count == 2
-            assert (await prepare_pair(False))[0]["thumbnail_url"] and run.call_count == 2
+            assert a == b and a["video_url"] == original_url and run.call_count == 1
+            assert (await prepare_pair(False))[0]["thumbnail_url"] and run.call_count == 1
             try:
                 await asyncio.to_thread(media._gallery_media, {**record, "path": str(kling)}, driver)
             except ValueError as exc:
                 assert str(exc) == "Video changed"
             else:
                 raise AssertionError("A cached poster must never authorize a different original")
-            assert run.call_count == 2
-        print("PASS simultaneous restore, one poster and one proxy, warm cache and wrong source rejected")
+            assert run.call_count == 1
+        print("PASS simultaneous restore, one poster and no transcode, warm cache and wrong source rejected")
         # Output-only workflows predate VIDEO_HISTORY. Let the actual SDK replay
         # them with no manual restore callback, and check removal survives replay.
         legacy = create("Legacy original")
@@ -1095,9 +1096,11 @@ async def exercise(engine, folder):
             return await settle(node)
 
         assert len((await command("remove", first, runtime_id=uuid4().hex))["items"]) == 2
-        proxy = await command("prepare_playback", second)
-        assert ".mp4" in proxy["items"][0]["video_url"] and proxy["result"]["status"] == "ok", proxy
-        # A paused proxy must still deliver the exact original's full-size frame.
+        original_url = second["video_url"]
+        playback = await command("prepare_playback", second)
+        assert playback["items"][0]["video_url"] == original_url and ".mov" in original_url
+        assert playback["result"]["status"] == "ok", playback
+        # A paused original delivers the exact full-size frame.
         drops = []
         with patch.object(project, "PRODUCTION_PROJECTS_ROOT", (folder / "projects").as_posix()):
             fields = dict(paused=True, time_us=291666, duration_us=1000000, x=-10.25, y=0,
@@ -1160,7 +1163,7 @@ async def exercise(engine, folder):
             finally:
                 seed.write_bytes(raw)
             assert names == set(workflow.nodes.name_to_parent_flow_name) and not portal.calls
-            print("PASS video frame -> native HMB Image Loader, Shot and standalone, proxy to 1440x810, duplicate, rollback")
+            print("PASS video frame -> native HMB Image Loader, Shot and standalone, original 1440x810, duplicate, rollback")
         with (patch.object(node, "_selected_broker_server_url", return_value=ORIGIN),
               patch.object(node, "_create_broker_bridge", side_effect=lambda **kw: video._HMBAIBrokerBridge(opener=portal, **kw))):
             unavailable = await command("preview_report", second)
@@ -1303,7 +1306,7 @@ async def exercise(engine, folder):
         restored_items = (await settle(restored))["items"]
         assert not any(item["can_report"] for item in restored_items[:2])
         assert all(item["video_url"] for item in restored_items[:2])
-        print("PASS real SDK gallery, 2 local files, 1 proxy, 2 simulated reports, verified restore, zero network")
+        print("PASS real SDK gallery, 2 local files, no proxy, 2 simulated reports, verified restore, zero network")
 
     with (patch.object(project, "PRODUCTION_PROJECTS_ROOT", (folder / "projects").as_posix()),
           patch.multiple(assets, DEFAULT_PROJECTS_ROOT=folder / "projects",

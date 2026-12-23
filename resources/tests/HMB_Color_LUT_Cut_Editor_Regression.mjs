@@ -188,25 +188,37 @@ try {
     const boxes = sources.map(b => b.getBoundingClientRect());
     const full = boxes.filter(b => b.width > 0 && b.height > 0 && b.left >= strip.left-1 && b.right <= strip.right+1
       && b.top >= strip.top-1 && b.bottom <= strip.bottom+1);
+    const evenFrames = sources.every(b => {
+      const css = getComputedStyle(b);
+      return ["Top","Right","Bottom","Left"].every(side =>
+        css["border"+side+"Width"] === "2px" && css["border"+side+"Style"] === "solid"
+        && css["border"+side+"Color"] === css.borderTopColor && css["padding"+side] === "1px")
+        && css.boxShadow === "none";
+    });
     const thumbs = sources.every((b,i) => {
       const canvas = b.querySelector("canvas").getBoundingClientRect(), box = boxes[i];
       return canvas.width > box.width*.7 && canvas.height > 0 && canvas.left >= box.left-1 &&
         canvas.right <= box.right+1 && canvas.top >= box.top-1 && canvas.bottom <= box.bottom+1;
     });
-    const load=root.querySelector(".ct-load"), text=document.createRange();
+    const load=root.querySelector(".ct-load"), refresh=root.querySelector(".ct-refresh"), text=document.createRange();
     text.selectNodeContents(load.lastChild);
+    const loadRect=load.getBoundingClientRect(), refreshRect=refresh.getBoundingClientRect();
     const bounds = selector => root.querySelector(selector).getBoundingClientRect();
     const screen=bounds(".cl-screen"), preview=bounds(".cl-preview"), uploader=bounds(".cl-side");
     const scrub=bounds(".ct-scrub");
     return {visible:full.length, first:boxes.indexOf(full[0]), gap:scroll.getBoundingClientRect().top-strip.bottom,
-      thumbs, stripHeight:strip.height, offset:gallery.scrollLeft, max:gallery.scrollWidth-gallery.clientWidth,
+      thumbs, evenFrames, stripHeight:strip.height, offset:gallery.scrollLeft, max:gallery.scrollWidth-gallery.clientWidth,
       range:scroll.valueAsNumber, rangeMax:Number(scroll.max), step:Number(scroll.step),
       previewShare:preview.width/(preview.width+uploader.width), sideBySide:preview.right<=uploader.left+1,
       overlay:!!root.querySelector(".cl-screen .ct-scrub") && !bounds("[data-seek]").width
         && scrub.width>=screen.width*.75 && scrub.height>0
         && scrub.left>=screen.left-1 && scrub.right<=screen.right+1 && scrub.bottom<=screen.bottom+1
         && scrub.top>=screen.top && screen.bottom-scrub.bottom<=24,
-      loadHeight:load.offsetHeight, loadLines:text.getClientRects().length, fits:load.scrollWidth<=load.clientWidth,
+      padding:boxes.every(b=>b.top>=strip.top+3.5 && b.bottom<=strip.bottom-3.5),
+      controls:Math.abs(loadRect.top-boxes[0].top)<1 && Math.abs(refreshRect.bottom-boxes[0].bottom)<1 &&
+        loadRect.bottom<refreshRect.top && Math.abs(loadRect.height-refreshRect.height*2)<1,
+      loadLines:text.getClientRects().length, fits:[load,refresh].every(el=>
+        el.scrollWidth<=el.clientWidth && el.scrollHeight<=el.clientHeight),
       overflow:root.scrollHeight-root.clientHeight, ratio:screen.width/screen.height};
   });
   for (const width of [1120, 940, 720, 580, 390, 1120]) {
@@ -217,9 +229,11 @@ try {
     assert.ok(info.thumbs, "Thumbnails fill their own cards at width " + width);
     assert.ok(info.overlay, "Timeline scrubber stays inside the preview at width " + width);
     assert.ok(info.gap > 0, "The scrollbar has its own row");
-    assert.ok(Math.abs(info.loadHeight-info.stripHeight)<=1, "The load button follows gallery height");
+    assert.ok(info.padding, "Top and bottom outlines have breathing room at " + width);
+    assert.ok(info.evenFrames, "Each thumbnail must have one continuous, uniform frame at " + width);
+    assert.ok(info.controls, "Load and refresh split the card height 2:1 at " + width);
     assert.equal(info.loadLines, 1, "The entire load label must fit on one line");
-    assert.ok(info.fits, "The load label must not be cropped");
+    assert.ok(info.fits, "Load and refresh labels must not be cropped at " + width);
   }
   const sizes = [[1120,770],[1120,800],[1190,810],[1330,900],[1450,970],[1120,900],[1440,1150],[1320,990]];
   const clipped = [];
@@ -393,7 +407,16 @@ try {
   await page.keyboard.press("Space");
   await page.keyboard.press("ArrowRight");
   assert.ok(!await isPlaying());
+  const frameStyle = () => el(".ct-source").nth(6).evaluate(b => {
+    const css = getComputedStyle(b);
+    return [css.borderTopColor,b.offsetWidth,b.offsetHeight,b.firstElementChild.offsetWidth,b.firstElementChild.offsetHeight];
+  });
+  const idleFrame = await frameStyle();
   await el(".ct-source").nth(6).click();
+  const selectedFrame = await frameStyle();
+  assert.notEqual(selectedFrame[0], idleFrame[0], "Selection must visibly change the frame color");
+  assert.deepEqual(selectedFrame.slice(1), idleFrame.slice(1), "Selecting a new video must not resize the frame");
+  assert.ok((await fit()).evenFrames);
   await focusVideo();
   await page.keyboard.press("ArrowRight");
   assert.equal(await frameNumber(),2);
@@ -428,6 +451,7 @@ try {
   await page.evaluate(() => window.echo({status:{phase:"working"}, revision:window.last.revision+1}));
   assert.ok(await el(".ct-delete").first().isDisabled());
   assert.ok(await el(".ct-load").isDisabled());
+  assert.ok(await el(".ct-refresh").isDisabled());
   await page.evaluate(() => window.echo({status:{phase:"idle"}, gallery:window.last.gallery.slice(0,7), revision:window.last.revision+1}));
   const exact = await fit();
   assert.equal(exact.visible, 7);
@@ -436,6 +460,41 @@ try {
   await page.evaluate(() => window.echo({gallery:window.last.gallery.slice(0,5), revision:window.last.revision+1}));
   assert.equal(await el(".ct-scroll").isVisible(), false);
   assert.ok(await el(".ct-delete").first().isEnabled());
+  assert.equal(await el("[data-action=refresh_cut_gallery]").count(),1);
+  assert.equal(await el(".ct-refresh").textContent(),"새로고침");
+  const beforeRefresh = await timeline();
+  await el(".ct-clip").nth(2).click();
+  await el("[data-cut-next]").click();
+  const activeBefore = await frameNumber();
+  assert.equal(activeBefore,beforeRefresh[2].b+1);
+  await el(".ct-refresh").click();
+  assert.deepEqual(await page.evaluate(() => window.commands.map(c=>c.action)), ["refresh_cut_gallery"]);
+  await page.evaluate(() => {
+    window.previousGallery=window.last.gallery;
+    const [old,manual,...rest]=window.previousGallery;
+    window.echo({gallery:[{...old,timeline_only:true,url:""},manual,...rest,
+      {...rest[0],id:"added",name:"new.mov"}],revision:window.last.revision+1});
+  });
+  assert.equal(await el('.ct-source[data-source="clip0"]').count(),0);
+  assert.equal(await el('.ct-source[data-source="clip1"]').count(),1);
+  assert.equal(await el('.ct-source[data-source="added"]').count(),1);
+  assert.deepEqual(await timeline(),beforeRefresh);
+  assert.equal(await count(),beforeRefresh.length);
+  assert.equal(await el(".ct-clip").nth(2).getAttribute("aria-pressed"),"true");
+  assert.equal(await frameNumber(),activeBefore);
+  await el(".ct-clip").first().click();
+  assert.ok(await el("[data-cut-play]").isDisabled());
+  assert.equal(await el("[data-cut-screen] > .ct-message").textContent(),"원본 미리보기를 사용할 수 없습니다.");
+  await page.evaluate(() => window.echo({gallery:window.previousGallery.map(row=>({...row,timeline_only:true})),
+    revision:window.last.revision+1}));
+  assert.equal(await el(".ct-source").count(),0);
+  assert.ok(await el(".ct-none").isVisible());
+  assert.equal(await count(),beforeRefresh.length);
+  await page.evaluate(() => window.echo({gallery:[...window.last.gallery,{...window.previousGallery[0],id:"appended"}],
+    revision:window.last.revision+1}));
+  assert.equal(await el(".ct-source").count(),1);
+  assert.equal(await el(".ct-none").count(),0);
+  await page.evaluate(() => window.echo({gallery:window.previousGallery,revision:window.last.revision+1}));
   // A blank timeline is an action only after a source is available.
   await page.evaluate(() => {
     window.savedSources=window.last.gallery;
@@ -461,7 +520,8 @@ try {
   await el(".ct-delete").click();
   assert.ok(await el("button.ct-drop").isEnabled());
   await el("[data-cut-load]").click();
-  assert.deepEqual(await page.evaluate(() => window.commands.map(c=>[c.action,c.gallery])), [["browse_video",true]]);
+  assert.deepEqual(await page.evaluate(() => window.commands.map(c=>[c.action,c.gallery===true])),
+    [["refresh_cut_gallery",false],["browse_video",true]]);
   await page.evaluate(() => window.ctrl.cleanup());
   assert.equal(await el("#holder").innerHTML(), "");
   assert.deepEqual(clipped, [], "The status and timeline must fit every supported size");
@@ -469,7 +529,8 @@ try {
   console.log(JSON.stringify({result:"PASS", library, fullGallery:7, pixelScroll:true, overlayScrub:true,
     wheelPixels:partial.offset-1, dragPixels:released.offset, previewShare:layout.previewShare,
     emptyPanels:3, resizeCases:sizes.length, zoom:0.72, ripple:true, undo:true, audio:true,
-    duplicateClips:true, playbackBoundary:true, split:true, grade:true, lock:true, cleanup:true, startup}));
+    duplicateClips:true, playbackBoundary:true, split:true, grade:true, lock:true, cleanup:true,
+    refreshGallery:true, retainedPlayhead:true, unavailableSource:true, startup}));
 } finally {
   await browser.close();
 }
