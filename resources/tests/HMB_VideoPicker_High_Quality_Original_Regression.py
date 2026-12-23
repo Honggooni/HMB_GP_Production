@@ -367,6 +367,31 @@ with tempfile.TemporaryDirectory(prefix="HMB_HQ_Original_Cache_") as cache_dir:
     assert not picker._original_preview_cache_is_valid(scene_path, neutral, video_path, sidecar_path)
     for operation in ("render_original_preview", "run_video", "render_snapshot"):
         assert picker._operation_input_digest(operation, scene_path, colored) != picker._operation_input_digest(operation, scene_path, neutral)
+    nested = copy.deepcopy(colored)
+    nested["slot_assignments"][0]["bindings"].extend([
+        {"full_dag_path": "|FX|Grid", "color": "Floor Grid"},
+        {"full_dag_path": "|FX|Grid|Tip", "color": "Green"},
+        {"full_dag_path": "|FX|Disabled", "color": "Sky Grid", "enabled": False},
+        {"full_dag_path": "|FX2|Grid", "color": "Floor Grid"},
+    ])
+    restored = picker._parse_state(json.loads(json.dumps(nested)))
+    nested_colors = picker._original_color_fields(restored)
+    parent, tip = nested_colors["original_color_bindings"]
+    assert parent["excluded_pattern_paths"] == ["|FX|Grid"]
+    assert tip["color"] == "Green" and "excluded_pattern_paths" not in tip
+    assert nested_colors == picker._original_color_fields(dict(nested, mask_enabled=True))
+    without_grid = copy.deepcopy(nested)
+    without_grid["slot_assignments"][0]["bindings"][3]["enabled"] = False
+    for extension in (".mb", ".blend"):
+        def preview_digest(source):
+            return picker._operation_input_digest("render_original_preview", scene_path.with_suffix(extension), source)
+        assert preview_digest(nested) != preview_digest(without_grid)
+        assert preview_digest(nested) == preview_digest(restored)
+        assert preview_digest(dict(nested, original_use_mask_colors=False)) == preview_digest(neutral)
+    sidecar_path.write_text(json.dumps({**current_sidecar, **nested_colors}), encoding="utf-8")
+    assert picker._original_preview_cache_is_valid(scene_path, restored, video_path, sidecar_path)
+    assert not picker._original_preview_cache_is_valid(scene_path, without_grid, video_path, sidecar_path)
+    sidecar_path.write_text(json.dumps({**current_sidecar, **colors}), encoding="utf-8")
     colored["slot_assignments"][0]["bindings"][0]["color"] = "Green"
     assert not picker._original_preview_cache_is_valid(scene_path, colored, video_path, sidecar_path)
     sidecar_path.write_text(json.dumps(current_sidecar), encoding="utf-8")

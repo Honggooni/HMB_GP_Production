@@ -45,7 +45,7 @@ FULL_SMOOTH_VIEWPORT_QUALITY_PROFILE = "hmb_full_smooth_geometry_v2"
 SMOOTH_PREVIEW_GEOMETRY_BUDGET_FACES = 30_000_000
 SMOOTH_PREVIEW_GEOMETRY_BUDGET_POLICY = "hmb_smooth_preview_geometry_budget_v1"
 ORIGINAL_VIEWPORT_QUALITY_PROFILE = FULL_SMOOTH_VIEWPORT_QUALITY_PROFILE
-ORIGINAL_CONTACT_SHADOW_PROFILE = "maya-original-ground-mesh-contact-v2"
+ORIGINAL_CONTACT_SHADOW_PROFILE = "maya-original-ground-mesh-contact-v3"
 _CONTACT_REACH = 0.05
 ORIGINAL_MATERIAL_OVERRIDE_PROFILE = (
     "maya-midgray-solid-studio-v11-native-set"
@@ -1389,6 +1389,8 @@ def _read_job_bindings(job, exact_surfaces=False):
                 if len(candidates) != 1 or cmds.nodeType(candidates[0]) not in ("transform", "joint", "mesh", "nurbsSurface"):
                     raise RuntimeError("Original color needs one unambiguous Maya target: " + resolve_name)
                 root = candidates[0]
+                if resolve_name.startswith("|") and root != resolve_name:
+                    raise RuntimeError("Original color target path changed: " + resolve_name)
             else:
                 root = _resolve_group_root(resolve_name)
         except Exception as exc:
@@ -1424,7 +1426,9 @@ def _read_job_bindings(job, exact_surfaces=False):
         if not asset_id:
             errors.append("Asset ID could not be derived from Group Name: {0}".format(group_name))
             continue
-        if asset_id in seen_assets:
+        # Original uses the resolved full DAG path (and checks the saved
+        # UUID above). Only Mask publishes the leaf as a unique asset ID.
+        if not exact_surfaces and asset_id in seen_assets:
             errors.append("Duplicate Asset ID: {0}".format(asset_id))
             continue
         if root in seen_roots:
@@ -1446,6 +1450,14 @@ def _read_job_bindings(job, exact_surfaces=False):
             "subject_root": root,
             "picker_order": int(raw.get("picker_order") or index),
         })
+        if exact_surfaces and raw.get("excluded_pattern_paths"):
+            excluded = raw["excluded_pattern_paths"]
+            if not isinstance(excluded, list) or not all(
+                isinstance(path, str) and path.startswith(root + "|") for path in excluded
+            ):
+                errors.append("Invalid Original pattern subtree: " + root)
+                continue
+            records[-1]["excluded_pattern_paths"] = excluded
     if errors:
         raise RuntimeError(" | ".join(errors))
     records.sort(key=lambda item: (_dag_depth(item.get("subject_root")), item.get("subject_root"), item.get("asset_id")))
@@ -4876,6 +4888,7 @@ class _OriginalLambertOverrideController(object):
         self.created_nodes = []
         self.membership_snapshot = {}
         self.split_memberships = []
+        self.translucent_color_splits = set()
         self.eye_connection_snapshot = {}
         self.eye_fallback_groups = {}
         self.eye_fallback_expected_connections = {}
@@ -5859,9 +5872,13 @@ class _OriginalLambertOverrideController(object):
             matches = [shape for shape in self.scope_shapes if shape == root or shape.startswith(root + "|")]
             if not matches:
                 raise RuntimeError("Original color target has no matching renderable surface: " + root)
+            excluded = binding.get("excluded_pattern_paths", ())
             for shape in matches:
-                if shape not in self.material_pass_shapes_snapshot:
-                    targets[shape] = color
+                if shape in self.material_pass_shapes_snapshot:
+                    continue
+                if any(shape == path or shape.startswith(path + "|") for path in excluded):
+                    continue
+                targets[shape] = color
 
         # Resolve the actual body SGs *after* an eye/body split. A single SG
         # may span assets or several exact face ranges under one transform.
@@ -5901,6 +5918,10 @@ class _OriginalLambertOverrideController(object):
                     _original_connect(shaders[key] + ".outColor", group + ".surfaceShader")
                     continue
                 split = self._create_split_group(shaders[key])
+                if alpha:
+                    # Temporary SGs are excluded from contacts just like their
+                    # source, without counting a second authored alpha map.
+                    self.translucent_color_splits.add(split)
                 # Register before forceElement, which can partially succeed.
                 # Restore these splits before the earlier authored Set split.
                 self.split_memberships.append((group, selected))
@@ -6181,11 +6202,30 @@ def _original_footprints(points, up, width):
         yield sample, center, radii
 
 
-def _original_contact_patch(hit, sample, center, radii, width, up, vertices, alpha, triangles):
+def _original_support_hits(candidates, sample, width, up):
+    """Rank actual intersections by sole distance, reusing each sampled ray."""
+    hits = []
+    for hit in candidates:
+        support = hit(sample, width * _CONTACT_REACH)
+        if support is None:
+            continue
+        distance = abs(sample[up] - support[up])
+        if distance == 0.0:
+            # Nothing can beat exact contact. Probe more surfaces only if
+            # this one has a hole at the center or no usable footprint.
+            yield hit, support
+        else:
+            hits.append((distance, hit, support))
+    for _, hit, support in sorted(hits, key=lambda item: item[0]):
+        yield hit, support
+
+
+def _original_contact_patch(hit, sample, center, radii, width, up, vertices, alpha, triangles, support=None):
     """Project a feathered footprint onto the same mesh, clipping at ledges."""
     u, v = (up + 1) % 3, (up + 2) % 3
     tolerance = width * _CONTACT_REACH
-    support = hit(sample, tolerance)
+    if support is None:
+        support = hit(sample, tolerance)
     if support is None:
         return False
     gap = sample[up] - support[up]
@@ -6251,6 +6291,7 @@ class _OriginalContactShadows(object):
         self.report = {"frames": 0, "frames_with_contact": 0, "footprints": 0}
         translucent = set(materials.report.get("static_transmission", {}))
         translucent.update(materials.report.get("spatial_transmission", {}))
+        translucent.update(materials.translucent_color_splits)
         for shape in materials.scope_shapes:
             if cmds.nodeType(shape) != "mesh":
                 continue
@@ -6322,8 +6363,9 @@ class _OriginalContactShadows(object):
                 continue
             points = mesh.getPoints(self.om.MSpace.kWorld)
             for sample, center, radii in _original_footprints(points, up, width):
-                for hit in candidates:
-                    if _original_contact_patch(hit, sample, center, radii, width, up, vertices, alpha, triangles):
+                for hit, support in _original_support_hits(candidates, sample, width, up):
+                    if _original_contact_patch(hit, sample, center, radii, width, up,
+                                               vertices, alpha, triangles, support=support):
                         self.report["footprints"] += 1
                         break
         if not triangles:

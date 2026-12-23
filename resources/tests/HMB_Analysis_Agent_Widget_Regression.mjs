@@ -373,6 +373,26 @@ async function assertExplicitSend(page) {
     const previous = (await commands()).length;
     await update({...state, role, slot, status:"", error:"", shot_edit_locks:[], available_roles:["before","after"]});
     assert.ok(await send.isEnabled());
+    const status = page.locator(".ha-status");
+    const flagged = state.shots.map((row, i) => ({...row, needs_resend:i === 0}));
+    await update({shots:flagged, slot:{...slot, needs_resend:true, analysis_pending:true, result:{}}});
+    assert.ok(await send.isDisabled());
+    assert.match(await status.textContent(), /다시 분석/);
+    assert.match(await page.locator("[data-shot=shot-1]").textContent(), /재전송 필요/);
+    assert.doesNotMatch(await page.locator("[data-shot=shot-2]").textContent(), /재전송 필요/);
+    await update({slot:{...slot, needs_resend:true}});
+    assert.ok(await send.isEnabled());
+    assert.match(await status.textContent(), prompt ? /Prompt에 다시/ : /Agent에 다시/);
+    if (prompt) {
+      for (const message of ["Prompt에 일부 항목만 반영됐습니다.", "이 버전은 Prompt 수신 확인을 지원하지 않습니다."]) {
+        await update({slot:{...slot, prompt_feedback:message}, shots:state.shots});
+        assert.equal(await status.textContent(), message);
+        assert.equal(await status.getAttribute("data-error"), "true");
+        assert.ok(await send.isEnabled());
+      }
+    }
+    await update({slot, shots:state.shots});
+    assert.equal((await commands()).length, previous);
     if (!prompt) assert.equal(await page.locator(".ha-overview,.ha-field-tabs").count(), 0);
     assert.equal(await send.textContent(), prompt ? "Fromft 보내기" : "Agent 보내기");
     assert.equal(await page.locator("[data-action=analyze]").textContent(), prompt ? "Prompt 재분석" : "Agent 재분석");

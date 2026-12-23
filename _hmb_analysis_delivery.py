@@ -131,7 +131,7 @@ def _analysis_role(node: Any) -> str | None:
 def _delivered_slot(slot, role):
     """Project the last explicit send for this role, never the editable preview."""
     sent = (slot or {}).get("delivered") or {}
-    if not sent or sent.get("role") != role:
+    if not sent or sent.get("role") != role or role in slot.get("needs_resend", ()):
         return {}
     return {**slot, **sent, "delivered": {}}
 
@@ -158,6 +158,13 @@ def analysis_render_input_preview(prompt_owner: Any, *, channel_uuid: str, shot_
         with node._lock:
             slot = node._slots.get(key)
             if not slot:
+                continue
+            if role in slot.get("needs_resend", ()):
+                # Keep the changed input visible to stage invalidation, without
+                # projecting either the retired delivery or the unreviewed text.
+                result[role] = {"needs_resend": True, "analysis_pending": slot["analysis_pending"],
+                                "kind": slot["kind"], "source_id": slot["source_id"],
+                                "results_only": slot["results_only"]}
                 continue
             delivered = _delivered_slot(slot, role)
             if not delivered:
@@ -195,7 +202,7 @@ def active_analysis_routes(prompt_owner, channel, shot):
             continue
         with node._lock:
             slot = node._slots.get(key) or {}
-            if (_delivered_slot(slot, role) or
+            if (role in slot.get("needs_resend", ()) or _delivered_slot(slot, role) or
                     (role == "after" and (slot.get("results_only") or slot.get("origin") == "direct"))):
                 routes[role] = node
     return routes

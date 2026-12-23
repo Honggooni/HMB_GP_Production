@@ -371,6 +371,40 @@ try {
   await trim(".ct-in", -5);
   await trim(".ct-out", 5);
   assert.deepEqual(await timeline(), initial);
+  // A single gesture owns its edge across fine/coarse changes, clamps and cancellation.
+  const edgeBox=await el(".ct-out").nth(1).boundingBox();
+  const ex=Math.round(edgeBox.x+edgeBox.width/2),ey=Math.round(edgeBox.y+edgeBox.height/2);
+  const edgeFrame=async()=>Number((await el(".ct-position").textContent()).match(/F(\d+)$/)[1]);
+  await page.mouse.move(ex,ey);
+  await page.mouse.down();
+  await page.mouse.move(ex-5,ey);
+  const coarse=await edgeFrame();
+  assert.ok(coarse<initial[1].e);
+  await page.keyboard.down("Shift");
+  await page.mouse.move(ex-5,ey+1);
+  assert.equal(await edgeFrame(),coarse,"Changing sensitivity must not move the edit");
+  await page.mouse.move(ex-9,ey);
+  assert.equal(await edgeFrame(),coarse-1);
+  await page.keyboard.up("Shift");
+  await page.mouse.up();
+  assert.equal((await timeline())[1].e,coarse-1,"Pointer release retains the displayed frame");
+  await el(".ct-out").nth(1).focus();
+  await undo();
+  assert.deepEqual(await timeline(),initial,"One undo for the entire gesture");
+  await page.mouse.move(ex,ey);
+  await page.mouse.down();
+  await page.mouse.move(ex-35,ey);
+  assert.equal(await edgeFrame(),initial[1].b);
+  await page.mouse.move(ex-32,ey);
+  assert.ok(await edgeFrame()>initial[1].b,"Direction reversal responds immediately at a clamp");
+  await page.keyboard.press("Escape");
+  await page.mouse.up();
+  assert.deepEqual(await timeline(),initial,"Cancel must not persist a tentative duration");
+  await page.mouse.move(ex,ey);
+  await page.mouse.down();
+  await page.mouse.move(ex-1,ey);
+  await page.mouse.up();
+  assert.deepEqual(await timeline(),initial,"A slightly moving click only selects the handle");
   // Observe the decoded video uploaded to the large monitor, not just the HUD.
   await page.evaluate(()=>{
     const canvas=document.querySelector('canvas[aria-label="편집 영상"]');

@@ -200,6 +200,53 @@ class SavedTaskRefreshTests(unittest.TestCase):
         self.assertEqual(node._generation_recovery_state()['stage'], 'remote_succeeded')
         self.assertEqual(node.bridge.posts, [])
 
+    def test_only_late_host_callbacks_preserve_live_preview_and_allow_cold_restore(self):
+        callbacks = ('_hmb_restore_current_ui', '_hmb_post_registration_shot_discovery',
+                     '_hmb_post_hydration_state_restore', 'after_deserialize', 'after_load', 'on_loaded')
+        phases = ('preparing', 'submitting', 'queued', 'running', 'retrieving', 'downloading', 'verifying')
+        checkpoint = t._seedance_recovery_value(dict(task_id=JOB, task_identity='broker_task',
+            stage='accepted', status='queued', model_id=t.SEEDANCE_2_6_MODEL_ID))
+        for callback in callbacks:
+            node = fixture.Node(shot=False)
+            node.parameter_values['model_id'] = t.MODEL_NAME_SEEDANCE_2_6
+            node.parameter_values[t.SEEDANCE_RECOVERY_PARAMETER] = deepcopy(checkpoint)
+            with ExitStack() as stack:
+                for name in ('_reconcile_shared_shot_routing', '_restore_seedance_shot_route',
+                             '_restore_local_video_gallery', '_schedule_saved_loader_previews',
+                             '_hmb_refresh_prompt_sound_audio', '_resume_local_kling_reports'):
+                    stack.enter_context(mock.patch.object(node, name))
+                node._generation_run_active.set()
+                for phase in phases:
+                    with self.subTest(callback=callback, phase=phase):
+                        node._hmb_generation_recovery_restore_fingerprint = None
+                        t.HMBSeedanceGeneration._begin_generation_preview(node)
+                        node._publish_generation_preview(phase, generation_id=JOB)
+                        node.parameter_output_values['generation_status'] = phase
+                        state = deepcopy(node._hmb_generation_preview_state)
+                        started = node._hmb_generation_started_monotonic
+                        activity = deepcopy(node._hmb_video_gallery.activity)
+                        self.assertTrue(started and activity.get('live'), activity)
+                        self.assertEqual(activity['phase'], phase)
+                        getattr(node, callback)()
+                        self.assertEqual(node._hmb_generation_preview_state, state)
+                        self.assertEqual(node._hmb_generation_started_monotonic, started)
+                        self.assertEqual(node._hmb_video_gallery.activity, activity)
+                        self.assertEqual(node.parameter_output_values['generation_status'], phase)
+                        self.assertTrue(node._generation_run_active.is_set())
+                node._generation_run_active.clear()
+                for flag in ('_generation_refresh_running', '_hmb_draft_finalize_pending'):
+                    with self.subTest(callback=callback, flag=flag), mock.patch.object(node, flag, True):
+                        node._hmb_generation_recovery_restore_fingerprint = None
+                        getattr(node, callback)()
+                        self.assertEqual(node._hmb_generation_preview_state, state)
+                with self.subTest(callback=callback, idle=True):
+                    node._hmb_generation_recovery_restore_fingerprint = None
+                    getattr(node, callback)()
+                    preview = node._hmb_generation_preview_state
+                    self.assertEqual((preview['job_id'], preview['action']), (JOB, 'refresh_existing'))
+                    self.assertTrue(node._hmb_video_gallery.activity.get('saved_wait'))
+                    self.assertFalse(node.bridge.posts)
+
     def test_legacy_team_share_failure_reopens_and_retries_one_existing_result(self):
         detail = (f"FAILURE: [WinError 59] Network error: 'fixture/.hmb-kling-media-test'\n"
                   f"Existing task ID: {JOB}.")

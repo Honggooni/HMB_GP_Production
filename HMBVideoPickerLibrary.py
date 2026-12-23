@@ -146,7 +146,7 @@ PROXY_H264_LEVEL = "4.2"
 FULL_SMOOTH_VIEWPORT_QUALITY_PROFILE = "hmb_full_smooth_geometry_v2"
 ORIGINAL_VIEWPORT_QUALITY_PROFILE = FULL_SMOOTH_VIEWPORT_QUALITY_PROFILE
 ORIGINAL_MATERIAL_OVERRIDE_PROFILE = "maya-midgray-solid-studio-v11-native-set"
-ORIGINAL_CONTACT_SHADOW_PROFILE = "maya-original-ground-mesh-contact-v2"
+ORIGINAL_CONTACT_SHADOW_PROFILE = "maya-original-ground-mesh-contact-v3"
 _LEGACY_ORIGINAL_MATERIAL_OVERRIDE_PROFILE = "maya-midgray-solid-studio-v10-set-viewport"
 ORIGINAL_EYE_FALLBACK_POLICY = (
     "maya_default_shader_for_unavailable_eye_dependencies_v1"
@@ -13656,10 +13656,26 @@ def _original_color_fields(state: Dict[str, Any]) -> Dict[str, Any]:
         for group in ("character", "background") for row in MARKER_CATALOG[group]
         if row.get("kind") == "solid"
     }
-    picks = [row for row in _slot_assignment_bindings(state, slot) if row["color"] in solids]
+    rows = _slot_assignment_bindings(state, slot)
+    picks = [row for row in rows if row["color"] in solids]
     bindings = HMBVideoPickerLibrary._validated_job_bindings(picks, slot)
     if not bindings:
         return {}
+    # A pattern keeps Original's normal shading at that branch. Include only
+    # its exact subtree in the solid binding used by both jobs and caches.
+    patterns = {
+        row["name"] for group in ("character", "background") for row in MARKER_CATALOG[group]
+        if row.get("kind") == "pattern"
+    }
+    pattern_paths = sorted({
+        row["full_dag_path"] or row["group_name"] for row in rows
+        if row["enabled"] and row["color"] in patterns
+    })
+    for binding in bindings:
+        root = binding["full_dag_path"] or binding["group_name"]
+        excluded = [path for path in pattern_paths if path.startswith(root + "|")]
+        if excluded:
+            binding["excluded_pattern_paths"] = excluded
     return {
         "original_color_bindings": bindings,
         "original_palette_sha256": _sha256_canonical({b["color"]: solids[b["color"]] for b in bindings}),

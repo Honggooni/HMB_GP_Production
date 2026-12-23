@@ -26,6 +26,8 @@ from urllib.parse import urlsplit
 
 
 TESTS = Path(__file__).resolve().parent
+# The optional server checkout sits beside the HMB repository.
+SERVER_APP = TESTS.parents[2] / "API SERVER" / "app.py"
 spec = importlib.util.spec_from_file_location(
     "capability_routing_shot_fixture", TESTS / "HMB_Seedance_Draft_Shot_Regression.py")
 assert spec and spec.loader
@@ -516,7 +518,7 @@ class CapabilityRoutingTests(unittest.TestCase):
         self.assertEqual(draft["models"][t.SEEDANCE_2_5_MODEL_ID]["draft_output_formats"], ["mp4", "mov"])
         # Portable CI always runs the frozen contract above. When the local
         # server source exists, extract only its pure function (never import it).
-        local_server = Path("C:/API SERVER/app.py")
+        local_server = SERVER_APP
         if local_server.is_file():
             actual = function_node(local_server.read_text(encoding="utf-8-sig"))
             actual_hash = function_hash(actual)

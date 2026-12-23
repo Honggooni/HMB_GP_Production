@@ -2488,7 +2488,7 @@ function hmbMountCutEditor(root, options) {
   function sampleNext() {
     if (disposed || sampleDone) return;
     for (const [key,job] of pending) {
-      if (!job.outputs.some(o => root.contains(o.image))) {pending.delete(key); continue;}
+      if (!job.outputs.some(o => root.contains(o.image) && o.image.dataset.frame===key)) {pending.delete(key); continue;}
       const s = job.s;
       if (sampleKey !== s.url) {release(sampler); sampler = createVideo(); sampleKey = s.url; }
       const v = sampler;
@@ -2613,7 +2613,7 @@ function hmbMountCutEditor(root, options) {
   }
   let video = null, spare = null, playing = false, playToken=0, renderer = null, cubeKey = "";
   let animation=0, pendingCube=null, drawId=0, lost=false, elapsed=[], totalSeconds=0;
-  let spareFrame=0, afterFirstPaint=null, videoTick=null;
+  let spareFrame=0, afterFirstPaint=null, videoTick=null, trimSeek=null;
   const view = () => options.getView?.() || {mode:"compare",wipe:.5};
   const isBoundary = () => view().mode==="boundary" && !audition && clips.length>1;
   const syncPlayback = () => options.showPlayback?.(!!preview()?.url && !isBoundary() && !video?.error,playing);
@@ -2710,7 +2710,7 @@ function hmbMountCutEditor(root, options) {
     if (boundary.hidden !== !edge) boundary.hidden = !edge;
     if (edge) {stop();cancelCube();drawBoundary();return;}
     if (boundaryKey) clearBoundary();
-    if(lost || !video || video.readyState<2 || video.seeking) return;
+    if(lost || !video || video.readyState<2 || video.seeking || trimSeek!==null) return;
     if (playing && !audition) {
       const range=review ? review.ranges[review.part] : current();
       const n=Math.floor(mediaTime*preview().fps+.0001)+1;
@@ -2797,7 +2797,17 @@ function hmbMountCutEditor(root, options) {
       const target=seekSeconds(s,v===video?displayedFrame():f);
       if (Math.abs(v.currentTime-target)>.0001) v.currentTime=target;
     };
-    v.onloadeddata=v.onseeked=()=>{if(v===video)draw();};
+    v.onloadeddata=v.onseeked=()=>{
+      if (v!==video || v.seeking) return;
+      // Finish the current decode before seeking to the newest drag position.
+      // Never paint a superseded frame or restart the decoder for each pointer event.
+      const target=trimSeek;
+      trimSeek=null;
+      if (target!==null && Math.abs(v.currentTime-target)>.0001) {
+        v.currentTime=target;return;
+      }
+      draw();
+    };
     v.onerror=()=>{if(v===video&&!disposed){stop();disableTransport(play,true);showMessage("원본 영상이나 미리보기 경로를 확인하세요.");}};
     v.onended=()=>{if(v===video&&playing&&v.ended)advance();};
     v.src=s.url;
@@ -2805,6 +2815,7 @@ function hmbMountCutEditor(root, options) {
   }
   function previewFrame(handoff=false) {
     const s=preview();
+    trimSeek=null;
     const active=Boolean(s);
     root.toggleAttribute("data-cut-preview-active",active);
     screen.hidden=controls.hidden=!active;
@@ -2823,7 +2834,8 @@ function hmbMountCutEditor(root, options) {
       else video=prepareVideo(s,displayedFrame());
       release(old);
     }
-    if(video.readyState>=1 && Math.abs(video.currentTime-target)>.0001) video.currentTime=target;
+    if(trimSide && !review && video.seeking) trimSeek=target;
+    else if(video.readyState>=1 && Math.abs(video.currentTime-target)>.0001) video.currentTime=target;
     syncPlayback();
     draw();
   }
@@ -2969,7 +2981,8 @@ function hmbMountCutEditor(root, options) {
   },{passive:false});
   function reveal(parent,item){
     if(!item)return;
-    const x=(item.getBoundingClientRect().left-parent.getBoundingClientRect().left)*parent.offsetWidth/Math.max(1,parent.getBoundingClientRect().width)+parent.scrollLeft;
+    const bounds=parent.getBoundingClientRect();
+    const x=(item.getBoundingClientRect().left-bounds.left)*parent.offsetWidth/Math.max(1,bounds.width)+parent.scrollLeft;
     if(x<parent.scrollLeft)parent.scrollLeft=x;
     else if(x+item.offsetWidth>parent.scrollLeft+parent.clientWidth)parent.scrollLeft=x+item.offsetWidth-parent.clientWidth;
   }
@@ -3195,11 +3208,12 @@ function hmbMountCutEditor(root, options) {
     timeUI();
     display(`${left?"시작":"끝"} F${frame} · ← → 1f · Shift 5f · Space 구간 반복`);
   }
-  function updateTrim(slot,c) {
+  function updateTrim(slot,c,dragging=false) {
     sizeClip(slot,c);
     slot.querySelector(".ct-caption small").textContent=`${length(c)}f`;
-    wave(slot.querySelector(".ct-wave"),c);
-    summary();previewFrame();
+    summary();
+    if (dragging) timeUI();
+    else {wave(slot.querySelector(".ct-wave"),c);previewFrame();}
     const delta=c[trimSide]-trimOrigin;
     display(`${trimSide==="b"?"시작":"끝"} ${delta>0?"+":""}${delta}f · F${c.b} – F${c.e} · ${length(c)}f`);
   }
@@ -3211,7 +3225,7 @@ function hmbMountCutEditor(root, options) {
     for(const left of [true,false])setTitle(slot.querySelector(left?".ct-in":".ct-out"),edgeTitle(c,left));
     const frames=[c.b,Math.round((c.b+c.e)/2),c.e];
     slot.querySelectorAll(".ct-film canvas").forEach((image,i)=>{
-      if(image.dataset.frame!==JSON.stringify([s.id,frames[i]]))poster(image,s,frames[i],c.g);
+      if(image.dataset.frame!==JSON.stringify([s.id,frames[i],s.url]))poster(image,s,frames[i],c.g);
     });
     editTime=-Infinity;
     const timeline=getTimeline();
@@ -3253,17 +3267,39 @@ function hmbMountCutEditor(root, options) {
       const previous={picked,audition,auditionFrame};
       selectEdge(i,left);h.focus({preventScroll:true});h.setPointerCapture(e.pointerId);rail.append(guide);
       const rect=rail.getBoundingClientRect();
-      const adjust=p=>{
-        const unit=p.shiftKey?5:stepWidth;
-        const old=frame;
-        trim(c,left,start+Math.round((p.clientX-e.clientX)/(unit*scale)));
-        guide.style.left=`${rail.scrollLeft+clamp((e.clientX-rect.left)/scale+(frame-start)*unit,0,rail.clientWidth-3)}px`;
-        guide.hidden=!left&&!p.shiftKey;
-        if(old!==frame)updateTrim(slot,c);
+      const origin=(e.clientX-rect.left)/scale+rail.scrollLeft;
+      let lastX=e.clientX, pos=start, dragged=false, pending=0;
+      guide.hidden=true;
+      const paintEdge=()=>{
+        pending=0;
+        wave(slot.querySelector(".ct-wave"),c);
+        previewFrame();
       };
-      adjust(e);
+      const adjust=p=>{
+        // Integrate movement in the current sensitivity only. Saturate at the
+        // source bounds so reversing direction never has a dead zone.
+        if(!dragged && Math.abs(p.clientX-e.clientX)<2)return;
+        if(p.clientX===lastX)return;
+        dragged=true;
+        const old=frame;
+        pos=clamp(pos+(p.clientX-lastX)/((p.shiftKey?5:stepWidth)*scale),
+                  left?1:c.b,left?c.e:s.frames);
+        lastX=p.clientX;
+        trim(c,left,Math.round(pos));
+        if(old===frame)return;
+        updateTrim(slot,c,true);
+        if(!pending)pending=win.requestAnimationFrame(paintEdge);
+        // The rippled start stays on the previous cut. Track its source delta
+        // with the guide while the following cuts move with the new duration.
+        guide.style.left=`${clamp(origin+(frame-start)*stepWidth,rail.scrollLeft,rail.scrollLeft+rail.clientWidth-3)}px`;
+        guide.hidden=!left || frame===start;
+      };
       return {adjust,finish(cancel,p){
         if(!cancel)adjust(p);
+        if(pending){
+          win.cancelAnimationFrame(pending);
+          if(!cancel)paintEdge();
+        }
         guide.remove();
         if(cancel) {
           setTrimSide("");
@@ -3411,6 +3447,7 @@ function hmbMountCutEditor(root, options) {
     e.preventDefault();e.stopPropagation();
   });
   function resetMedia(){
+    trimSeek=null;
     stop();cancelCube();waveAbort?.abort();waveAbort=null;sampleDone?.();
     release(sampler);release(video);release(spare);video=spare=sampler=null;
     sampleKey="";clearBoundary();posters.clear();pending.clear();

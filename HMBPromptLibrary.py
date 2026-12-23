@@ -13899,17 +13899,21 @@ class HMBPromptLibrary(DataNode):
             _diagnostic_exception("Analysis Shot catalog refresh failed", exc)
 
     def _hmb_analysis_fields_sha256(self, channel, shot):
+        return HMBPromptLibrary._hmb_analysis_field_receipt(self, channel, shot)[0]
+
+    def _hmb_analysis_field_receipt(self, channel, shot):
+        """Return the Shot digest and intact generated suffixes, excluding authored text."""
         # The authoring field is committed before the display page is repainted.
         # Decode it at most once per retained value and only inspect the requested Shot.
         raw = _get_parameter_raw(self, WIDGET_PARAMETER_NAME)
         cached = getattr(self, "_hmb_analysis_field_cache", None)
         if not isinstance(raw, str):
-            return ""
+            return "", frozenset()
         if cached is None or raw != cached[0]:
             cached = self._hmb_analysis_field_cache = (raw, _parse_state(raw) or {}, {})
-        _, state, digests = cached
+        _, state, receipts = cached
         key = f"{channel}/{shot}"
-        if key not in digests:
+        if key not in receipts:
             if _prompt_document_key(state.get("shot")) == key:
                 document = state
             else:
@@ -13918,8 +13922,8 @@ class HMBPromptLibrary(DataNode):
             text = document.get("text") or {}
             accepted = {name: value for name, value in generated.items()
                         if text.get(name) == value or str(text.get(name, "")).endswith("\n\n" + value)}
-            digests[key] = _canonical_sha256(accepted) if document else ""
-        return digests[key]
+            receipts[key] = (_canonical_sha256(accepted) if document else "", frozenset(accepted.items()))
+        return receipts[key]
 
     @hmb_binding_mutation
     def _hmb_apply_analysis_fields(

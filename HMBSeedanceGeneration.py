@@ -9257,6 +9257,14 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             "changed": 0,
         }
 
+    def _restore_idle_generation_preview(self) -> None:
+        # Only runs directly on this node, without a mounted Shot worker.
+        # Late host callbacks can replay an older durable checkpoint. Keep the
+        # live clock and phase until the operation releases them. Explicit
+        # same-task recovery and duplicate-submit checks still restore directly.
+        if not self._render_edit_operation_active():
+            self._restore_generation_recovery_preview()
+
     def _hmb_post_registration_shot_discovery(self) -> None:
         """Adopt an already-hydrated Shot/Agent chain after node registration.
 
@@ -9271,7 +9279,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         try:
             self._reconcile_shared_shot_routing()
         finally:
-            self._restore_generation_recovery_preview()
+            self._restore_idle_generation_preview()
 
     def _hmb_restore_current_ui(self) -> None:
         """Restore current controls after the SDK's last serialized group edit."""
@@ -9293,7 +9301,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         if saved["task_id"] and not saved.get("model_id") and retired in RETIRED_SEEDANCE_MODEL_VALUES:
             self.parameter_values[SEEDANCE_RECOVERY_PARAMETER] = {**saved, "model_id": retired}
         self._restore_local_video_gallery()
-        self._restore_generation_recovery_preview()
+        self._restore_idle_generation_preview()
         self._hmb_refresh_prompt_sound_audio()
         self._schedule_saved_loader_previews()
 
@@ -11001,7 +11009,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         result = parent(*args, **kwargs) if callable(parent) else None
         self._restore_seedance_shot_route()
         self._restore_local_video_gallery()
-        self._restore_generation_recovery_preview()
+        self._restore_idle_generation_preview()
         self._resume_local_kling_reports()
         return result
 
@@ -11009,7 +11017,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         parent = getattr(super(), "after_load", None)
         result = parent(*args, **kwargs) if callable(parent) else None
         self._restore_seedance_shot_route()
-        self._restore_generation_recovery_preview()
+        self._restore_idle_generation_preview()
         self._restore_local_video_gallery()
         self._resume_local_kling_reports()
         return result
@@ -11018,7 +11026,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         parent = getattr(super(), "on_loaded", None)
         result = parent(*args, **kwargs) if callable(parent) else None
         self._restore_seedance_shot_route()
-        self._restore_generation_recovery_preview()
+        self._restore_idle_generation_preview()
         self._restore_local_video_gallery()
         self._resume_local_kling_reports()
         return result

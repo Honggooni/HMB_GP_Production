@@ -58,15 +58,19 @@ async def exercise(engine, phase: str, out: Path) -> None:
 
     def source(shot_uuid: str) -> dict:
         path = out / f"{shot_uuid}.png"
-        return {"kind": "image", "source_id": shot_uuid, "name": path.name, "path": str(path)}
+        replacement = path.with_suffix(".replacement.png")
+        if replacement.is_file():
+            path = replacement
+        return {"kind": "image", "source_id": path.stem, "name": path.name, "path": str(path)}
 
     def fixture_sources(self, *, channel_uuid: str, shot_uuid: str) -> list[dict]:
         assert channel_uuid == CHANNEL and shot_uuid in {row["shot_uuid"] for row in SHOTS}
         return [{key: value for key, value in source(shot_uuid).items() if key != "path"}]
 
     def fixture_reference(self, *, channel_uuid: str, shot_uuid: str, kind: str, source_id: str) -> dict:
-        rows = fixture_sources(self, channel_uuid=channel_uuid, shot_uuid=shot_uuid)
-        return source(shot_uuid) if rows[0]["kind"] == kind and source_id == shot_uuid else {}
+        fixture_sources(self, channel_uuid=channel_uuid, shot_uuid=shot_uuid)
+        row = dict(source(shot_uuid), selector=shot_uuid)
+        return prompt_module.HMBPromptLibrary._hmb_find_analysis_reference([row], kind, source_id)
 
     def fixture_originals(self, *, channel_uuid: str, shot_uuid: str) -> list[dict]:
         assert channel_uuid == CHANNEL and shot_uuid in {row["shot_uuid"] for row in SHOTS}
@@ -310,6 +314,19 @@ async def exercise(engine, phase: str, out: Path) -> None:
             assert prompt_document(prompt, dormant_shot)["text"] == dormant_original
             assert len(calls) == len(set(calls)) == 5
             host.record("both_analysis_routes_require_send_and_preserve_unsent_previews")
+            # Save both roles between reanalysis of one replaced Picker item and explicit resend.
+            command(node, "select_shot", upstream_shot)
+            await analyze_preview(node, upstream_shot)
+            send_preview(node, upstream_shot)
+            replacement = out / f"{upstream_shot}.replacement.png"
+            Image.new("RGB", (16, 12), color=(72, 99, 101)).save(replacement)
+            for analyzer, selected in ((before, dormant_shot), (node, SHOTS[4]["shot_uuid"])):
+                command(analyzer, "select_shot", upstream_shot)
+                await analyze_preview(analyzer, upstream_shot, reanalyze=True)
+                selected_view = command(analyzer, "select_shot", selected)
+                assert selected_view["display_pages"][upstream_shot]["slot"]["needs_resend"]
+            assert prompt_document(prompt, upstream_shot)["text"] == upstream_fields
+            await expect_changed_source(prompt, upstream_shot, for_agent=False)
             state = deepcopy(node.get_parameter_value(analysis.STATE))
             assert len(state["slots"]) == 5 and state["active"] == [CHANNEL, SHOTS[4]["shot_uuid"]]
             view = connections.describe(engine, node.name)
@@ -385,6 +402,20 @@ async def exercise(engine, phase: str, out: Path) -> None:
         assert prompt_document(prompt, unsent_prompt)["text"] == expected["dormant_fields"]
         assert calls == []
         host.record("cold_reopen_does_not_send_pending_prompt_or_agent_previews")
+        replaced = SHOTS[2]["shot_uuid"]
+        await expect_changed_source(prompt, replaced, for_agent=False)
+        for analyzer in (before, node):
+            selected = command(analyzer, "select_shot", replaced)
+            assert selected["slot"]["needs_resend"] and not selected["slot"]["sent"]
+            assert selected["shots"][2]["needs_resend"] and not selected["shots"][2]["applied"]
+            if analyzer is node:
+                await prompt._hmb_prepare_shot_analysis(channel_uuid=CHANNEL, shot_uuid=replaced)
+                await expect_changed_source(prompt, replaced, for_agent=True)
+            send_preview(analyzer, replaced)
+        await prompt._hmb_prepare_shot_analysis(channel_uuid=CHANNEL, shot_uuid=replaced, for_agent=True)
+        assert not calls
+        assert_delivery(prompt, 1)
+        host.record("cold_reopen_keeps_each_changed_picker_route_blocked_until_exact_shot_resend")
         first = SHOTS[0]["shot_uuid"]
         Image.new("RGB", (15, 11), color=(0, 0, 0)).save(source(first)["path"])
         assert analysis.get_analysis_context(prompt, channel_uuid=CHANNEL, shot_uuid=first, destination="agent") == {}
@@ -415,6 +446,25 @@ async def exercise(engine, phase: str, out: Path) -> None:
         assert_delivery(prompt, 1)
         host.record("reopened_changed_originals_require_explicit_reanalysis_and_send",
                     mock_analysis_calls=len(calls))
+
+        # Protect a manually rewritten generated section on an inactive Prompt tab.
+        state = deepcopy(prompt._current_state())
+        document = prompt_document(prompt, upstream)
+        document["text"]["SCENE_CONTEXT"] = "Hand-written scene"
+        state["shot_documents"][f"{CHANNEL}/{upstream}"] = json.dumps(document)
+        host.send(engine, SetParameterValueRequest(node_name=prompt.name,
+            parameter_name=prompt_module.WIDGET_PARAMETER_NAME, value=json.dumps(state), initial_setup=True))
+        current = before.get_parameter_value(analysis.UI)["slot"]
+        viewed = command(before, "send", upstream, role="before", source_id=current["source_id"],
+                         cache_key=current["result"]["cache_key"], categories=current["categories"],
+                         field="VIDEO_VFX", text="Accepted effect", expected_error="ANALYSIS_PROMPT_REVIEW_REQUIRED")
+        assert "일부" in viewed["status"] and not viewed["slot"]["sent"] and not viewed["shots"][2]["applied"]
+        received = prompt_document(prompt, upstream)["text"]
+        assert received["SCENE_CONTEXT"] == "Hand-written scene" and received["VIDEO_VFX"] == "Accepted effect"
+        assert prompt._current_state()["shot"]["shot_uuid"] == state["shot"]["shot_uuid"]
+        assert prompt_document(prompt, unsent_prompt)["text"] == expected["dormant_fields"]
+        assert len(calls) == 2
+        host.record("protected_prompt_edit_and_partial_merge_have_no_false_send_or_receipt")
 
 
 def main() -> None:

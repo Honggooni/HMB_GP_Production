@@ -5,7 +5,7 @@ from __future__ import annotations
 import copy
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import contextvars
 import json
 import hashlib
@@ -642,23 +642,109 @@ def _cut_stamp(path: Path) -> str:
     return f"{info.st_size}:{info.st_mtime_ns}"
 
 
-def _cut_entry(source, shot=None, model=""):
+class _CutSourceChanged(ValueError):
+    def __init__(self, cut_id):
+        super().__init__("편집 원본이 변경되었습니다. 원본을 확인하고 영상을 다시 불러오세요.")
+        self.cut_id = cut_id
+
+
+def _cut_id(path, sha256):
+    # Keep the path distinct for identical files in different shots. Timestamps
+    # remain available to the Generator's lightweight deletion guard only.
+    return _digest([str(Path(path)).casefold(), "sha256:" + sha256])
+
+
+def _cut_media_url(path, sha256):
+    url = _media_url(path)
+    # A local static URL normally varies only by timestamp. An in-place rewrite
+    # can keep it, in which case a browser could reuse the old video response.
+    return url + "&lut=" + sha256 if "/external/" in url and "?v=" in url else url
+
+
+def _valid_cut_record(row):
+    path, stamp = row.get("path"), row.get("stamp")
+    if not isinstance(path, str) or not isinstance(stamp, str):
+        return False
+    if "sha256" not in row:  # Pre-hash edits are retained but cannot authorize playback or export.
+        return row.get("id") == _digest([str(Path(path)).casefold(), stamp])
+    sha = row["sha256"]
+    return (isinstance(sha, str) and re.fullmatch("[a-f0-9]{64}", sha)
+            and row.get("id") == _cut_id(path, sha))
+
+
+def _cut_reader(path):
+    """Share reading with FFmpeg, denying concurrent writers and renames on Windows."""
+    if os.name != "nt":
+        return path.open("rb")
+    import _winapi
+    import msvcrt
+
+    def descriptor(filename, _flags):
+        # GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING
+        handle = _winapi.CreateFile(filename, 0x80000000, 1, 0, 3, 0, 0)
+        try:
+            return msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+        except BaseException:
+            _winapi.CloseHandle(handle)
+            raise
+
+    return open(path, "rb", opener=descriptor)
+
+
+def _cut_hash(stream, cancel=None):
+    """One bounded read on a media worker. Never called by a paint or slider edit."""
+    before = os.fstat(stream.fileno())
+    if not stat.S_ISREG(before.st_mode) or before.st_size <= 0:
+        raise ValueError("편집 원본 파일을 확인하세요.")
+    digest = hashlib.sha256()
+    remaining = before.st_size
+    while remaining:
+        if cancel is not None and cancel.is_set():
+            raise ValueError("원본 확인을 취소했습니다.")
+        block = stream.read(min(1024 * 1024, remaining))
+        if not block:
+            raise ValueError("편집 원본이 변경되었습니다.")
+        digest.update(block)
+        remaining -= len(block)
+    current = os.stat(stream.name)
+    if (not os.path.samestat(before, current) or before.st_size != current.st_size
+            or before.st_mtime_ns != current.st_mtime_ns):
+        raise ValueError("편집 원본이 변경되었습니다.")
+    return digest.hexdigest()
+
+
+def _cut_entry(source, shot=None, model="", *, sha256=None):
     """Only sources probed by this engine become editable gallery assets."""
     path = Path(source["path"])
+    if sha256 is None:
+        with _cut_reader(path) as stream:
+            sha256 = _cut_hash(stream)
     stamp = _cut_stamp(path)
     fps = float(source.get("fps") or source.get("frame_rate") or 24)
     duration = float(source.get("duration") or 0)
     frames = max(1, int(source.get("frame_count") or round(duration * fps)))
     shot = shot or {}
-    return {"id": _digest([str(path).casefold(), stamp]), "path": str(path), "stamp": stamp,
+    return {"id": _cut_id(path, sha256), "path": str(path), "stamp": stamp, "sha256": sha256,
             "name": path.name, "model": model or str(source.get("model") or "Local"),
             "shot_uuid": str(shot.get("shot_uuid") or ""),
             "shot_name": str(shot.get("name") or "") if shot.get("shot_uuid") else "",
             "fps": fps, "duration": duration, "frames": frames, "url": source.get("url") or ""}
 
 
+def _cut_unavailable(state, cut_id):
+    # Keep the original ID, trims, grade and mute. Never play new bytes as an old cut.
+    for row in state.get("gallery", ()):
+        if row["id"] == cut_id:
+            row.update(url="", timeline_only=True)
+    if cut_id == state.get("cut_primary") and state.get("source"):
+        state["source"]["url"] = ""
+
+
 def _cut_update(state, entry, *, primary=False):
     gallery = state.setdefault("gallery", [])
+    for row in gallery:
+        if row["id"] != entry["id"] and row["path"].casefold() == entry["path"].casefold():
+            _cut_unavailable(state, row["id"])
     existing = next((row for row in gallery if row["id"] == entry["id"]), None)
     if existing is None:
         gallery.append(entry)
@@ -671,12 +757,27 @@ def _cut_update(state, entry, *, primary=False):
                          and not (keep_owner and k in {"shot_uuid", "shot_name", "model"})})
         if entry.get("from_generator") is False:
             existing["from_generator"] = False
+        if primary or "from_generator" in entry:
             existing.pop("timeline_only", None)
     if primary:
         state["cut_primary"] = entry["id"]
         if "timeline" not in state:
             state["timeline"] = [{"id": entry["id"], "b": 1, "e": entry["frames"],
                                   "g": normalize_settings(state["settings"]), "mute": False}]
+
+
+def _cut_confirm_legacy(state, record):
+    """Only an explicit picker selection can reconnect an unverified legacy trim."""
+    for old in state.get("gallery", ()):
+        if ("sha256" not in old and old["path"].casefold() == record["path"].casefold()
+                and old["stamp"] == record["stamp"] and old["frames"] == record["frames"]):
+            for cut in state.get("timeline", ()):
+                if cut["id"] == old["id"]:
+                    cut["id"] = record["id"]
+            if state.get("cut_primary") == old["id"]:
+                state["cut_primary"] = record["id"]
+            state["gallery"].remove(old)
+            break
 
 
 def _cut_from_generator(row):
@@ -746,6 +847,14 @@ def _cut_selection(state, raw):
     return result
 
 
+def _capture_timeline(state, raw):
+    cuts = _cut_selection(state, raw)
+    # An unseeded Binding serializes as [] in compact widget commands. Once
+    # authored (including an explicit clear), the timeline owns its emptiness.
+    if cuts or "timeline" in state or not state["shot"].get("shot_uuid"):
+        state["timeline"] = cuts
+
+
 def _edited_sources(state):
     """Only validated timeline references, never the selected preview or the whole gallery."""
     timeline, gallery = state.get("timeline"), state.get("gallery")
@@ -756,8 +865,7 @@ def _edited_sources(state):
         if not isinstance(row, dict) or not isinstance(row.get("id"), str) or row["id"] not in ids:
             continue
         path, stamp = row.get("path"), row.get("stamp")
-        if (isinstance(path, str) and isinstance(stamp, str) and Path(path).is_absolute()
-                and _digest([str(Path(path)).casefold(), stamp]) == row["id"]):
+        if _valid_cut_record(row) and Path(path).is_absolute():
             yield path, stamp
 
 
@@ -792,10 +900,26 @@ def _cut_sources(state):
     return [{**cut, "path": gallery[cut["id"]]["path"]} for cut in timeline]
 
 
+@contextmanager
+def _cut_guard(clips, cancel=None):
+    """Hold each verified source through encoding, including untrimmed originals."""
+    with ExitStack() as stack:
+        for cut_id, path in dict.fromkeys((clip["id"], clip["path"]) for clip in clips):
+            if not cut_id:
+                raise ValueError("이전 저장본의 원본을 확인하고 영상을 다시 불러오세요.")
+            try:
+                stream = stack.enter_context(_cut_reader(Path(path)))
+                sha = _cut_hash(stream, cancel)
+            except OSError as exc:
+                raise ValueError("편집 원본을 읽을 수 없습니다. 경로와 파일 사용 여부를 확인하세요.") from exc
+            if _cut_id(path, sha) != cut_id:
+                raise _CutSourceChanged(cut_id)
+        yield
+
+
 def _cut_verify_sources(clips):
-    for cut_id, path in {(clip["id"],clip["path"]) for clip in clips}:
-        if _digest([path.casefold(), _cut_stamp(Path(path))]) != cut_id:
-            raise ValueError("편집 원본이 변경되었습니다. 영상을 다시 불러오세요.")
+    with _cut_guard(clips):
+        pass
 
 
 _VIDEO_TYPES = [("영상 · MP4 MOV MKV AVI WEBM", "*.mp4 *.mov *.mkv *.avi *.webm")]
@@ -967,7 +1091,8 @@ class HMBColorLUTLibrary(DataNode):
     def _update_edit_sources(self):
         state = self._hmb_color_lut_state
         current = _selection_key(state)
-        key = (self._cut_context, current, frozenset(c["id"] for c in state.get("timeline", ())))
+        stamps = {r["id"]: r["stamp"] for r in state.get("gallery", ())}
+        key = (self._cut_context, current, frozenset((c["id"], stamps.get(c["id"])) for c in state.get("timeline", ())))
         if key == self._edit_source_key:
             return
         # A different Shot or Only timeline still owns its original media.
@@ -1894,6 +2019,8 @@ class HMBColorLUTLibrary(DataNode):
                     self._upload_source_facts[cache_key] = copy.deepcopy(facts)
                     while len(self._upload_source_facts) > 4:
                         del self._upload_source_facts[next(iter(self._upload_source_facts))]
+            if state.get("cut_primary") and _cut_id(path, facts["sha256"]) != state["cut_primary"]:
+                raise _CutSourceChanged(state["cut_primary"])
             # These bytes are the original, regardless of the preview sliders.
             proof = {**facts, "settings": default_settings()}
         elif artifact == "export":
@@ -2207,9 +2334,9 @@ class HMBColorLUTLibrary(DataNode):
             return []
         direct = context["artifact"] == "source"
         clips = [] if direct else _cut_sources(state)
-        if clips:
-            _cut_verify_sources(clips)
-        paths = dict.fromkeys(c["path"] for c in clips) or {state["source"]["path"]: None}
+        # Compare the same digest used for receipt matching. A later replacement
+        # must not assign an unrelated task to an already exported composition.
+        paths = {c["path"]: c["id"] for c in clips} or {state["source"]["path"]: state.get("cut_primary")}
         by_digest = {}
         for rec in records:
             by_digest.setdefault(rec["sha256"], []).append(rec)
@@ -2224,7 +2351,7 @@ class HMBColorLUTLibrary(DataNode):
                 if cancel.is_set():
                     raise
                 continue
-            if digest in seen:
+            if digest in seen or (paths[raw] and _cut_id(raw, digest) != paths[raw]):
                 continue
             seen.add(digest)
             matches = set()
@@ -2239,8 +2366,6 @@ class HMBColorLUTLibrary(DataNode):
                     matches.add(task)
             if len(matches) == 1:
                 tasks.append(matches.pop())
-        if clips:
-            _cut_verify_sources(clips)
         return list(dict.fromkeys(tasks))
 
     def _upload_metadata(self, context: dict[str, Any]) -> dict[str, Any]:
@@ -2707,10 +2832,12 @@ class HMBColorLUTLibrary(DataNode):
             state["cut_excluded"] = [key for key in excluded if isinstance(key, str) and re.fullmatch("[0-9a-f]{64}", key)]
         spec = saved.get("cut_render")
         gallery = saved.get("gallery", [])
+        if not gallery and state["shot"].get("shot_uuid") and saved.get("timeline") == []:
+            state["timeline"] = []  # An authored clear survives removal of the last imported card.
         if not isinstance(gallery, list) or (not gallery and not (isinstance(spec, dict) and spec.get("scope") == "source")):
             return
         # Never accept a media URL, codec decision, or external path from a live UI edit.
-        # Restored local paths are reopened in the worker and must match the saved file stamp.
+        # A legacy timestamp can preserve edits, never authenticate current bytes.
         try:
             rows = []
             for r in gallery:
@@ -2718,12 +2845,14 @@ class HMBColorLUTLibrary(DataNode):
                     raise ValueError()
                 path = Path(r["path"])
                 if (not path.is_absolute() or path.suffix.lower() not in {".mp4",".mov",".webm",".mkv",".avi",".m4v"}
-                        or _digest([str(path).casefold(),r.get("stamp")]) != r.get("id")):
+                        or not _valid_cut_record(r)):
                     raise ValueError()
-                row = {k:r[k] for k in ("id","path","name","stamp","frames","fps","duration","model","shot_uuid","shot_name") if k in r}
+                row = {k:r[k] for k in ("id","path","name","stamp","sha256","frames","fps","duration","model","shot_uuid","shot_name") if k in r}
                 for flag in ("from_generator", "timeline_only"):
                     if type(r.get(flag)) is bool:
                         row[flag] = r[flag]
+                if "sha256" not in row:
+                    row["timeline_only"] = True
                 rows.append(row)
             if rows:
                 state["gallery"] = rows
@@ -2763,13 +2892,8 @@ class HMBColorLUTLibrary(DataNode):
                 or any(c["id"] == source_id for c in state.get("timeline", ()))):
             self._publish()
             return
-        # A compact widget sends [] even when a bound Shot is still waiting
-        # for the first result to seed its timeline.
-        unseeded = "timeline" not in state and not authored.get("timeline")
         if not self._capture_picker_edits(authored):
             return
-        if unseeded:
-            state.pop("timeline", None)
         if any(c["id"] == source_id for c in state.get("timeline", ())):
             # A cut may have been inserted immediately before the click.
             self._remember_selection()
@@ -2917,7 +3041,12 @@ class HMBColorLUTLibrary(DataNode):
             if automatic and getattr(self,"_worker",None) and self._worker.is_alive():
                 return
             ticket = self._cut_refresh_id = uuid.uuid4().hex
-            existing = {row["path"].casefold():row for row in state.get("gallery",[])}
+            # After A -> B -> A, the last row for a path may be the retired B.
+            existing = {}
+            for row in state.get("gallery", ()):
+                path_key = row["path"].casefold()
+                if path_key not in existing or not row.get("timeline_only"):
+                    existing[path_key] = dict(row)
             excluded = set(state.get("cut_excluded", ()))
             refresh = not requested and not automatic
             def current():
@@ -2938,16 +3067,34 @@ class HMBColorLUTLibrary(DataNode):
                 # reopening the now-stale version from a saved gallery.
                 choices.extend((r["path"], {"name":r.get("shot_name"),"shot_uuid":r.get("shot_uuid")},
                                 r.get("model",""), "", "restore")
-                               for r in existing.values() if not r.get("url"))
+                               for r in existing.values() if r.get("sha256") and
+                               (not r.get("url") or (refresh and not _cut_from_generator(r))))
             seen = set()
             added = failed = 0
-            pending = []
+            pending, unavailable = [], set()
             def include(record):
                 if requested and record["id"] in state.get("cut_excluded", ()):
                     state["cut_excluded"].remove(record["id"])
-                if not state["source"].get("path") and not state["shot"].get("shot_uuid") and not self._pending_source_key:
-                    self._queue_source({"path":record["path"]})
+                # The first import discovering a changed primary adds a new card
+                # only. After the warning, explicitly picking it again can reload it.
+                primary = state.get("cut_primary")
+                reload_primary = requested and any(
+                    row["id"] == primary and row.get("timeline_only") and not row.get("url")
+                    and row["path"].casefold() == record["path"].casefold()
+                    for row in state.get("gallery", ()))
+                if requested:
+                    _cut_confirm_legacy(state, record)
                 _cut_update(state, record)
+                if state["shot"].get("shot_uuid"):
+                    if (reload_primary and self._restoring_source and state["cut_primary"] == record["id"]
+                            and not state["source"].get("path")):
+                        self._queue_source(self._restoring_source, expected_cut_id=record["id"])
+                else:
+                    if reload_primary:
+                        self._pending_source_key = None
+                    if reload_primary or (not state["source"].get("path") and not self._pending_source_key
+                                          and (requested or not (primary or self._restoring_source))):
+                        self._queue_source({"path": record["path"]}, expected_cut_id=record["id"])
             for p,shot,model,preview,origin in choices:
                 if not current():
                     return
@@ -2957,38 +3104,48 @@ class HMBColorLUTLibrary(DataNode):
                 seen.add(path_key)
                 previous = existing.get(path_key)
                 try:
-                    if previous and origin == "generator" and previous.get("url"):
-                        if automatic:
-                            continue
-                        if previous["stamp"] == _cut_stamp(Path(p)):
-                            retained.add(previous["id"])
-                            continue
-                    info = probe_source(p)
-                    media = Path(info["path"])
-                    record = _cut_entry({**info,"url":_media_url(media)},shot,model)
-                    if origin != "import" and record["id"] in excluded:
+                    if automatic and origin == "generator" and previous and previous.get("url"):
                         continue
-                    if previous and previous["id"] != record["id"]:
-                        replaced.add(path_key)
-                        if origin == "restore":
+                    with _cut_reader(resolve_project_drive_path(Path(p))) as stream:
+                        sha = _cut_hash(stream, cancel or self._cut_cancel)
+                        if previous and previous.get("sha256") != sha:
+                            replaced.add(path_key)
+                            unavailable.add(previous["id"])
+                            if origin == "restore":
+                                continue
+                        elif previous and previous.get("url") and origin != "import":
+                            if origin == "generator":
+                                retained.add(previous["id"])
+                            if previous["stamp"] == _cut_stamp(Path(p)):
+                                continue
+                        info = probe_source(p)
+                        media = Path(info["path"])
+                        record = _cut_entry({**info, "url": _cut_media_url(media, sha)}, shot, model, sha256=sha)
+                        if origin != "import" and record["id"] in excluded:
                             continue
-                    if origin == "generator":
-                        retained.add(record["id"])
-                    if origin == "import" and previous and previous.get("timeline_only"):
-                        # Explicitly re-importing a hidden timeline file
-                        # makes it a manual gallery source again.
-                        record["from_generator"] = False
-                    elif origin != "restore" and (not previous or previous["id"] != record["id"]):
-                        record["from_generator"] = origin == "generator"
-                    if media.suffix.lower()==".mov" and (info.get("video_codec")!="h264" or info.get("pixel_format") not in ("yuv420p","yuvj420p")):
-                        if preview:
-                            record["url"] = preview
-                        else:
-                            if not getattr(self,"_cut_preview_dir",None):
-                                self._cut_preview_dir = tempfile.TemporaryDirectory(prefix="hmb-cut-",ignore_cleanup_errors=True)
-                            folder = Path(self._cut_preview_dir.name)/record["id"]
-                            folder.mkdir(exist_ok=True)
-                            record["url"] = _media_url(make_mov_preview(media,info,folder,cancel or self._cut_cancel))
+                        if origin == "generator":
+                            retained.add(record["id"])
+                        if origin == "import" and previous and previous.get("timeline_only"):
+                            # Explicitly re-importing a hidden timeline file
+                            # makes it a manual gallery source again.
+                            record["from_generator"] = False
+                        elif origin != "restore" and (not previous or previous["id"] != record["id"]):
+                            record["from_generator"] = origin == "generator"
+                        if media.suffix.lower()==".mov" and (info.get("video_codec")!="h264" or info.get("pixel_format") not in ("yuv420p","yuvj420p")):
+                            if preview and path_key not in replaced:
+                                record["url"] = preview
+                            else:
+                                if not getattr(self, "_cut_preview_dir", None):
+                                    self._cut_preview_dir = tempfile.TemporaryDirectory(prefix="hmb-cut-", ignore_cleanup_errors=True)
+                                    self._cut_preview_files = {}
+                                # Only reuse a completed preview for these exact bytes.
+                                # A cancelled FFmpeg job may leave a partial file.
+                                movie = self._cut_preview_files.get(record["id"])
+                                if not movie or not movie.is_file():
+                                    folder = Path(tempfile.mkdtemp(dir=self._cut_preview_dir.name))
+                                    movie = make_mov_preview(media, info, folder, cancel or self._cut_cancel)
+                                    self._cut_preview_files[record["id"]] = movie
+                                record["url"] = _media_url(movie)
                     if refresh:
                         # Reconcile the complete snapshot together. A later
                         # refresh or Shot switch invalidates this ticket.
@@ -3003,22 +3160,26 @@ class HMBColorLUTLibrary(DataNode):
                             state["revision"] += 1
                             self._publish()
                 except Exception:
-                    if previous and origin == "generator":
+                    if previous and origin == "generator" and previous["id"] not in unavailable:
                         retained.add(previous["id"])
                     failed += 1
                     LOGGER.debug("Color LUT gallery item unavailable",exc_info=True)
             with self._lock:
                 if current():
+                    for cut_id in unavailable:
+                        _cut_unavailable(state, cut_id)
                     for record in pending:
                         include(record)
                     added += len(pending)
                     synced = refresh and _cut_sync_gallery(state, scanned, retained, replaced)
-                    if synced or added or (failed and not automatic):
+                    if synced or added or unavailable or (failed and not automatic):
                         self._release_unused_mov_previews()
                         state["revision"] += 1
                         self._remember_selection()
                         if failed and not automatic:
                             self._status("error", f"불러오지 못한 영상 {failed}개 · 원본 경로와 코덱을 확인하세요.")
+                        elif requested and state.get("cut_primary") in unavailable and not state["shot"].get("shot_uuid"):
+                            self._status("idle", "주 원본이 변경되었습니다. 새 영상으로 교체하려면 같은 파일을 다시 선택하세요.")
                         else:
                             self._publish()
                     if not requested:
@@ -3055,7 +3216,7 @@ class HMBColorLUTLibrary(DataNode):
     def _remember_selection(self) -> None:
         self._hmb_color_lut_state["shot_states"][_selection_key(self._hmb_color_lut_state)] = copy.deepcopy({
             key: self._hmb_color_lut_state[key] for key in ("settings", "audio_mix", "output", "source", "result", "preset_name", "preset_id")})
-        if "gallery" in self._hmb_color_lut_state or "cut_excluded" in self._hmb_color_lut_state:
+        if any(key in self._hmb_color_lut_state for key in ("gallery", "timeline", "cut_excluded")):
             self._hmb_color_lut_state["shot_states"][_selection_key(self._hmb_color_lut_state)].update(self._cut_save())
         while len(self._hmb_color_lut_state["shot_states"]) > 128:
             del self._hmb_color_lut_state["shot_states"][next(iter(self._hmb_color_lut_state["shot_states"]))]
@@ -3102,7 +3263,7 @@ class HMBColorLUTLibrary(DataNode):
         self._web_upload_wake.set()
         self._pending_source_key = None
         if not shot.get("shot_uuid") and saved.get("source", {}).get("path"):
-            self._queue_source(saved["source"])
+            self._queue_source(saved["source"], expected_cut_id=self._hmb_color_lut_state.get("cut_primary", ""))
 
     @hmb_binding_mutation
     def _apply_ui(self, value: Any, *, initial_setup: bool = False) -> None:
@@ -3208,7 +3369,7 @@ class HMBColorLUTLibrary(DataNode):
                         self._hmb_color_lut_state["source"], self._hmb_color_lut_state["result"] = {}, {}
             if not initial and not changed and "timeline" in value and self._hmb_color_lut_state.get("gallery"):
                 try:
-                    self._hmb_color_lut_state["timeline"] = _cut_selection(self._hmb_color_lut_state,value["timeline"])
+                    _capture_timeline(self._hmb_color_lut_state, value["timeline"])
                 except ValueError as exc:
                     self._status("error",str(exc))
                     return
@@ -3254,7 +3415,7 @@ class HMBColorLUTLibrary(DataNode):
         for url in self._mov_preview_dirs.keys() - live:
             self._mov_preview_dirs.pop(url).cleanup()
 
-    def _queue_source(self, snapshot: Any, *, expected_cut_id: str = "") -> None:
+    def _queue_source(self, snapshot: Any, *, expected_cut_id: str | None = None) -> None:
         if not isinstance(snapshot, Mapping) or not snapshot:
             return
         snap = copy.deepcopy(snapshot)
@@ -3267,7 +3428,12 @@ class HMBColorLUTLibrary(DataNode):
             path = str(snap.get("path") or "")
             if not path:
                 return
-            key = (_selection_key(self._hmb_color_lut_state), *_source_identity(snap))
+            state = self._hmb_color_lut_state
+            prior = state["source"] or self._restoring_source
+            if expected_cut_id is None and prior and _source_identity(prior) == _source_identity(snap):
+                # Hydration or a reconnected Generator result is not a fresh selection.
+                expected_cut_id = state.get("cut_primary", "")
+            key = (_selection_key(state), *_source_identity(snap))
             if key == self._pending_source_key:
                 return
             self._pending_source_key = key
@@ -3303,23 +3469,32 @@ class HMBColorLUTLibrary(DataNode):
                         return
                 token, snap, path, warnings, expected_id = pending
                 try:
-                    if expected_id:
-                        _cut_verify_sources([{"path": path, "id": expected_id}])
-                    try:
-                        info = probe_source(path)
-                    except UnsupportedGrade as exc:
-                        if Path(path).suffix.lower() != ".mov":
-                            raise
-                        info = exc.media
-                    media = resolve_project_drive_path(Path(str(info.get("path") or path)))
+                    if expected_id == "":
+                        raise ValueError("이전 저장본의 원본을 확인하고 영상을 다시 불러오세요.")
+                    with _cut_reader(resolve_project_drive_path(Path(path))) as stream:
+                        sha = _cut_hash(stream, self._cut_cancel)
+                        media = Path(stream.name)
+                        if expected_id and _cut_id(media, sha) != expected_id:
+                            raise _CutSourceChanged(expected_id)
+                        try:
+                            info = probe_source(path)
+                        except UnsupportedGrade as exc:
+                            if media.suffix.lower() != ".mov":
+                                raise
+                            info = exc.media
+                        if media != resolve_project_drive_path(Path(str(info.get("path") or path))):
+                            raise _CutSourceChanged(expected_id)
                     source = {**snap, **info, "_reference_path": str(snap.get("_reference_path") or path),
                               "path": str(media), "url": "", "name": media.name,
                               "fps": float(info.get("frame_rate") or info.get("fps") or 0),
-                              "revision": str(snap.get("result_revision") or media.stat().st_mtime_ns)}
+                              "revision": str(snap.get("result_revision") or (expected_id and snap.get("revision"))
+                                              or media.stat().st_mtime_ns)}
                     with self._lock:
                         if token != self._source_token or self._hmb_node_deleted:
                             continue
                         result = copy.deepcopy(self._hmb_color_lut_state["result"])
+                        shot = self._hmb_color_lut_state["shot"]
+                    entry = _cut_entry(source, shot, sha256=sha)
                     same_source = _same_media_path(result.get("source_path"), source["path"])
                     if result.get("path") and not same_source:
                         raise ValueError("The saved Color LUT video does not belong to this source.")
@@ -3333,7 +3508,7 @@ class HMBColorLUTLibrary(DataNode):
                         if (result_probe.get("width"), result_probe.get("height")) != (expected.get("width"), expected.get("height")):
                             raise ValueError("The saved Color LUT video dimensions do not match its source.")
                     try:
-                        source["url"] = _media_url(media)
+                        source["url"] = entry["url"] = _cut_media_url(media, sha)
                     except Exception as exc:
                         # A native preview outage is independent of a probed
                         # local source, including restoration of a saved grade.
@@ -3349,6 +3524,11 @@ class HMBColorLUTLibrary(DataNode):
                         if token != self._source_token or self._hmb_node_deleted:
                             continue
                         self._pending_source_key = None
+                        if isinstance(exc, _CutSourceChanged):
+                            _cut_unavailable(self._hmb_color_lut_state, exc.cut_id)
+                        if isinstance(exc, _CutSourceChanged) or expected_id == "":
+                            # A route echo is not approval to adopt a changed file.
+                            self._restoring_source = snap
                         self._hmb_color_lut_state["result"] = {}
                         self._hmb_color_lut_state["status"] = {"phase": "error", "message": str(exc), "progress": 0}
                         try:
@@ -3361,18 +3541,8 @@ class HMBColorLUTLibrary(DataNode):
                 with self._lock:
                     if token != self._source_token or self._hmb_node_deleted:
                         continue
+                    _cut_update(self._hmb_color_lut_state, entry, primary=True)
                     self._hmb_color_lut_state["source"] = source
-                    entry = None
-                    try:
-                        entry = _cut_entry(source, self._hmb_color_lut_state["shot"])
-                        # A replacement at the same filename must not become
-                        # the playable source of a cut using the previous bytes.
-                        for row in self._hmb_color_lut_state.get("gallery", ()):
-                            if row["id"] != entry["id"] and row["path"].casefold() == entry["path"].casefold():
-                                row.update(url="", timeline_only=True)
-                        _cut_update(self._hmb_color_lut_state, entry, primary=True)
-                    except (ValueError, OSError):
-                        LOGGER.debug("No editable source for this preview",exc_info=True)
                     self._release_unused_mov_previews()
                     self._hmb_color_lut_state["result"] = result
                     self._hmb_color_lut_state["status"] = {"phase": "complete" if restored else "idle", "message": str(result["path"]) if restored else "", "progress": 1 if restored else 0}
@@ -3424,9 +3594,8 @@ class HMBColorLUTLibrary(DataNode):
                     preview_dir = tempfile.TemporaryDirectory(prefix="hmb-lut-preview-", ignore_cleanup_errors=True)
                     retained = False
                     try:
-                        preview = make_mov_preview(media, info, Path(preview_dir.name), cancel)
-                        if entry:
-                            _cut_verify_sources([entry])
+                        with _cut_guard([entry], cancel):
+                            preview = make_mov_preview(media, info, Path(preview_dir.name), cancel)
                         url = _media_url(preview)
                         with self._lock:
                             if self._hmb_node_deleted or token != self._source_token:
@@ -3455,7 +3624,7 @@ class HMBColorLUTLibrary(DataNode):
             return True
         if "timeline" in authored and state.get("gallery"):
             try:
-                state["timeline"] = _cut_selection(state, authored["timeline"])
+                _capture_timeline(state, authored["timeline"])
             except ValueError as exc:
                 self._status("error", str(exc))
                 return False
@@ -3714,7 +3883,7 @@ class HMBColorLUTLibrary(DataNode):
                             spec.update(destination="my-box", destination_scope=destination_scope)
                         captured["cut_render"]=spec
                         _cut_sources(captured)
-                        self._hmb_color_lut_state["timeline"]=copy.deepcopy(captured["timeline"])
+                        _capture_timeline(self._hmb_color_lut_state, captured["timeline"])
                     captured["cut_render"]=self._hmb_color_lut_state["cut_render"]=spec
                     self._remember_selection()
                 except ValueError as exc:
@@ -4080,7 +4249,7 @@ class HMBColorLUTLibrary(DataNode):
                     self._status("cancelled", "취소되었습니다." if self._hmb_color_lut_state["language"] == "ko" else "Cancelled.")
                 return
             clips = _cut_sources(state)
-            _cut_verify_sources(clips)
+            inputs = clips or [{"path": source, "id": state.get("cut_primary")}]
             if action == "export_upload" and state["result"].get("web_export_proof"):
                 try:
                     reusable = self._export_upload_proof(state)
@@ -4095,6 +4264,11 @@ class HMBColorLUTLibrary(DataNode):
                               not reusable.get("upload_name_suffix") and Path(source).suffix.lower() != ".mov")
                     if not legacy or _read_upload_receipt(self._prepare_upload_context(
                             state, recheck_file=False, artifact="export")["receipt_id"]):
+                        # A previously verified grade may predate the cut editor.
+                        # Its own proof authenticates the existing MOV. Only a
+                        # fresh encode always requires a verified primary ID.
+                        if clips or state.get("cut_primary"):
+                            _cut_verify_sources(inputs)
                         self._continue_export_upload(state, cancel, state["result"]["web_export_proof"])
                         return
                     # No request exists for these legacy bytes. The explicit
@@ -4125,13 +4299,14 @@ class HMBColorLUTLibrary(DataNode):
                         shot_uuid=shot.get("shot_uuid", ""), project_id=state["_sound_snapshot"].get("project_id", ""))
                     tracks = [track for track in tracks if track.get("purpose", "both") in {"mix", "both"}]
                     audio_kwargs = {"sound_tracks": tracks, "original_audio": state["audio_mix"]["original_audio"]}
-                if clips:
-                    from _hmb_color_lut import export_timeline
-                    result = export_timeline(clips,destination,codec=codec,cancel_event=cancel,progress=progress,**audio_kwargs)
-                    result["source_path"] = source
-                    result["cut_render"] = state["cut_render"]
-                else:
-                    result = export_video(source, destination, state["settings"], codec=codec, cancel_event=cancel, progress=progress, **audio_kwargs)
+                with _cut_guard(inputs, cancel):
+                    if clips:
+                        from _hmb_color_lut import export_timeline
+                        result = export_timeline(clips, destination, codec=codec, cancel_event=cancel, progress=progress, **audio_kwargs)
+                        result["source_path"] = source
+                        result["cut_render"] = state["cut_render"]
+                    else:
+                        result = export_video(source, destination, state["settings"], codec=codec, cancel_event=cancel, progress=progress, **audio_kwargs)
                 if state.get("audio_mix", {}).get("enabled"):
                     result["sound_contract_sha256"] = _digest(state["_sound_snapshot"])
             result = {**result, "shot": state["shot"], "project_id": state["project_id"], "settings": state["settings"], "job_id": job_id}
@@ -4143,6 +4318,10 @@ class HMBColorLUTLibrary(DataNode):
                         and _source_identity(self._hmb_color_lut_state["source"]) == _source_identity(state["source"])
                         and not self._hmb_node_deleted):
                     try:
+                        if isinstance(exc, _CutSourceChanged):
+                            _cut_unavailable(self._hmb_color_lut_state, exc.cut_id)
+                            self._release_unused_mov_previews()
+                            self._remember_selection()
                         self._status("cancelled" if cancel.is_set() else "error", str(exc))
                     except Exception:
                         LOGGER.debug("Color LUT failed operation notification deferred", exc_info=True)

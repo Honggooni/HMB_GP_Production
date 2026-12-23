@@ -382,7 +382,18 @@ def _run_regression():
                 assert snapshot()[0] == ["snapshot_original"]
                 assert captured[0]["original_color_bindings"][0]["color"] == "Blue"
                 assert snapshot()[0] == []
-                stored[0]["original_use_mask_colors"] = False
+                # A nested pattern must invalidate only the enabled Original
+                # when Mask and Depth are off, including after a save/reopen.
+                stored[0].update(mask_enabled=False, depth_enabled=False)
+                stored[0]["slot_assignments"][0]["bindings"].append(
+                    {"full_dag_path": "|Actor0|Child", "color": "Floor Grid", "picker_order": 7})
+                assert snapshot()[0] == ["snapshot_original"]
+                assert captured[0]["original_color_bindings"][0]["excluded_pattern_paths"] == ["|Actor0|Child"]
+                stored[0] = picker._parse_state(json.loads(json.dumps(stored[0])))
+                assert snapshot()[0] == []
+                stored[0]["slot_assignments"][0]["bindings"].pop()
+                assert snapshot()[0] == ["snapshot_original"]
+                stored[0].update(mask_enabled=True, depth_enabled=True, original_use_mask_colors=False)
                 assert snapshot()[0] == ["snapshot_original"]
                 before = copy.deepcopy(stored[0]["snapshots"])
                 def cancel_publish(_context, stage):

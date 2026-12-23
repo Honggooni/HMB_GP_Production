@@ -642,6 +642,254 @@ class ColorLUTCutNode(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.node._prepare_upload_context(self.state)
 
+    def replacement_pair(self):
+        # Uncompressed 10-bit video keeps byte length constant across colours.
+        movies = [self.directory / f"{color}.mov" for color in ("red", "blue")]
+        for path in movies:
+            subprocess.run([lut._find_ffmpeg(), "-nostdin", "-v", "error", "-n", "-f", "lavfi", "-i",
+                            f"color={path.stem}:s=96x64:r=24:d=1", "-c:v", "v210", "-pix_fmt", "yuv422p10le",
+                            str(path)], cwd=self.directory, timeout=30, check=True)
+        before = movies[0].stat()
+        os.utime(movies[1], ns=(before.st_atime_ns, before.st_mtime_ns))
+        self.assertEqual(target._cut_stamp(movies[0]), target._cut_stamp(movies[1]))
+        self.assertNotEqual(movies[0].read_bytes(), movies[1].read_bytes())
+        return movies
+
+    def assert_blocked(self, scope):
+        with mock.patch.object(target, "export_video") as source, mock.patch.object(lut, "export_timeline") as cuts:
+            self.command("export", cut_scope=scope)
+            source.assert_not_called()
+            cuts.assert_not_called()
+        self.assertEqual(self.state["status"]["phase"], "error", self.state["status"])
+        self.assertIn("원본", self.state["status"]["message"])
+
+    def assert_trim(self, path, start, end):
+        self.send({**self.state, "revision": self.state["revision"] + 1,
+                   "output": dict(codec="prores", path="", manual_output_enabled=False),
+                   "timeline": [dict(id=self.state["gallery"][-1]["id"], b=start, e=end, mute=True)]})
+        self.command("export", cut_scope="all")
+        self.assertEqual(self.state["status"]["phase"], "complete", self.state["status"])
+        result = target.probe_source(self.state["result"]["path"])
+        self.assertEqual((result["video_codec"], result["pixel_format"], result["frame_count"]),
+                         ("prores", "yuv422p10le", end - start + 1))
+        self.assertEqual(self.state["gallery"][-1]["path"], str(path))
+
+    def test_manual_reimport_only_new_revision_plays_after_reopen(self):
+        path, replacement = self.replacement_pair()
+        incoming = replacement.read_bytes()
+        self.browse(self.first, path)
+        old = self.projected_gallery[-1]["id"]
+        self.edit([dict(id=old, b=3, e=21, mute=True)])
+        edited = copy.deepcopy(self.state["timeline"])
+        os.replace(replacement, path)
+        self.browse(path)
+        self.assertEqual(self.state["timeline"], edited)
+        self.assertNotEqual(old, self.projected_gallery[-1]["id"])
+        with mock.patch.object(target, "make_mov_preview", wraps=target.make_mov_preview) as preview:
+            self.browse(path)
+            preview.assert_not_called()
+        for reopened in (False, True):
+            if reopened:
+                self.reopen_gallery()
+            _, stale, fresh = self.projected_gallery
+            self.assertEqual(stale["id"], old)
+            self.assertTrue(stale.get("timeline_only"))
+            self.assertFalse(stale.get("url") or stale["removable"])
+            self.assertTrue(fresh.get("url"))
+            self.assertEqual(self.state["timeline"], edited)
+        self.assert_blocked("all")
+        self.assert_trim(path, 2, 20)
+        self.assertEqual(path.read_bytes(), incoming)
+
+    def test_primary_change_same_size_and_mtime_never_encodes(self):
+        path, replacement = self.replacement_pair()
+        self.browse(path)
+        before = path.stat()
+        incoming = replacement.read_bytes()
+        path.write_bytes(incoming)
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+        self.assertEqual(target._cut_stamp(path), target._cut_stamp(replacement))
+        self.assert_blocked("source")
+        self.assertFalse(self.state["source"].get("url"))
+        self.assertFalse(self.projected_gallery[0].get("url"))
+        self.assert_blocked("all")
+        self.assertEqual(path.read_bytes(), incoming)
+
+    def test_reimport_of_active_path_does_not_silently_change_original_scope(self):
+        self.browse(self.first)
+        old = self.state["cut_primary"]
+        self.first.write_bytes(self.second.read_bytes())
+        self.browse(self.first)
+        self.assertEqual(self.state["cut_primary"], old)
+        self.assertIn("다시 선택", self.state["status"]["message"])
+        self.assertFalse(self.state["source"].get("url"))
+        self.assert_blocked("source")
+        self.assertTrue(self.projected_gallery[-1]["url"])
+        self.browse(self.first)  # explicitly confirm this file after the warning
+        self.assertEqual(self.state["cut_primary"], self.projected_gallery[-1]["id"])
+        self.assertNotEqual(self.state["cut_primary"], old)
+        self.assertEqual(self.state["timeline"][0]["id"], old)
+
+    def test_replaced_primary_restore_keeps_edits_until_reimport(self):
+        self.browse(self.first)
+        old = self.state["cut_primary"]
+        self.edit([dict(id=old, b=3, e=16, mute=True)])
+        edited = copy.deepcopy(self.state["timeline"])
+        self.first.write_bytes(self.second.read_bytes())
+        self.reopen_gallery()
+        self.assertEqual(self.state["status"]["phase"], "error", self.state["status"])
+        self.assertFalse(self.state["source"].get("path"))
+        self.assertEqual(self.state["cut_primary"], old)
+        self.assertEqual(self.state["timeline"], edited)
+        self.assertFalse(self.projected_gallery[0].get("url"))
+        self.command("refresh_cut_gallery")
+        self.assertFalse(self.state["source"].get("path"))
+        self.browse(self.first)
+        self.assertNotEqual(self.state["cut_primary"], old)
+        self.assertEqual(self.state["timeline"], edited)
+        self.assert_blocked("all")
+        self.assert_trim(self.first, 3, 16)
+        self.assertEqual(self.first.read_bytes(), self.second.read_bytes())
+
+    def test_binding_switch_cannot_rebind_only_source_by_stamp(self):
+        path, replacement = self.replacement_pair()
+        self.browse(path)
+        old = self.state["cut_primary"]
+        self.edit([dict(id=old, b=4, e=18, mute=True)])
+        edited = copy.deepcopy(self.state["timeline"])
+        shot = dict(channel_uuid="channel", shot_uuid="shot", number=1, name="Shot 1")
+        self.send(dict(shot=shot, revision=self.state["revision"] + 1))
+        os.replace(replacement, path)
+        self.send(dict(shot=target._shot_only(), revision=self.state["revision"] + 1))
+        self.assertEqual(self.state["status"]["phase"], "error", self.state["status"])
+        self.assertFalse(self.state["source"].get("path"))
+        self.assertEqual(self.state["cut_primary"], old)
+        self.assertEqual(self.state["timeline"], edited)
+        self.assertFalse(self.projected_gallery[0].get("url"))
+
+    def test_timestamp_change_same_content_keeps_edit(self):
+        self.browse(self.first)
+        old = self.state["cut_primary"]
+        before = self.first.stat()
+        os.utime(self.first, ns=(before.st_atime_ns, before.st_mtime_ns + 3000000000))
+        self.reopen_gallery()
+        self.assertEqual(self.state["cut_primary"], old)
+        self.assertTrue(self.projected_gallery[0].get("url"))
+        self.command("export", cut_scope="all")
+        self.assertEqual(self.state["status"]["phase"], "complete", self.state["status"])
+
+    def test_legacy_save_needs_explicit_reimport_before_reconnecting_trim(self):
+        self.browse(self.first)
+        self.edit([dict(id=self.state["cut_primary"], b=4, e=17, mute=True)])
+        saved = copy.deepcopy(self.state)
+        row, = saved["gallery"]
+        row.pop("sha256")
+        legacy_id = target._digest([row["path"].casefold(), row["stamp"]])
+        row["id"] = saved["cut_primary"] = saved["timeline"][0]["id"] = legacy_id
+        saved["shot_states"] = {}
+        self.close(self.node)
+        self.node = self.register("Legacy LUT")
+        self.send(saved, initial=True)
+        self.node._hmb_post_hydration_state_restore()
+        self.wait(self.node)
+        self.assertEqual(self.state["status"]["phase"], "error")
+        self.assertFalse(self.state["source"].get("path"))
+        self.assertEqual(self.state["timeline"], saved["timeline"])
+        self.command("refresh_cut_gallery")
+        self.assertFalse(self.projected_gallery[0].get("url"))
+        self.assertFalse(self.state["source"].get("path"))
+        self.browse(self.first)
+        verified, = self.projected_gallery
+        self.assertNotEqual(verified["id"], legacy_id)
+        self.assertEqual(verified["sha256"], target._file_digest(self.first))
+        self.assertEqual(self.state["timeline"], [{**saved["timeline"][0], "id": verified["id"]}])
+        self.assertEqual(self.state["cut_primary"], verified["id"])
+        self.reopen_gallery()
+        self.assertTrue(self.projected_gallery[0]["url"])
+
+    def test_content_checks_run_on_workers_only_and_once_per_repeated_export_clip(self):
+        self.browse(self.first)
+        clip = self.state["timeline"][0]
+        with mock.patch.object(target, "_cut_hash", wraps=target._cut_hash) as hashed:
+            self.edit([clip, {**clip, "b": 3, "e": 10, "mute": True}])
+            for _ in range(3):
+                self.node._publish()
+            hashed.assert_not_called()
+            self.command("export", cut_scope="all")
+            self.assertEqual(self.state["status"]["phase"], "complete", self.state["status"])
+            self.assertEqual(hashed.call_count, 1)
+
+    @unittest.skipUnless(os.name == "nt", "Windows file sharing")
+    def test_windows_guard_refuses_writer_and_releases_all_inputs_after_cancel(self):
+        self.browse(self.first, self.second)
+        first = self.state["timeline"][0]
+        self.edit([first, {**first, "id": self.projected_gallery[1]["id"]}])
+        with self.first.open("r+b"):
+            self.assert_blocked("source")
+            self.assert_blocked("all")
+        replacement = self.directory / "new.mp4"
+        replacement.write_bytes(self.second.read_bytes())
+        checked = []
+
+        def cancel_during_encode(clips, destination, *, cancel_event, **kwargs):
+            for clip in clips:
+                path = Path(clip["path"])
+                with self.assertRaises(OSError), path.open("r+b"):
+                    pass
+                with self.assertRaises(OSError):
+                    os.replace(replacement, path)
+                checked.append(path)
+            cancel_event.set()
+            raise ValueError("cancelled")
+
+        with mock.patch.object(lut, "export_timeline", side_effect=cancel_during_encode):
+            self.command("export", cut_scope="all")
+        self.assertEqual(checked, [self.first, self.second])
+        self.assertEqual(self.state["status"]["phase"], "cancelled")
+        os.replace(replacement, self.first)
+        with self.second.open("r+b"):
+            pass
+
+    def test_cleared_binding_before_first_result_stays_empty_after_last_card_removed(self):
+        shot = dict(channel_uuid="channel", shot_uuid="shot", number=1, name="Shot 1")
+        self.send(dict(shot=shot, revision=self.state["revision"] + 1))
+        self.browse(self.second)
+        card = self.projected_gallery[0]["id"]
+        self.edit([dict(id=card, b=3, e=5)])
+        self.edit([])
+        self.remove_embedded(card, timeline=[])
+        self.reopen_gallery()
+        self.assertEqual(self.state["timeline"], [])
+        self.send(dict(shot, path=str(self.first), completed=True, generation_id="g1", result_revision=1),
+                  parameter=target.SOURCE)
+        self.assertEqual(self.state["timeline"], [])
+        self.assertTrue(self.state["cut_primary"])
+
+    def test_binding_first_result_after_import_and_widget_echo(self):
+        for mode in ("command", "embedded", "property"):
+            with self.subTest(mode=mode):
+                shot = dict(channel_uuid="channel", shot_uuid="shot-" + mode, number=1, name=mode)
+                self.send(dict(shot=shot, revision=self.state["revision"] + 1))
+                self.browse(self.second)
+                ui = dict(self.state, revision=self.state["revision"] + 1, timeline=[])
+                ui.pop("shot_states", None)
+                command = dict(id=uuid.uuid4().hex, action="refresh_cut_gallery", state=ui)
+                if mode == "command":
+                    self.send(json.dumps(command), parameter=target.COMMAND)
+                elif mode == "embedded":
+                    self.send(dict(ui, __hmb_color_lut_command__=command))
+                else:
+                    self.send(ui)
+                self.assertNotIn("timeline", self.state)
+                self.send(dict(shot, path=str(self.first), completed=True, generation_id="g1", result_revision=1),
+                          parameter=target.SOURCE)
+                self.assertEqual(self.state["timeline"][0]["id"], self.state["cut_primary"])
+                self.edit([])
+                self.command("refresh_cut_gallery")
+                self.send(dict(shot, path=str(self.first), completed=True, generation_id="g2", result_revision=2),
+                          parameter=target.SOURCE)
+                self.assertEqual(self.state["timeline"], [])
+
     def test_invalid_or_replaced_source_never_exports(self):
         self.browse(self.first)
         self.command("export", cut_scope="clip", cut_index=5)

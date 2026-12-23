@@ -54,6 +54,21 @@ class BlenderPaletteGraphRegression(unittest.TestCase):
         self.assertEqual(active["|Group|Left"]["color"], "Red")
         self.assertEqual(active["|Group|Right"]["color"], "Green")
         self.assertEqual(active["|Other"], {})
+        objects["|Group|RightTwo"] = SimpleNamespace(name="RightTwo", type="MESH", parent=parent)
+        objects["|Group|Right|Tip"] = SimpleNamespace(name="Tip", type="MESH", parent=objects["|Group|Right"])
+        tip = {"full_dag_path": "|Group|Right|Tip", "color": "Green"}
+        solid = dict(rows[0], excluded_pattern_paths=["|Group|Right"])
+        mixed = {"original_color_bindings": [tip, solid],
+                 "bindings": [rows[0], dict(rows[1], color="Floor Grid"), tip]}
+        with patch.dict(visible.__globals__, {"_visible": lambda obj: True}):
+            original = visible(resolve(mixed, objects, markers, original=True), objects, whole_scene=True)
+            mask = visible(resolve(mixed, objects, markers), objects, whole_scene=False)
+        self.assertEqual(original["|Group|Right"], {})
+        self.assertEqual(mask["|Group|Right"]["color"], "Floor Grid")
+        for active in (original, mask):
+            self.assertEqual(active["|Group|Left"]["color"], "Red")
+            self.assertEqual(active["|Group|RightTwo"]["color"], "Red")
+            self.assertEqual(active["|Group|Right|Tip"]["color"], "Green")
         for name, entry in markers.items():
             job = {"original_color_bindings": [{"full_dag_path": "|Other", "color": name}]}
             if entry["kind"] == "solid":
@@ -103,7 +118,7 @@ class BlenderWorkerRegression(unittest.TestCase):
         if not cls.binary.is_file():
             raise unittest.SkipTest("Installed Blender 5.2 executable was not found.")
 
-    def _make_scene(self, directory, unsafe_driver=False, palette_extra=False):
+    def _make_scene(self, directory, unsafe_driver=False, palette_extra=False, grouped=False):
         scene = directory / "animated.blend"
         expression = (
             "import bpy;"
@@ -119,6 +134,8 @@ class BlenderWorkerRegression(unittest.TestCase):
             "d=o.copy();d.data=o.data.copy();d.animation_data_clear();d.name='HiddenRenderCube';"
             "hc=bpy.data.collections.new('HiddenRender');hc.hide_render=True;s.collection.children.link(hc);hc.objects.link(d);"
             + ("o.driver_add('scale',0).driver.expression='sin(frame)';" if unsafe_driver else "") +
+            ("g=bpy.data.objects.new('Group',None);s.collection.objects.link(g);"
+               "o.parent=g;a.parent=g;b.parent=g;c.parent=g;" if grouped else "") +
             "s.camera=bpy.data.objects['Camera'];"
             "bpy.ops.wm.save_as_mainfile(filepath=" + repr(str(scene)) + ")"
         )
@@ -344,6 +361,31 @@ class BlenderWorkerRegression(unittest.TestCase):
                     self.assertGreater(sum(min(p) > 95 and max(p) - min(p) < 10 for p in pixels), 100,
                                        "Unassigned objects must remain visible in grayscale")
                     self.assertFalse(any(g > 100 and g > 2 * max(r, b) for r, g, b in pixels))
+
+    def test_original_nested_pattern_matches_explicit_neutral_branches(self):
+        with tempfile.TemporaryDirectory(prefix="hmb-blender-original-branches-") as temporary:
+            directory = Path(temporary)
+            scene = self._make_scene(directory, grouped=True)
+            pixels = []
+            for index, colors in enumerate((
+                [{"full_dag_path": "|Group", "color": "Red",
+                  "excluded_pattern_paths": ["|Group|PatternSky", "|Group|PatternFloor", "|Group|PatternPosition"]}],
+                [{"full_dag_path": "|Group|Cube", "color": "Red"}],
+                [{"full_dag_path": "|Group", "color": "Red"}],
+            )):
+                work = directory / str(index)
+                work.mkdir()
+                job, result, process = self._run_job(
+                    work, scene, "snapshot", apply_marker_shaders=False, capture_pass="color",
+                    original_color_bindings=colors, marker_catalog_path=str(CATALOG),
+                    width=320, height=180, end_frame=1,
+                )
+                self.assertEqual(process.returncode, 0, process.stdout + process.stderr)
+                self.assertTrue(result["ok"])
+                with Image.open(next(Path(job["frames_folder"]).glob("*.png"))) as image:
+                    pixels.append(image.convert("RGB").tobytes())
+            self.assertEqual(pixels[0], pixels[1], "Pattern objects must retain their normal Original shading.")
+            self.assertNotEqual(pixels[0], pixels[2], "Rendering the whole group red must be visibly different.")
 
     def test_invalid_capture_pass_fails_before_frame_publication(self):
         with tempfile.TemporaryDirectory(prefix="hmb-blender-invalid-pass-") as temporary:

@@ -413,8 +413,11 @@ class AnalysisNodeRegression(unittest.TestCase):
         self.assertTrue(analysis._preview_sent(restored, "before"))
         restored["delivered"].pop("prompt_fields_sha256")
         self.assertFalse(analysis._preview_sent(analysis._normalize_slot(restored), "before"))
-        self.assertTrue(before._slots[key]["prompt_applied"])
+        self.assertTrue(before._slots[key]["prompt_applied"])  # Legacy host accepted the explicit send.
         self.assertFalse(before._hmb_analysis_shot_received("before", channel, shot))
+        legacy_view = before._public_slot(restored, "before", "default")
+        self.assertFalse(legacy_view["sent"])
+        self.assertIn("수신 확인을 지원하지", legacy_view["prompt_feedback"])
         self.prompt._hmb_analysis_fields_sha256 = mock.Mock(
             return_value=delivery.analysis_payload_sha256({k: v for k, v in fields.items() if v}))
         self.send(before)
@@ -1039,6 +1042,210 @@ class AnalysisNodeRegression(unittest.TestCase):
             self.assertEqual(self.node._resolve_source(self.prompt, "channel", "shot-1", restored)["source_id"], "updated-media")
             row["selector"] = "different-picker-item"
             self.assertEqual(self.node._resolve_source(self.prompt, "channel", "shot-1", restored), {})
+
+    def reopen(self, node):
+        state = {"schema": analysis._SCHEMA, "version": 1, "role": analysis._analysis_role(node),
+                 "active": list(node._active), "slots": node._slots}
+        restored = self.make_node()
+        with mock.patch.object(analysis.DataNode, "set_parameter_value"):
+            restored.set_parameter_value(analysis.STATE, json.loads(json.dumps(state)), initial_setup=True)
+        self.nodes[self.nodes.index(node)] = restored
+        if self.node is node:
+            self.node = restored
+        return restored
+
+    def test_reselect_replacement_requires_send_but_transient_unavailability_does_not(self):
+        from HMBPromptLibrary import HMBPromptLibrary
+
+        scope = dict(channel_uuid="channel", shot_uuid="shot-1")
+        row = {"kind": "video", "selector": "picker-item", "source_id": self.prompt.source_id,
+               "path": str(self.path), "name": self.path.name}
+
+        def lookup(*, kind, source_id, **_scope):
+            return HMBPromptLibrary._hmb_find_analysis_reference([row], kind, source_id)
+
+        with mock.patch.object(self.prompt, "_hmb_analysis_reference_for", side_effect=lookup):
+            self.assertTrue(self.pick())
+            self.set_fixture_result()
+            self.send()
+            with mock.patch.object(self.prompt, "_hmb_analysis_reference_for", return_value={}):
+                self.node._refresh_sources()
+                self.assertEqual(self.context("agent"), {})
+                with self.assertRaises(analysis._AnalysisStateError):
+                    asyncio.run(analysis.prepare_analysis_for_run(self.prompt, **scope, role="after"))
+            self.reopen(self.node)
+            asyncio.run(analysis.prepare_analysis_for_run(self.prompt, **scope, role="after"))
+            self.assertTrue(self.context("agent"))
+            row["source_id"] = self.prompt.source_id = "replacement"
+            self.assertTrue(self.pick())
+            self.reopen(self.node)
+            with self.assertRaises(analysis._AnalysisStateError):
+                asyncio.run(analysis.prepare_analysis_for_run(self.prompt, **scope, role="after"))
+            self.command("clear")
+            self.reopen(self.node)
+            asyncio.run(analysis.prepare_analysis_for_run(self.prompt, **scope, role="after"))
+            self.assertEqual(self.context("agent"), {})
+
+    def test_changed_picker_reanalysis_requires_resend_across_repeated_reopen_in_each_role(self):
+        from HMBPromptLibrary import HMBPromptLibrary
+
+        scope = dict(channel_uuid="channel", shot_uuid="shot-1")
+        other = dict(channel_uuid="channel", shot_uuid="shot-2")
+        key = analysis._scope("channel", "shot-1")
+        row = {"kind": "video", "selector": "picker-item", "source_id": self.prompt.source_id,
+               "path": str(self.path), "name": self.path.name}
+        original = row.copy()
+        choices = [row]
+
+        def lookup(*, shot_uuid, kind, source_id, **_scope):
+            rows = choices if shot_uuid == "shot-1" else [original]
+            return HMBPromptLibrary._hmb_find_analysis_reference(rows, kind, source_id)
+
+        def reanalyze(node, **kwargs):
+            digest = hashlib.sha256(Path(kwargs["source"]).read_bytes()).hexdigest()
+            return {"kind": "video", "cache_key": digest, "source_digest": digest, "model": kwargs["model"],
+                    "observations": {"camera": [{"observation": "replacement " + analysis._analysis_role(node)}]}}
+
+        async def run():
+            before = self.make_node()
+            before._role = "before"
+            self.nodes.append(before)
+            for node in (before, self.node):
+                self.assertTrue(node._hmb_pick_prompt_reference(self.prompt, **scope, kind="video",
+                    source_id=row["source_id"]))
+                self.set_fixture_result(node)
+                self.send(node)
+                node._slots[analysis._scope("channel", "shot-2")] = copy.deepcopy(node._slots[key])
+                node = self.reopen(node)
+                if node._role == "before":
+                    before = node
+                self.assertTrue(analysis._preview_sent(node._slots[key], node._role))
+            await HMBPromptLibrary._hmb_prepare_shot_analysis(self.prompt, **scope, for_agent=True)
+            old_delivery = copy.deepcopy(self.node._slots[key]["delivered"])
+            self.prompt._hmb_apply_analysis_fields.reset_mock()
+            new_path = self.path.with_name("replacement.mov")
+            new_path.write_bytes(b"changed media")
+            row.update(source_id="replacement", path=str(new_path))
+            extra = SimpleNamespace(GriptapeNodes=SimpleNamespace(
+                EventManager=lambda: SimpleNamespace(event_loop=asyncio.get_running_loop())))
+            with mock.patch.dict(sys.modules, {"griptape_nodes.retained_mode.griptape_nodes": extra}), \
+                 mock.patch("_hmb_reference_analysis.analyze_reference", side_effect=reanalyze) as analyze:
+                for node in (before, self.node):
+                    node._refresh_sources()
+                    with self.assertRaises(analysis._AnalysisStateError):
+                        await analysis.prepare_analysis_for_run(self.prompt, **scope, role=node._role)
+                    node._run_command(dict(action="analyze", **scope, confirmed_paid=True, full_video=True,
+                                           reanalyze=True, revision=node._revision))
+                    self.assertEqual(await asyncio.wrap_future(node._job_completion), "")
+                # A save made by the previous version retained the incompatible delivery.
+                legacy = copy.deepcopy(self.node._slots[key])
+                legacy.pop("needs_resend", None)
+                legacy["delivered"] = old_delivery
+                self.node._slots[key] = analysis._normalize_slot(legacy)
+                for _ in range(2):
+                    before = self.reopen(before)
+                    self.reopen(self.node)
+                    for node in (before, self.node):
+                        with self.assertRaises(analysis._AnalysisStateError):
+                            await analysis.prepare_analysis_for_run(self.prompt, **scope, role=node._role)
+                        self.assertFalse(node._hmb_analysis_delivery_token(key))
+                        self.assertFalse(node._public_slot(node._slots[key], node._role, "default")["sent"])
+                        self.assertFalse(node._hmb_analysis_shot_received(node._role, "channel", "shot-1"))
+                        self.assertEqual(node._slots[key]["source_id"], "replacement")
+                    self.assertEqual(self.context("agent"), {})
+                    self.assertEqual(self.context("agent", "shot-2")["items"][0]["observation"], "Fixture camera")
+                    await HMBPromptLibrary._hmb_prepare_shot_analysis(self.prompt, **other, for_agent=True)
+                    self.assertEqual(delivery.active_analysis_routes(self.prompt, "channel", "shot-1"),
+                                     {"before": before, "after": self.node})
+                    preview = delivery.analysis_render_input_preview(self.prompt, **scope)
+                    self.assertEqual(set(preview), {"before", "after"})
+                    self.assertNotIn("replacement before", str(preview))
+                    self.assertNotIn("replacement after", str(preview))
+                for wrong in ([dict(row, selector="other-picker")], [row, row]):
+                    choices[:] = wrong
+                    for node in (before, self.node):
+                        with self.assertRaises(analysis._AnalysisStateError):
+                            self.send(node)
+                choices[:] = [row]
+                for node in (before, self.node):
+                    with self.assertRaises(analysis._AnalysisStateError):
+                        self.send(node, source_id=original["source_id"])
+                self.prompt._hmb_apply_analysis_fields.assert_not_called()
+                # A rejected or unconfirmed merge must not release a changed-source guard.
+                for digest, error in (("mismatch", "ANALYSIS_PROMPT_REVIEW_REQUIRED"),
+                                      ("", "ANALYSIS_PROMPT_UNCONFIRMED")):
+                    self.prompt._hmb_analysis_fields_sha256 = mock.Mock(return_value=digest)
+                    self.send(before)
+                    self.assertEqual(before._error, error)
+                    self.assertFalse(before._slots[key]["prompt_applied"])
+                    before = self.reopen(before)
+                    with self.assertRaises(analysis._AnalysisStateError):
+                        await HMBPromptLibrary._hmb_prepare_shot_analysis(self.prompt, **scope)
+                self.prompt._hmb_apply_analysis_fields.reset_mock()
+                requested = analysis._prompt_result_fields(before._slots[key])
+                self.prompt._hmb_analysis_fields_sha256.return_value = delivery.analysis_payload_sha256(
+                    {field: text for field, text in requested.items() if text})
+                self.send(before)
+                await HMBPromptLibrary._hmb_prepare_shot_analysis(self.prompt, **scope)
+                with self.assertRaises(analysis._AnalysisStateError):
+                    await HMBPromptLibrary._hmb_prepare_shot_analysis(self.prompt, **scope, for_agent=True)
+                self.send()
+                self.reopen(before)
+                self.reopen(self.node)
+                await HMBPromptLibrary._hmb_prepare_shot_analysis(self.prompt, **scope, for_agent=True)
+                self.assertEqual(self.context("agent")["items"][0]["observation"], "replacement after")
+                self.prompt._hmb_apply_analysis_fields.assert_called_once()
+                self.assertEqual(analyze.call_count, 2)
+
+        with mock.patch.object(self.prompt, "_hmb_analysis_reference_for", side_effect=lookup), \
+             mock.patch.object(self.prompt, "_hmb_analysis_upstream_reference_for", side_effect=lookup):
+            asyncio.run(run())
+
+    def test_prompt_receipt_reflects_protected_edits_and_partial_apply_across_reopen(self):
+        import HMBPromptLibrary as prompt
+
+        self.node._role = "before"
+        self.assertTrue(self.pick())
+        self.set_fixture_result()
+        key = analysis._scope("channel", "shot-1")
+        document = {"text": {name: "" for name in prompt.TEXT_FIELD_NAMES}}
+        reader = object.__new__(prompt.HMBPromptLibrary)
+        reader.get_parameter_value = lambda name: json.dumps({"shot_documents": {"channel/shot-1": document}})
+        self.prompt._hmb_analysis_fields_sha256 = reader._hmb_analysis_fields_sha256
+        self.prompt._hmb_analysis_field_receipt = reader._hmb_analysis_field_receipt
+
+        def apply(channel, shot, fields):
+            self.assertEqual((channel, shot), ("channel", "shot-1"))
+            prompt._merge_analysis_generated_text(document, fields)
+            return True
+
+        self.prompt._hmb_apply_analysis_fields.side_effect = apply
+        self.send(categories=["camera"])
+        self.send()
+        self.assertTrue(self.node._hmb_analysis_shot_received("before", "channel", "shot-1"))
+        document["text"]["SCENE_CONTEXT"] = "Manually edited scene"
+        for partial in (False, True):
+            with self.subTest(partial=partial):
+                self.send(categories=["camera", "effect_shape"] if partial else ["camera"],
+                          field="SCENE_CONTEXT", text="Revised scene")
+                self.assertEqual(document["text"]["SCENE_CONTEXT"], "Manually edited scene")
+                self.assertEqual(bool(document["text"]["VIDEO_VFX"]), partial)
+                self.assertFalse(self.node._hmb_analysis_shot_received("before", "channel", "shot-1"))
+                self.assertEqual(self.node._error, "ANALYSIS_PROMPT_REVIEW_REQUIRED")
+                self.assertNotIn("반영했습니다", self.node._status)
+                if partial:
+                    self.assertIn("일부", self.node._status)
+                for _ in range(2):
+                    slot = self.reopen(self.node)._slots[key]
+                    public = self.node._public_slot(slot, "before", "default")
+                    self.assertFalse(public["sent"] or slot["prompt_applied"])
+                    self.assertEqual(public["fields"]["SCENE_CONTEXT"], "Revised scene")
+        document["text"]["SCENE_CONTEXT"] = ""
+        self.send()
+        self.assertTrue(self.node._hmb_analysis_shot_received("before", "channel", "shot-1"))
+        self.assertEqual(document["text"]["SCENE_CONTEXT"], "Revised scene")
+        self.assertTrue(analysis._preview_sent(self.reopen(self.node)._slots[key], "before"))
+        self.assertEqual(self.prompt._hmb_apply_analysis_fields.call_count, 5)
 
     def test_two_shots_do_not_join_or_send_manual_work_in_flight(self):
         self.assertTrue(self.pick())

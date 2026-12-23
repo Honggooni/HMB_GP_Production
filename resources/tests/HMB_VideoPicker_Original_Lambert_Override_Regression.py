@@ -117,7 +117,59 @@ def check_contact_shadows():
         assert not controller.temporary
 
 
+def check_stacked_supports():
+    # Exercise the frame controller, including broad-phase filtering and the
+    # actual footprint/triangle calculations. Only the Maya mesh API is fake.
+    foot = mock.Mock()
+    foot.getPoints.return_value = [(x, 0.0, z) for x in (-0.5, 0.5) for z in (-0.5, 0.5)]
+    actor = (foot, (-0.5, 0.0, -0.5), (0.5, 2.0, 0.5), 1.0, 1.0, 2.0, "rig")
+
+    def plane(height, width, *, center_hole=False, asset=None):
+        def probe(point, distance):
+            if center_hole and point[0] == point[2] == 0:
+                return None
+            if abs(point[1] - height) <= distance:
+                return point[0], height, point[2]
+        return (mock.Mock(side_effect=probe), (-width, height, -width),
+                (width, height, width), width, width, 0.0, asset)
+
+    def project(*planes):
+        shadows = object.__new__(runner._OriginalContactShadows)
+        shadows.om = mock.MagicMock()
+        shadows.om.MPoint.side_effect = lambda *xyz: xyz
+        shadows.om.MColor.side_effect = lambda rgba: rgba
+        shadows.up, shadows.temporary = 1, []
+        shadows.report = {"frames": 0, "frames_with_contact": 0, "footprints": 0}
+        shadows._visible_meshes = lambda: [actor, *planes]
+        shadows._surface_probe = lambda probe: probe
+        with mock.patch.object(runner, "cmds"):
+            shadows.prepare_frame(1, 0, 1)
+        patch = shadows.om.MFnMesh.return_value
+        if not shadows.report["footprints"]:
+            patch.create.assert_not_called()
+            return None
+        assert shadows.report["footprints"] == shadows.report["frames_with_contact"] == 1
+        vertices = patch.create.call_args.args[0]
+        colors = patch.setVertexColors.call_args.args[0]
+        return vertices[0][1], max(c[3] for c in colors)
+
+    for lower in (-0.05, -0.045, -0.04, -0.03, 0.0):
+        floor, platform = plane(lower, 20), plane(0, 5)
+        assert project(platform, floor) == (0.0015, 0.42)
+        assert floor[0].call_count + platform[0].call_count <= 67  # each sole probed at most once
+    # Compare absolute distance, including a slightly penetrating support.
+    y, peak = project(plane(0.02, 20), plane(-0.01, 5))
+    assert abs(y + 0.0085) < 1e-8 and abs(peak - 0.315) < 1e-8
+    # A sample alone cannot establish support over a hole. Fall back to the
+    # next real mesh, retaining its own falloff and penetration cutoff.
+    y, peak = project(plane(0.0, 20, center_hole=True), plane(-0.02, 5))
+    assert abs(y + 0.0185) < 1e-8 and abs(peak - 0.21) < 1e-8
+    assert project(plane(0.0, 5, asset="rig"), plane(-0.05, 20)) is None
+    assert project(plane(0.0, 5, center_hole=True)) is None
+
+
 check_contact_shadows()
+check_stacked_supports()
 
 
 BASE_SCOPE_SHAPES = ["meshA", "meshB", "meshC", "meshD", "meshE"]
@@ -922,6 +974,88 @@ def check_original_colors(folder):
     assert fake.values[shader_for(other) + ".color"] == [(0.5, 0.5, 0.5)]
     assert direct.finish()["restore_ok"] and fake.snapshot() == before
 
+    # A nested pattern blocks its parent's tint, including when the assigned
+    # parent shares a pass shader. A deeper solid is explicitly opted back in.
+    tip = add_surface(fake, fake.BODY_OWNER + "|Tip|shape")
+    twin = add_surface(fake, "|hero:ROOT|hero:Body_GEO2|shape")
+    fake.members["browSG"].extend((tip, twin))
+    scope.extend((tip, twin))
+
+    def restored_scene():
+        # forceElement can reorder an SG. Preserve multiplicity and compare
+        # every member, plus the full node/connection/value snapshots.
+        snapshot = fake.snapshot()
+        for members in snapshot[1].values():
+            members.sort()
+        return snapshot
+
+    before = restored_scene()
+    parent = {"subject_root": "|hero:ROOT", "color": "Red", "excluded_pattern_paths": [fake.BODY_OWNER]}
+    nested = new_controller([{"subject_root": tip, "color": "Green"}, parent])
+    nested.apply()
+    for shape, rgb in ((tip, (0., 1., 0.)), (twin, (1., 0., 0.)), (fake.BODY, (0.5, 0.5, 0.5))):
+        assert fake.values[shader_for(shape) + ".color"] == [rgb]
+    assert fake.authored_eye_snapshot() == eyes
+    assert nested.finish()["restore_ok"] and restored_scene() == before
+
+    # Independent references may have the same leaf and even the same UUID.
+    # Resolve the exact path before accepting either saved UUID.
+    repeated = [{"subject_root": path, "color": color, "maya_uuid": "same-uuid"}
+                for path, color in ((tip, "Red"), (twin, "Green"))]
+    lookup = fake.ls
+    def shared_uuid(*args, **kwargs):
+        return ["same-uuid"] if kwargs.get("uuid") else lookup(*args, **kwargs)
+    with mock.patch.object(fake, "ls", side_effect=shared_uuid):
+        exact = new_controller(repeated)
+        assert exact.apply()["original_color_shape_count"] == 2
+        assert fake.values[shader_for(tip) + ".color"] == [(1., 0., 0.)]
+        assert fake.values[shader_for(twin) + ".color"] == [(0., 1., 0.)]
+        assert exact.finish()["restore_ok"] and restored_scene() == before
+        for invalid, reason in ((dict(repeated[1], subject_root=tip), "assigned more than once"),
+                                (dict(repeated[1], maya_uuid="stale"), "UUID changed"),
+                                (dict(repeated[1], subject_root="|removed|shape"), "unambiguous Maya target")):
+            try:
+                new_controller([repeated[0], invalid]).apply()
+            except RuntimeError as exc:
+                assert reason in str(exc) and restored_scene() == before
+            else:
+                raise AssertionError("Invalid Original binding accepted: " + reason)
+        try:
+            runner._read_job_bindings({"bindings": repeated})
+        except RuntimeError as exc:
+            assert "Duplicate Asset ID: shape" in str(exc)
+        else:
+            raise AssertionError("Mask must still reject duplicate asset IDs.")
+
+
+def check_translucent_color_split(folder):
+    catalog = json.loads((ROOT / "resources/picker/HMB_Marker_Catalog.json").read_text("utf-8"))
+    fake = EyeMidgrayCmds(folder)
+    other = add_surface(fake, "|hero:ROOT|second|shape")
+    fake.members["browSG"].append(other)
+    before = fake.snapshot()
+    controller = controller_for(fake, [fake.EYE_LEFT, fake.EYE_RIGHT, fake.BODY, fake.BROW, other])
+    controller.job.update(original_color_bindings=[{"subject_root": other, "color": "Green"}],
+                          marker_catalog_snapshot=catalog, marker_catalog_version=catalog["version"])
+    source = "EyeAlpha.outColor"
+    with mock.patch.object(runner, "_asset_transparency_map", return_value=source):
+        report = controller.apply()
+    assert report["spatial_transmission"] == {"browSG": source}
+    assert report["transparency_transfer_count"] == 1
+    for shape in (fake.BROW, other):
+        group, = fake.listSets(type=1, object=shape)
+        shader = fake.connections[group + ".surfaceShader"].split(".")[0]
+        assert fake.connections[shader + ".transparency"] == source
+    assert group != "browSG"
+    api = types.ModuleType("maya.api")
+    api.OpenMaya = types.ModuleType("maya.api.OpenMaya")
+    with mock.patch.dict(sys.modules, {"maya.api": api, "maya.api.OpenMaya": api.OpenMaya}), \
+            mock.patch.object(fake, "upAxis", return_value="y", create=True), \
+            mock.patch.object(runner, "_depth_mesh_api", side_effect=lambda path: (None, path, None)):
+        paths = {path for path, _ in runner._OriginalContactShadows(controller).paths}
+    assert fake.BODY in paths and not paths.intersection((fake.BROW, other))
+    assert controller.finish()["restore_ok"] and fake.snapshot() == before
+
 
 def check_set_viewport_still(mask, shader, surface_input, utility, color_input, control):
     # The same Set graph must work in both passes, regardless of shader type.
@@ -1534,6 +1668,7 @@ with tempfile.TemporaryDirectory(prefix="hmb-authored-eye-") as texture_root:
             raise AssertionError("Unreadable pass-set membership must fail before material edits.")
 
     check_original_colors(texture_directory)
+    check_translucent_color_split(texture_directory)
     eyes = EyeMidgrayCmds(texture_directory)
     original_eye_graph = eyes.authored_eye_snapshot()
     all_before = eyes.snapshot()

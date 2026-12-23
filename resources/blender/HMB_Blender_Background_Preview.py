@@ -436,6 +436,13 @@ def _bindings(job, objects, markers, *, original=False):
             "pattern": _clean(markers[color].get("pattern")),
             "picker_order": int(row.get("picker_order") or index),
         })
+        if original and row.get("excluded_pattern_paths"):
+            excluded = row["excluded_pattern_paths"]
+            if not isinstance(excluded, list) or not all(
+                isinstance(child, str) and child.startswith(full_path + "|") for child in excluded
+            ):
+                raise ValueError("Invalid Blender Original pattern subtree: " + full_path)
+            resolved[-1]["excluded_pattern_paths"] = excluded
     if not resolved and not original:
         raise RuntimeError("Assign at least one Blender object a solid marker before generating Mask.")
     return resolved
@@ -464,6 +471,11 @@ def _set_frame(scene, value):
 def _visible_geometry(bindings, objects, *, whole_scene, hidden=()):
     """Resolve the most specific assignment per visible object without hiding unassigned siblings."""
     marker_by_path = {row["full_dag_path"]: row for row in bindings}
+    # A pattern boundary is neutral in Original, while a deeper solid
+    # binding still wins by the same longest-path rule as Mask.
+    for row in bindings:
+        for path in row.get("excluded_pattern_paths", ()):
+            marker_by_path.setdefault(path, {})
     active = {}
     for path, obj in objects.items():
         if obj.type not in RENDER_TYPES:

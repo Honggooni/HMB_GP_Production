@@ -102,6 +102,7 @@ function renderLocked(state, shot = state.shot_uuid) {
 function shotStatus(state, shot) {
   if (renderLocked(state, shot.shot_uuid)) return " · 로동중... 수정불가";
   if (shot.busy) return " · 분석 중";
+  if (shot.needs_resend) return " · 재전송 필요";
   return shot.applied ? " · 완료" : "";
 }
 
@@ -354,7 +355,16 @@ const style = `
 `;
 
 function analysisStatus(state) {
-  if (!state.error && !state.status && !state.busy && state.slot?.sent) return "선택한 샷에 전송 완료";
+  if (!state.error && !state.busy) {
+    if (state.role === "before" && state.slot?.prompt_feedback) return state.slot.prompt_feedback;
+    if (state.slot?.needs_resend) {
+      const target = roleLabels[state.role] || "연결 대상";
+      return state.slot.analysis_pending || !state.slot.result?.cache_key
+        ? `원본이 변경됐습니다. 다시 분석한 후 ${target}에 보내세요.`
+        : `변경된 원본의 분석 결과를 확인한 후 ${target}에 다시 보내세요.`;
+    }
+    if (!state.status && state.slot?.sent) return "선택한 샷에 전송 완료";
+  }
   if (!state.error) return state.status || (state.slot?.result?.cache_hit ? "저장 결과 재사용" : "");
   const detail = state.status || state.error;
   return /[가-힣]/.test(detail) ? detail : "분석을 완료하지 못했습니다. 입력과 연결 상태를 확인하세요.";
@@ -475,7 +485,7 @@ ${escape(fieldText(field))}</textarea></label>`;
   // Replace the send target if another Shot or result arrives mid-gesture.
   const sendKey = JSON.stringify([state.channel_uuid, state.shot_uuid, role, slot.source_id, result.cache_key, result.manual_run_id,
     role === "before" && (slot.prompt_profile || "default")]);
-  const actions = `<div class="ha-bottom" data-ha-key="actions"><span class="ha-status" role="status" data-error="${Boolean(notice || state.error)}" title="${escape(state.error ? [state.status,state.error].filter(Boolean).join(" · ") : "")}">${escape(notice || analysisStatus(state))}</span>
+  const actions = `<div class="ha-bottom" data-ha-key="actions"><span class="ha-status" role="status" data-error="${Boolean(notice || state.error || (!busy && (slot.needs_resend || slot.prompt_feedback)))}" title="${escape(state.error ? [state.status,state.error].filter(Boolean).join(" · ") : "")}">${escape(notice || analysisStatus(state))}</span>
     ${busy ? `<button type="button" data-action="cancel"${disabled(locked || pending)}>분석 취소</button>` : ""}
     <button type="button" data-action="send" data-ha-key="send:${escape(sendKey)}" data-destination="${role}"${disabled(editDisabled || !canSend(state))}
       title="선택한 샷의 ${roleLabels[role]}에 현재 분석 결과를 ${slot.sent ? "다시 " : ""}보냅니다.">${sendLabels[role]}</button>

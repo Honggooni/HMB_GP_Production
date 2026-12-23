@@ -382,7 +382,7 @@ class RenderOptionMatrix(unittest.TestCase):
         self.assertEqual(set(frozen), set(SERVER_FUNCTIONS))
         for name, node in frozen.items():
             self.assertEqual(route.function_hash(node), SERVER_HASHES[name])
-        actual_path = Path("C:/API SERVER/app.py")
+        actual_path = route.SERVER_APP
         if actual_path.is_file():
             actual = {node.name: node for node in ast.parse(actual_path.read_text(encoding="utf-8-sig")).body
                       if isinstance(node, ast.FunctionDef) and node.name in SERVER_FUNCTIONS}
