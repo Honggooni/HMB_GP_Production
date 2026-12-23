@@ -19,6 +19,22 @@ const files = ["tone", "silent"].map((name, i) => {
     "-c:v", "libx264", "-movflags", "+faststart", target], {timeout: 30000});
   return fs.readFileSync(target);
 });
+// Eight grayscale stripes identify the actual decoded frame, independently
+// of HTMLMediaElement.currentTime. Six bits hold the frame number and the
+// seventh identifies the source, so a wrong decoder is detectable too.
+const marked = [0,1].map(source => {
+  const target = path.join(temp, "frames-" + source + ".mov");
+  const gray = Buffer.alloc(192*108*48);
+  for (let f=1;f<=48;f++) {
+    const code=f+64*source, row=Buffer.alloc(192);
+    for (let bit=0;bit<8;bit++) row.fill(code & (1<<bit) ? 235 : 18,24*bit,24*(bit+1));
+    gray.fill(row,(f-1)*192*108,f*192*108);
+  }
+  execFileSync(ffmpeg,["-nostdin","-n","-v","error","-f","rawvideo","-pix_fmt","gray","-s","192x108",
+    "-r","24","-i","pipe:0","-c:v","libx264","-pix_fmt","yuv420p","-movflags","+faststart",target],
+    {input:gray,timeout:30000});
+  return fs.readFileSync(target);
+});
 const browser = await nativeTestPlaywright().chromium.launch({
   headless: true, executablePath: nativeTestBrowserPath(), args: ["--mute-audio", "--disable-background-networking", "--enable-unsafe-swiftshader"]
 });
@@ -33,15 +49,17 @@ try {
     if (url.origin !== origin) return route.abort();
     if (url.pathname === "/") return route.fulfill({contentType:"text/html", body:'<!DOCTYPE html><meta charset="utf-8"><div id="holder" style="width:1320px;height:990px"></div>'});
     if (url.pathname === "/widget.js") return route.fulfill({contentType:"text/javascript", body:widget});
-    if (!/^\/external\/[0-7]\.mp4$/.test(url.pathname)) return route.abort();
-    const data = files[url.pathname.endsWith("1.mp4") ? 1 : 0];
+    const marker = /^\/external\/([67])\.mov$/.exec(url.pathname);
+    if (!marker && !/^\/external\/[0-7]\.mp4$/.test(url.pathname)) return route.abort();
+    const data = marker ? marked[Number(marker[1])-6] : files[url.pathname.endsWith("1.mp4") ? 1 : 0];
+    const contentType = marker ? "video/quicktime" : "video/mp4";
     const headers = {"Accept-Ranges":"bytes", "Content-Length":String(data.length)};
     const range = /^bytes=(\d+)-(\d*)$/.exec(route.request().headers().range || "");
-    if (!range) return route.fulfill({headers, contentType:"video/mp4", body:data});
+    if (!range) return route.fulfill({headers, contentType, body:data});
     const start = Number(range[1]), end = range[2] ? Math.min(data.length, Number(range[2])+1) : data.length;
     headers["Content-Range"] = "bytes " + start + "-" + (end-1) + "/" + data.length;
     headers["Content-Length"] = String(end - start);
-    return route.fulfill({status:206, headers, contentType:"video/mp4", body:data.subarray(start, end)});
+    return route.fulfill({status:206, headers, contentType, body:data.subarray(start, end)});
   });
   await page.goto(origin);
   await page.evaluate(async () => {
@@ -906,12 +924,28 @@ try {
   assert.ok(await isPlaying());
   // Observe the first decoded frame sent to the cut monitor, including a
   // discontinuous repeat of A and a one-frame insert from B. No FPS deadline.
-  const ranges = [["clip0",2,5],["clip0",35,37],["clip1",18,18],["clip0",8,10]];
+  const ranges = [[6,2,5],[6,35,37],[7,18,18],[6,8,10]];
   await page.evaluate(cuts=>{
     const canvas=document.querySelector('canvas[aria-label="편집 영상"]');
     const gl=canvas.getContext("webgl2"), ctx=gl || canvas.getContext("2d");
     const fn=gl?"texImage2D":"drawImage", draw=ctx[fn];
-    const first=[], flashes=[], message=document.querySelector("[data-cut-screen] > .ct-message");
+    const first=[], pixels=[], flashes=[], message=document.querySelector("[data-cut-screen] > .ct-message");
+    const active=()=>[...document.querySelectorAll(".ct-clip")].findIndex(b=>b.getAttribute("aria-pressed")==="true");
+    // Read synchronously while the non-preserved WebGL drawing buffer is valid.
+    const readFrame=()=>{
+      const i=active();
+      if(i<0 || pixels[i]!==undefined)return;
+      const w=canvas.width, y=Math.floor(canvas.height/2);
+      const row=gl ? new Uint8Array(w*4) : ctx.getImageData(0,y,w,1).data;
+      if(gl) gl.readPixels(0,y,w,1,gl.RGBA,gl.UNSIGNED_BYTE,row);
+      let code=0;
+      for(let bit=0;bit<8;bit++) if(row[4*Math.floor(w*(bit+.5)/8)]>128) code|=1<<bit;
+      pixels[i]=code;
+    };
+    if(gl){
+      const render=gl.drawArrays;
+      gl.drawArrays=function(...args){const result=render.apply(this,args);readFrame();return result;};
+    }
     const observer=new MutationObserver(()=>{
       if (first[0] && !message.hidden && message.textContent) flashes.push(message.textContent);
     });
@@ -919,21 +953,26 @@ try {
     ctx[fn]=function(...args){
       const result=draw.apply(this,args), media=gl?args.at(-1):args[0];
       if (media instanceof HTMLVideoElement) {
-        const i=[...document.querySelectorAll(".ct-clip")].findIndex(b=>b.getAttribute("aria-pressed")==="true");
+        const i=active();
         if (i>=0 && !first[i]) first[i]=[new URL(media.src).pathname,
           1+Math.floor(media.currentTime*24+.0001),!media.seeking && media.readyState>=2];
+        if (!gl) readFrame();
       }
       return result;
     };
-    window.finishCutSequence=()=>{observer.disconnect();delete ctx[fn];return {first,flashes};};
-    window.echo({revision:window.last.revision+1,timeline:cuts.map(([id,b,e])=>({id,b,e,mute:true}))});
+    window.finishCutSequence=()=>{observer.disconnect();delete ctx[fn];if(gl)delete gl.drawArrays;return {first,pixels,flashes};};
+    const gallery=[6,7].map(n=>({...window.last.shot,id:"marker"+n,name:n+".mov",path:"C:/test/"+n+".mov",
+      url:location.origin+"/external/"+n+".mov",fps:24,frames:48,duration:2}));
+    window.echo({revision:window.last.revision+1,gallery,source:gallery[0],
+      timeline:cuts.map(([n,b,e])=>({id:"marker"+n,b,e,mute:true}))});
     document.querySelector(".ct-clip").click();
   },ranges);
   await page.waitForFunction(()=>!document.querySelector("[data-hmb-cut-playing]") &&
     document.querySelector(".ct-item:last-child .ct-clip[aria-pressed=true]") &&
     document.querySelector(".ct-position").textContent.endsWith("F10"));
   const sequence=await page.evaluate(()=>window.finishCutSequence());
-  assert.deepEqual(sequence.first,ranges.map(([id,b])=>["/external/"+id.slice(4)+".mp4",b,true]));
+  assert.deepEqual(sequence.first,ranges.map(([n,b])=>["/external/"+n+".mov",b,true]));
+  assert.deepEqual(sequence.pixels,ranges.map(([n,b])=>b+64*(n-6)),"The monitor must display each cut's exact first frame");
   assert.deepEqual(sequence.flashes,[],"A cut handoff must not cover the previous picture with a loading message");
   await page.evaluate(() => window.ctrl.cleanup());
   assert.equal(await el("#holder").innerHTML(), "");
@@ -946,7 +985,7 @@ try {
     duplicateClips:true, playbackBoundary:true, split:true, grade:true, lock:true, cleanup:true,
     editDuringGeneration:true, nativeLock:true, exportLock:true, activityStages:6, activityControls:true,
     refreshGallery:true, retainedPlayhead:true, unavailableSource:true, backgroundArrival:true,
-    monitorClick:true, centeredToggle:true, comparisonDrag:true, decodedCutStarts:true, startup}));
+    monitorClick:true, centeredToggle:true, comparisonDrag:true, decodedCutStarts:true, cutStartPixels:sequence.pixels, startup}));
 } finally {
   await browser.close();
 }

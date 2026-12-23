@@ -2415,6 +2415,9 @@ function hmbMountCutEditor(root, options) {
   const current = () => clips[index];
   const source = clip => sources.get(clip?.id);
   const frameSeconds = (s, f) => (f - 1) / s.fps;
+  // Seeking to an exact fractional PTS can round down to the previous picture.
+  // Seek just inside the sample. Keep the edit clock and frame 1 at exact time.
+  const seekSeconds = (s, f) => f <= 1 ? 0 : frameSeconds(s,f) + Math.min(.001, .1/s.fps);
   const accent = s => HMB_COLOR_LUT_SHOT_PALETTE[s.number] || "#8e99b0";
   const label = s => {
     const full = s.shot_name || s.name || "영상";
@@ -2488,7 +2491,7 @@ function hmbMountCutEditor(root, options) {
       };
       sampleDone = () => finish(false,true);
       const seek = () => {
-        const time = Math.min(frameSeconds(s,job.frame), Math.max(0, v.duration - .001));
+        const time = Math.min(seekSeconds(s,job.frame), Math.max(0, v.duration - .001));
         if (v.readyState >= 2 && Math.abs(v.currentTime-time)<.0001 && !v.seeking) return finish(true);
         v.addEventListener("seeked",()=>finish(true),{signal:abort.signal});
         v.currentTime = time;
@@ -2771,8 +2774,8 @@ function hmbMountCutEditor(root, options) {
     const v=createVideo();
     v.onloadedmetadata=()=>{
       if (v!==video && v!==spare) return;
-      const target=frameSeconds(s,v===video?displayedFrame():f);
-      if (Math.abs(v.currentTime-target)>.001) v.currentTime=target;
+      const target=seekSeconds(s,v===video?displayedFrame():f);
+      if (Math.abs(v.currentTime-target)>.0001) v.currentTime=target;
     };
     v.onloadeddata=v.onseeked=()=>{if(v===video)draw();};
     v.onerror=()=>{if(v===video&&!disposed){stop();disableTransport(play,true);showMessage("원본 영상이나 미리보기 경로를 확인하세요.");}};
@@ -2791,7 +2794,7 @@ function hmbMountCutEditor(root, options) {
     q(".ct-playing").title=title(s);
     timeUI();
     if (!s.url) {stop();release(video);video=null;showMessage("원본 미리보기를 사용할 수 없습니다.");draw();return;}
-    const target=frameSeconds(s,displayedFrame());
+    const target=seekSeconds(s,displayedFrame());
     const prepared=spare?.src===s.url && spareFrame===displayedFrame() && !spare.error;
     if(video?.src!==s.url || (handoff && prepared)){
       const old=video;
@@ -2800,7 +2803,7 @@ function hmbMountCutEditor(root, options) {
       else video=prepareVideo(s,displayedFrame());
       release(old);
     }
-    if(video.readyState>=1 && Math.abs(video.currentTime-target)>.001) video.currentTime=target;
+    if(video.readyState>=1 && Math.abs(video.currentTime-target)>.0001) video.currentTime=target;
     syncPlayback();
     draw();
   }
