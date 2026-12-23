@@ -758,6 +758,183 @@ try {
   await el("[data-cut-load]").click();
   assert.deepEqual(await page.evaluate(() => window.commands.map(c=>[c.action,c.gallery===true])),
     [["refresh_cut_gallery",false],["browse_video",true]]);
+
+  // A Generator can start on the bound Shot while the editor is already playing.
+  // Its lock arrives independently of the LUT revision and the LUT's own work.
+  const binding = {channel_uuid:"cut-channel",shot_uuid:"cut-shot"};
+  await page.evaluate(shot => {
+    const gallery = window.savedSources.slice(0,2).map(source=>({...source,shot_uuid:shot.shot_uuid}));
+    window.commands.length=0;
+    window.echo({revision:window.last.revision+1,shot,project_id:"cut-project",
+      shot_catalog:{schema:"hmb-shot-routing-catalog",version:1,publisher_instance_uuid:"cut-publisher",
+        channel_uuid:shot.channel_uuid,generation:1,metadata_sha256:"a".repeat(64),
+        shots:[{shot_uuid:shot.shot_uuid,number:1,name:"e202s001c001",revision:1}]},
+      source:{...gallery[0],...shot},gallery,timeline:[{id:gallery[0].id,b:1,e:48}]});
+    document.querySelector(".ct-clip").click();
+    window.echo({shot_edit_locks:[shot]});
+  },binding);
+  assert.equal(await el("[data-shot-selector]").inputValue(),"__hmb_binding__");
+  assert.doesNotMatch(await el("[data-status]").textContent(),/읽기 전용|read only/i);
+  const activity = el("[data-lut-activity]");
+  assert.equal(await activity.count(),1);
+  assert.ok(await activity.isHidden(),"A Generator lock alone is not a LUT operation");
+  assert.ok(await isPlaying(),"A Generator lock must not stop an active cut");
+  await page.waitForFunction(()=>!document.querySelector(".ct-position").textContent.endsWith("F1"));
+  await el("[data-cut-play]").click();
+  await el(".ct-in").first().press("ArrowRight");
+  assert.equal((await timeline())[0].b,2);
+  await el(".ct-source").nth(1).dblclick();
+  assert.deepEqual((await timeline()).map(c=>[c.id,c.b,c.e]),[["clip0",2,48],["clip1",1,48]]);
+  await el("[data-adjust=contrast]").press("ArrowRight");
+  await page.waitForFunction(()=>window.last.timeline[1].g.contrast===.25);
+  await el("[data-cut-copy]").click();
+  const editedDuringGeneration = await timeline();
+  assert.ok(editedDuringGeneration.every(c=>c.g.enabled && c.g.contrast===.25));
+  await el(".ct-refresh").click();
+  await el(".ct-load").click();
+  assert.deepEqual(await page.evaluate(()=>window.commands.map(c=>[c.action,c.gallery===true,c.state.shot.shot_uuid])),
+    [["refresh_cut_gallery",false,binding.shot_uuid],["browse_video",true,binding.shot_uuid]]);
+  assert.deepEqual(await page.evaluate(()=>window.last.shot_edit_locks),[binding]);
+
+  // Native locking and this LUT's own export still protect the current edit.
+  const protectedControls = [".ct-in",".ct-delete",".ct-refresh",".ct-load","[data-cut-copy]"];
+  await page.evaluate(()=>window.ctrl.update({...window.opts,value:window.last,disabled:true}));
+  for (const selector of [...protectedControls,"[data-adjust=contrast]"]) assert.ok(await el(selector).first().isDisabled(),selector);
+  await page.evaluate(()=>window.echo({}));
+  for (const selector of protectedControls) assert.ok(await el(selector).first().isEnabled(),selector);
+  await page.evaluate(()=>window.echo({status:{phase:"exporting"},revision:window.last.revision+1}));
+  for (const selector of protectedControls) assert.ok(await el(selector).first().isDisabled(),selector);
+  assert.ok(await el("[data-action=export]").isDisabled());
+  await page.evaluate(()=>window.echo({status:{phase:"idle"},revision:window.last.revision+1}));
+  for (const selector of protectedControls) assert.ok(await el(selector).first().isEnabled(),selector);
+
+  // The host reports output stages without advancing the authored edit revision.
+  await selectAndPause(el(".ct-clip").first());
+  await el("[data-view=graded]").click();
+  await monitor.hover();
+  const activityRevision = await page.evaluate(()=>window.last.revision);
+  const layoutBoxes = () => page.evaluate(()=>[".cl-screen",".ct-gallery",".ct-rail"].map(selector=>{
+    const {x,y,width,height}=document.querySelector(selector).getBoundingClientRect();
+    return [x,y,width,height];
+  }));
+  const idleBoxes = await layoutBoxes();
+  const stage = async (patch,name,label,percent=null) => {
+    await page.evaluate(p=>window.echo(p),patch);
+    assert.deepEqual(await layoutBoxes(),idleBoxes,"Activity must not move the preview or timeline");
+    assert.equal(await activity.isVisible(),!!name,JSON.stringify(patch));
+    if (!name) return;
+    assert.equal(await activity.getAttribute("data-stage"),name);
+    assert.match(await activity.locator("[data-activity-label]").innerText(),label);
+    assert.ok(await el("[data-status]").isHidden(),"Do not repeat the running status in the timeline");
+    assert.equal(await el(".hmb-color-lut progress").count(),1);
+    const bar = activity.locator("progress"), value = activity.locator("[data-activity-percent]");
+    assert.ok(await bar.isVisible());
+    if (percent===null) {
+      assert.equal(await bar.evaluate(p=>p.position),-1,"No stale 100% after encoding");
+      assert.ok(await value.isHidden() || !(await value.innerText()).includes("%"));
+    } else {
+      assert.equal(await bar.evaluate(p=>Math.round(p.position*100)),percent);
+      assert.ok(await value.isVisible());
+      assert.equal((await value.innerText()).trim(),percent+"%");
+    }
+  };
+  await stage({status:{phase:"working",message:"원본 영상 인코딩 중…",progress:.375}},"encoding",/인코딩/,38);
+  const overlay = await activity.evaluate(async panel=>{
+    const screen=panel.closest(".cl-screen"), icon=screen.querySelector("[data-preview-toggle]");
+    await Promise.allSettled(icon.getAnimations().map(a=>a.finished));
+    const area=screen.getBoundingClientRect(), box=panel.getBoundingClientRect(), css=getComputedStyle(panel);
+    const play=icon.getBoundingClientRect();
+    const alpha=Number(/^rgba\(.*?,\s*([\d.]+)\)$/.exec(css.backgroundColor)?.[1]);
+    return {centered:Math.abs(box.x+box.width/2-area.x-area.width/2)<2 &&
+        Math.abs(box.y+box.height/2-area.y-area.height/2)<2,
+      translucent:alpha>0 && alpha<1,passThrough:css.pointerEvents==="none",
+      noOverlap:!icon.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}) ||
+        play.right<=box.left || play.left>=box.right || play.bottom<=box.top || play.top>=box.bottom};
+  });
+  assert.deepEqual(overlay,{centered:true,translucent:true,passThrough:true,noOverlap:true});
+  await monitor.click();
+  assert.ok(await isPlaying(),"Click through the centered activity indicator");
+  await page.keyboard.press("Space");
+  assert.ok(!await isPlaying());
+  await el("[data-view=compare]").click();
+  const activeHandle = await wipe.boundingBox(), activeMonitor = await monitor.boundingBox();
+  const y = activeHandle.y+activeHandle.height/2;
+  await page.mouse.move(activeHandle.x+activeHandle.width/2,y);
+  await page.mouse.down();
+  await page.mouse.move(activeMonitor.x+activeMonitor.width*.3,y,{steps:5});
+  await page.mouse.up();
+  assert.ok(Math.abs(Number(await wipe.getAttribute("aria-valuenow"))-30)<=1);
+  assert.ok(!await isPlaying() && await activity.isVisible());
+  await el("[data-view=graded]").click();
+  await stage({status:{phase:"working",message:"영상 저장 중…",progress:1}},"saving",/저장/);
+  await stage({status:{phase:"complete",progress:1},web_upload:{phase:"uploading",reason:"웹 업로드 중…"}},
+    "uploading",/업로드/);
+  await stage({web_upload:{phase:"complete"},lut_activity:"publishing"},"publishing",/게시/);
+  await stage({lut_activity:"checking"},"checking",/확인/);
+  await stage({lut_activity:"review"},"review",/미리보기/);
+  await stage({lut_activity:""});
+  for (const phase of ["error","cancelled"]) {
+    await stage({status:{phase:"complete",progress:1},lut_activity:"publishing"},"publishing",/게시/);
+    await stage({lut_activity:"",status:{phase,message:"영상 저장 중단"}});
+    assert.ok(await el("[data-status]").isVisible());
+  }
+  assert.equal(await page.evaluate(()=>window.last.revision),activityRevision);
+  await page.evaluate(()=>window.echo({shot_edit_locks:[],status:{phase:"idle"},web_upload:{}}));
+  assert.deepEqual(await timeline(),editedDuringGeneration);
+  assert.equal(await page.evaluate(()=>window.commands.length),2);
+  // Receiving a completed take is asynchronous. Its probe, card and eventual
+  // MOV preview must not interrupt playback of the already edited media.
+  await el(".ct-clip").first().click();
+  const arrival = await page.evaluate(() => {
+    const card = document.querySelector(".ct-clip");
+    const playing = () => !!document.querySelector("[data-hmb-cut-playing]");
+    const update = patch => window.echo({...patch,revision:window.last.revision+1});
+    update({source:{},status:{phase:"probing"}});
+    const probing = playing() && !document.querySelector(".ct-in").disabled &&
+      !document.querySelector("[data-cut-copy]").disabled && document.querySelector("[data-action=export]").disabled;
+    const take={...window.savedSources[2],...window.last.shot};
+    update({source:take,status:{phase:"idle"},gallery:[...window.last.gallery,take]});
+    const appended = playing();
+    const ready={...take,url:take.url+"?preview=ready"};
+    update({source:ready,gallery:[...window.last.gallery.slice(0,-1),ready]});
+    return {probing,appended,ready:playing(),sameClip:card.isConnected};
+  });
+  assert.deepEqual(arrival,{probing:true,appended:true,ready:true,sameClip:true});
+  assert.deepEqual(await timeline(),editedDuringGeneration);
+  assert.equal(await el(".ct-source").count(),3);
+  await el(".ct-source").last().click();
+  assert.ok(await isPlaying());
+  // Observe the first decoded frame sent to the cut monitor, including a
+  // discontinuous repeat of A and a one-frame insert from B. No FPS deadline.
+  const ranges = [["clip0",2,5],["clip0",35,37],["clip1",18,18],["clip0",8,10]];
+  await page.evaluate(cuts=>{
+    const canvas=document.querySelector('canvas[aria-label="편집 영상"]');
+    const gl=canvas.getContext("webgl2"), ctx=gl || canvas.getContext("2d");
+    const fn=gl?"texImage2D":"drawImage", draw=ctx[fn];
+    const first=[], flashes=[], message=document.querySelector("[data-cut-screen] > .ct-message");
+    const observer=new MutationObserver(()=>{
+      if (first[0] && !message.hidden && message.textContent) flashes.push(message.textContent);
+    });
+    observer.observe(message,{childList:true,attributes:true,attributeFilter:["hidden"]});
+    ctx[fn]=function(...args){
+      const result=draw.apply(this,args), media=gl?args.at(-1):args[0];
+      if (media instanceof HTMLVideoElement) {
+        const i=[...document.querySelectorAll(".ct-clip")].findIndex(b=>b.getAttribute("aria-pressed")==="true");
+        if (i>=0 && !first[i]) first[i]=[new URL(media.src).pathname,
+          1+Math.floor(media.currentTime*24+.0001),!media.seeking && media.readyState>=2];
+      }
+      return result;
+    };
+    window.finishCutSequence=()=>{observer.disconnect();delete ctx[fn];return {first,flashes};};
+    window.echo({revision:window.last.revision+1,timeline:cuts.map(([id,b,e])=>({id,b,e,mute:true}))});
+    document.querySelector(".ct-clip").click();
+  },ranges);
+  await page.waitForFunction(()=>!document.querySelector("[data-hmb-cut-playing]") &&
+    document.querySelector(".ct-item:last-child .ct-clip[aria-pressed=true]") &&
+    document.querySelector(".ct-position").textContent.endsWith("F10"));
+  const sequence=await page.evaluate(()=>window.finishCutSequence());
+  assert.deepEqual(sequence.first,ranges.map(([id,b])=>["/external/"+id.slice(4)+".mp4",b,true]));
+  assert.deepEqual(sequence.flashes,[],"A cut handoff must not cover the previous picture with a loading message");
   await page.evaluate(() => window.ctrl.cleanup());
   assert.equal(await el("#holder").innerHTML(), "");
   assert.deepEqual(clipped, [], "The status and timeline must fit every supported size");
@@ -767,8 +944,9 @@ try {
     reviewLoop:true, redo:true, mixedFPS:true, exclusiveSelection:true, fullSourcePlayback:true, clickRestart:true,
     emptyPanels:3, resizeCases:sizes.length, zoom:0.72, ripple:true, undo:true, audio:true,
     duplicateClips:true, playbackBoundary:true, split:true, grade:true, lock:true, cleanup:true,
-    refreshGallery:true, retainedPlayhead:true, unavailableSource:true,
-    monitorClick:true, centeredToggle:true, comparisonDrag:true, startup}));
+    editDuringGeneration:true, nativeLock:true, exportLock:true, activityStages:6, activityControls:true,
+    refreshGallery:true, retainedPlayhead:true, unavailableSource:true, backgroundArrival:true,
+    monitorClick:true, centeredToggle:true, comparisonDrag:true, decodedCutStarts:true, startup}));
 } finally {
   await browser.close();
 }

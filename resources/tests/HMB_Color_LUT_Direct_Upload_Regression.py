@@ -7,6 +7,34 @@ import HMB_Color_LUT_Manual_Upload_Regression as fixture
 import HMBColorLUTLibrary as target
 
 class DirectUploadRegression(fixture.ManualLUTRegression):
+    def assert_activity_finished(self, *steps, saved=False):
+        # Read the actual widget publications, including when the old upload
+        # readiness context no longer matches a just-saved export.
+        views = [call.args[1] for call in self.node.publish_update_to_parameter.call_args_list
+                 if call.args[0] == target.UI]
+        seen = []
+        for view in views:
+            stage = view.get("lut_activity")
+            if stage in steps and (not seen or seen[-1] != stage):
+                if saved:
+                    self.assertEqual(view["status"]["phase"], "complete")
+                    self.assertTrue(Path(view["result"]["path"]).is_file())
+                seen.append(stage)
+        self.assertEqual(seen, list(steps))
+        self.assertFalse(views[-1].get("lut_activity"))
+        self.assertNotIn("lut_activity", self.node._hmb_color_lut_state)
+
+    def test_upload_cancel_before_worker_starts_clears_activity(self):
+        self.ready()
+        with mock.patch.object(self.node, "_upload_request") as send:
+            self.node._command({"id": "queued-upload", "action": "upload_web",
+                                "state": copy.deepcopy(self.node._hmb_color_lut_state)})
+            self.node._command({"id": "cancel-upload", "action": "cancel"})
+            self.fixture.drain()
+            send.assert_not_called()
+        self.assert_activity_finished("uploading")
+        self.assertNotEqual(self.node._web_upload["phase"], "uploading")
+
     def test_receipt_recovery_obeys_server_handoff(self):
         self.cap.update(client_review_media="client-v1", workstation_review_media="pc-v1")
         context = self.ready()
@@ -131,6 +159,7 @@ class DirectUploadRegression(fixture.ManualLUTRegression):
              mock.patch.object(self.node, '_upload_request', side_effect=lambda c, **_: self.ack(c)) as send, \
              mock.patch.object(self.node, '_upload_review_media') as attach:
             self.upload()
+            self.assert_activity_finished("uploading", "review")
             self.ready()
             self.upload('repeat-completed')
             send.assert_called_once()
@@ -143,10 +172,12 @@ class DirectUploadRegression(fixture.ManualLUTRegression):
         self.cap['client_review_media'] = 'client-v1'
         context = self.ready()
         target._write_upload_receipt(context['receipt_id'], {'phase':'unknown','client_review_media':'client-v1'})
+        self.node._web_upload.update(phase="unknown")
         with mock.patch('_hmb_color_lut.make_review_media') as encode, \
              mock.patch.object(self.node, '_upload_request', side_effect=lambda c, **_: self.ack(c)) as send, \
              mock.patch.object(self.node, '_upload_review_media') as attach:
             self.upload()
+            self.assert_activity_finished("checking")
             send.assert_called_once()
             self.assertTrue(send.call_args.kwargs['retrieve'])
             encode.assert_not_called()
@@ -259,6 +290,7 @@ class DirectUploadRegression(fixture.ManualLUTRegression):
              mock.patch.object(self.node, '_upload_request', side_effect=post) as send, \
              mock.patch.object(self.node, '_upload_review_media') as attach:
             self.chain('grade-and-publish')
+            self.assert_activity_finished("uploading", "review", saved=True)
             self.chain('repeat-graded-publish')
             grade.assert_called_once()
             review.assert_called_once()
@@ -336,7 +368,9 @@ class DirectUploadRegression(fixture.ManualLUTRegression):
              mock.patch.object(self.node,'_upload_request',side_effect=transport), \
              mock.patch('_hmb_color_lut.make_review_media', return_value=(None, None)) as review, \
              mock.patch.object(self.node,'_upload_review_media') as attach:
-            self.chain('first-export');self.chain('retrieve-export')
+            self.chain('first-export')
+            self.assert_activity_finished("uploading", saved=True)
+            self.chain('retrieve-export')
             review.assert_called_once()
             attach.assert_not_called()
         self.assertEqual(encoded.call_count,1)

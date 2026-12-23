@@ -105,7 +105,6 @@ export function hmbColorLUTState(input = {}) {
   const projects = (Array.isArray(s.upload_projects) ? s.upload_projects : []).slice(0, 101).map(uploadProject).filter(Boolean);
   const manualReady = manualProject.id && projects.some(p => p.id === manualProject.id && p.name === manualProject.name) && source.path;
   return { schema_version: 1, revision: Math.max(0, Math.trunc(finite(s.revision))), language: "ko",
-    shot_edit_locks: Array.isArray(s.shot_edit_locks) ? s.shot_edit_locks : [],
     claimed_lut_shots: Array.isArray(s.claimed_lut_shots) ? s.claimed_lut_shots : [],
     binding_shot: { channel_uuid: clean(s.binding_shot?.channel_uuid, 128), shot_uuid: clean(s.binding_shot?.shot_uuid, 128) },
     shot, shot_catalog: catalog, project_id: clean(s.project_id), project: record(s.project), preset_name: clean(s.preset_name, 80), preset_id: clean(s.preset_id, 128), profiles,
@@ -136,6 +135,7 @@ export function hmbColorLUTState(input = {}) {
     sound: { connected: record(s.sound).connected === true, revision: clean(record(s.sound).revision, 128) },
     output: { codec: ["hevc10", "prores", "ffv1"].includes(output.codec) ? output.codec : "hevc10", manual_output_enabled: output.manual_output_enabled === true, path: clean(output.path) },
     status: { phase: clean(status.phase, 40) || "idle", message: clean(status.message), progress: clamp(finite(status.progress)) },
+    lut_activity: ["checking","uploading","review","publishing"].includes(s.lut_activity) ? s.lut_activity : "",
     web_upload: { enabled: upload.enabled === true && Boolean(shot.shot_uuid || manualReady), phase: clean(upload.phase, 32), reason: clean(upload.reason, 512),
       ...(shot.shot_uuid && upload.published_shot?.channel_uuid === shot.channel_uuid
         && upload.published_shot?.shot_uuid === shot.shot_uuid && ["complete", "media_retry", "ready"].includes(upload.phase)
@@ -345,7 +345,6 @@ export function hmbRenderColorLUTWidget(input = {}) {
     <small data-text="soundNote">${t.soundNote}</small>
   </div>`;
   return `<style>
-.hmb-color-lut[data-render-locked="true"] .cl-grade,.hmb-color-lut[data-render-locked="true"] .cl-output{filter:grayscale(1)!important}
 .hmb-color-lut :is(button:disabled,[role="button"][aria-disabled="true"],button[inert]){filter:grayscale(1)!important;cursor:not-allowed}
 .hmb-color-lut{--cl-accent:${accent};--cl-rgb:${accent.slice(1).match(/../g).map((x) => parseInt(x, 16)).join(",")};--cl-bg:#090c16;--cl-panel:#0f1726;--cl-line:#283347;--cl-muted:#a7b3c6;color:#e8eef7;font-family:"Pretendard Variable",Pretendard,Inter,"Noto Sans KR",system-ui,-apple-system,"Segoe UI",sans-serif;font-size:12px;line-height:1.45;background:var(--cl-bg);border:1px solid rgba(var(--cl-rgb),.5);border-radius:11px;overflow:auto;width:100%;height:100%;min-height:640px;container:cl-frame / size;color-scheme:dark;box-shadow:0 8px 24px #0004}
 .hmb-color-lut *{box-sizing:border-box}.hmb-color-lut [hidden]{display:none!important}.hmb-color-lut :is(button,input,select):not([data-hmb-native-identity] *,[data-hmb-native-actions] *){font:inherit}.hmb-color-lut :is(button,select,input[type=text]):not([data-hmb-native-identity] *,[data-hmb-native-actions] *){min-height:32px;border:1px solid #344057;border-radius:6px;background:#0b111d;color:#edf2fa;padding:5px 9px}.hmb-color-lut button:not([data-hmb-native-identity] *,[data-hmb-native-actions] *){cursor:pointer}.hmb-color-lut :disabled:not([data-hmb-native-identity] *,[data-hmb-native-actions] *){opacity:.5;cursor:default}.hmb-color-lut :focus-visible:not([data-hmb-native-identity] *,[data-hmb-native-actions] *){outline:2px solid var(--cl-accent);outline-offset:2px}.hmb-color-lut button:not([data-hmb-native-identity] *,[data-hmb-native-actions] *)[aria-pressed=true]{border-color:var(--cl-accent);background:rgba(var(--cl-rgb),.19)}.hmb-color-lut label{min-width:0}
@@ -410,6 +409,17 @@ export function hmbRenderColorLUTWidget(input = {}) {
 .hmb-color-lut [data-preview-toggle][data-action=pause]{animation:hmb-lut-hide-pause .22s ease .55s forwards}
 @keyframes hmb-lut-hide-pause{to{opacity:0}}
 .hmb-color-lut .cl-screen .cl-seam,.hmb-color-lut .cl-screen .cl-label{z-index:4}
+.hmb-color-lut [data-lut-activity]{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);z-index:6;width:min(62%,570px);padding:clamp(12px,1.55cqw,26px) clamp(16px,2cqw,34px);display:grid;grid-template-columns:1fr auto;align-items:center;gap:clamp(8px,1cqw,15px);border:1px solid #ffffff45;border-radius:clamp(10px,1cqw,18px);background:rgba(7,14,29,.78);box-shadow:0 6px 28px #0003;color:#fff;font-size:clamp(16px,1.8cqw,30px);font-weight:700;line-height:1.25;pointer-events:none;user-select:none}
+.hmb-color-lut [data-lut-activity] *{pointer-events:none}
+.hmb-color-lut [data-activity-percent]{font-variant-numeric:tabular-nums;color:#91f6e2}
+.hmb-color-lut [data-progress]{grid-column:1/-1;width:100%;height:clamp(6px,.6cqw,10px);border:0;border-radius:12px;overflow:hidden;appearance:none;background:#ffffff35;accent-color:#6ce8d0}
+.hmb-color-lut [data-progress]::-webkit-progress-bar{background:transparent}
+.hmb-color-lut [data-progress]::-webkit-progress-value{background:#6ce8d0;border-radius:12px}
+.hmb-color-lut [data-progress]:indeterminate{background:linear-gradient(90deg,transparent,#6ce8d0,transparent) 0 0/55% 100% no-repeat,#ffffff35;animation:hmb-lut-working 1.5s ease-in-out infinite alternate}
+@keyframes hmb-lut-working{from{background-position:-45% 0}to{background-position:145% 0}}
+@media (prefers-reduced-motion:reduce){.hmb-color-lut [data-progress]:indeterminate{animation:none;background-position:50% 0}}
+.hmb-color-lut .cl-screen:has([data-lut-activity]:not([hidden])) [data-preview-toggle]{visibility:hidden}
+.hmb-color-lut .cl-screen:has([data-lut-activity]:not([hidden])) .cl-seam button{top:18%;transform:translateY(-50%)}
 .hmb-color-lut .cl-work{grid-template-columns:minmax(0,2fr) minmax(320px,1fr);gap:10px;padding:6px 12px}
 .hmb-color-lut .cl-panel-head,.hmb-color-lut .cl-grade-body{padding:6px 10px}
 .hmb-color-lut .cl-panel-head{min-height:36px}
@@ -446,7 +456,7 @@ export function hmbRenderColorLUTWidget(input = {}) {
 <header class="cl-head group"><div class="cl-mark" aria-hidden="true">CL</div><div class="cl-brand"><strong>HMB Color LUT</strong><small data-text="subtitle">${t.subtitle}</small></div><div class="cl-native-identity" data-hmb-native-identity></div><div class="cl-native-actions nodrag" data-hmb-native-actions></div><label class="cl-shot-shell nodrag"><select data-shot-selector aria-label="${t.shot}">${shotMarkup(s)}</select></label></header>
 <div class="cl-input nodrag"><span class="cl-dot"></span><span class="cl-source" data-source></span><small data-source-revision></small><button data-action="browse_video" type="button" style="display:none">${label("browse")}</button></div>
 <div data-cut-gallery class="nodrag nowheel"></div>
-<main class="cl-work nodrag"><section class="cl-preview"><div class="cl-panel-head">${label("preview")}<div class="cl-mode">${["original", "compare", "graded", "boundary"].map((view) => `<button type="button" data-view="${view}" aria-pressed="${view === "compare"}">${view==="boundary"?(s.language==="ko"?"컷 경계":"Boundary"):label(view)}</button>`).join("")}</div></div><div class="cl-screen"><canvas data-preview width="960" height="540" role="img" aria-label="${t.preview}"></canvas><div data-cut-screen></div><span data-preview-toggle hidden aria-hidden="true"></span><div class="cl-seek"><input data-seek type="range" min="0" max="0" value="0" step="1" aria-label="${t.seek}" disabled><input aria-label="편집본 재생 위치" class="ct-scrub" type="range" min="0" step="1" max="0" value="0"></div><span class="cl-label cl-before" data-text="original">${t.original}</span><span class="cl-label cl-after" data-text="graded">${t.graded}</span><div class="cl-seam"><button type="button" data-wipe-handle role="slider" aria-label="${t.wipe}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50">↔</button></div><div class="cl-empty" data-empty>${cutHint("preview", "영상 미리보기", t.empty)}</div></div><div data-cut-transport></div><div class="cl-transport"><div class="cl-player-row"><button data-play type="button" disabled>${t.play}</button><button data-step type="button" disabled>${label("step")}</button><small data-frame></small></div></div><div class="cl-note"><span data-preview-note></span>${label("live")}</div></section>
+<main class="cl-work nodrag"><section class="cl-preview"><div class="cl-panel-head">${label("preview")}<div class="cl-mode">${["original", "compare", "graded", "boundary"].map((view) => `<button type="button" data-view="${view}" aria-pressed="${view === "compare"}">${view==="boundary"?(s.language==="ko"?"컷 경계":"Boundary"):label(view)}</button>`).join("")}</div></div><div class="cl-screen"><canvas data-preview width="960" height="540" role="img" aria-label="${t.preview}"></canvas><div data-cut-screen></div><span data-preview-toggle hidden aria-hidden="true"></span><div data-lut-activity hidden role="status" aria-live="polite"><span data-activity-label></span><span data-activity-percent aria-hidden="true" hidden></span><progress data-progress max="1"></progress></div><div class="cl-seek"><input data-seek type="range" min="0" max="0" value="0" step="1" aria-label="${t.seek}" disabled><input aria-label="편집본 재생 위치" class="ct-scrub" type="range" min="0" step="1" max="0" value="0"></div><span class="cl-label cl-before" data-text="original">${t.original}</span><span class="cl-label cl-after" data-text="graded">${t.graded}</span><div class="cl-seam"><button type="button" data-wipe-handle role="slider" aria-label="${t.wipe}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50">↔</button></div><div class="cl-empty" data-empty>${cutHint("preview", "영상 미리보기", t.empty)}</div></div><div data-cut-transport></div><div class="cl-transport"><div class="cl-player-row"><button data-play type="button" disabled>${t.play}</button><button data-step type="button" disabled>${label("step")}</button><small data-frame></small></div></div><div class="cl-note"><span data-preview-note></span>${label("live")}</div></section>
 <aside class="cl-side"><nav class="cl-tabs"><button type="button" data-cut-tab="color" aria-pressed="true">${s.language==="ko"?"컬러":"Color"}</button><button type="button" data-cut-tab="upload" aria-pressed="false">${s.language==="ko"?"업로더":"Uploader"}</button></nav><div class="cl-panels">
 <section class="cl-grade"><div class="cl-panel-head">${label("grade")}<label class="cl-enable"><input data-enable type="checkbox"${s.settings.enabled ? " checked" : ""}>${label("enable")}</label></div><div class="cl-grade-body"><div class="cl-control-grid">${HMB_COLOR_LUT_CONTROLS.map((key, i) => `<div class="cl-control"><label><span>${label(key)}<output class="cl-value" data-value="${key}">${escape(stageLabel(s, key))}</output></span><input data-adjust="${key}" type="range" min="-${HMB_COLOR_LUT_MAX_STEP}" max="${HMB_COLOR_LUT_MAX_STEP}" step="1" value="${sliderStep(s.settings[key])}" aria-label="${t[key]}" aria-valuetext="${escape(stageLabel(s, key))}"><span class="cl-endpoints"><span data-low="${i}">${t.low[i]}</span><span data-high="${i}">${t.high[i]}</span></span></label></div>`).join("")}</div><div class="cl-grade-actions"><button data-reset type="button">${label("reset")}</button></div></div></section>
 <section class="cl-output nodrag" aria-hidden="true"><div class="cl-output-top"><b>${s.language==="ko"?"출력 설정":"Output settings"}</b><label class="cl-audio-toggle"><input data-audio-enable type="checkbox"${s.audio_mix.enabled ? " checked" : ""}>${label("audioMix")}</label></div>
@@ -457,7 +467,7 @@ ${audioDetails}
 <div class="cl-save"><button data-export-local type="button" disabled>${label("saveLocal")}</button><button data-action="cancel" type="button" hidden>${label("cancel")}</button></div>
 <small data-upload-reason aria-live="polite"></small></section>
 </div><div class="cl-file-actions"><button type="button" data-cut-copy>${s.language==="ko"?"전체 컷에 색 복사":"Copy color to all"}</button><button class="cl-export" hidden aria-haspopup="dialog" data-action="export" type="button" ${exportAction(s,true).reason ? "disabled" : ""} title="${escape(exportAction(s,true).title)}" aria-label="${escape(exportAction(s,true).label)}">${escape(exportAction(s,true).label)}</button></div></aside></main>
-<div data-cut-timeline class="nodrag nowheel"></div><div class="cl-status nodrag" role="status" aria-live="polite"><span data-status>${t.ready}</span><progress data-progress max="1" value="0" hidden></progress><a data-result target="_blank" rel="noopener noreferrer" hidden>${t.result}</a></div></div>`;
+<div data-cut-timeline class="nodrag nowheel"></div><div class="cl-status nodrag" role="status" aria-live="polite"><span data-status>${t.ready}</span><a data-result target="_blank" rel="noopener noreferrer" hidden>${t.result}</a></div></div>`;
 }
 
 // Manual texel fetch provides trilinear RGB32F on WebGL2 even without the float
@@ -608,6 +618,42 @@ function hmbNativeUiImplementation(container, props = {}) {
     }
   };
   let localDetail = "";
+  const activityLabels = {
+    preparing:"영상 처리 중", encoding:"영상 인코딩 중", saving:"영상 저장 중", loading:"영상 불러오는 중",
+    uploading:"웹 업로드 중", checking:"업로드 기록 확인 중", publishing:"웹 게시 확인 중",
+    review:"미리보기 준비 중", cancelling:"취소 중"
+  };
+  const activityStage = () => {
+    const {phase,message} = state.status;
+    if (state.lut_activity) return state.lut_activity;
+    if (state.web_upload.phase === "uploading") return /기록 확인/.test(state.web_upload.reason) ? "checking" : "uploading";
+    if (Object.hasOwn(activityLabels,phase)) return phase;
+    if (!["working","running","exporting","busy"].includes(phase)) return "";
+    if (/인코딩|encoding/i.test(message)) return "encoding";
+    if (/저장|saving/i.test(message)) return "saving";
+    if (/불러오|loading/i.test(message)) return "loading";
+    return "preparing";
+  };
+  const paintActivity = () => {
+    const panel = q("[data-lut-activity]"), stage = activityStage();
+    panel.hidden = !stage;
+    q("[data-status]").hidden = !!stage;
+    if (!stage) return;
+    const label = q("[data-activity-label]"), percent = q("[data-activity-percent]"), bar = q("[data-progress]");
+    if (panel.getAttribute("data-stage") !== stage) {
+      panel.setAttribute("data-stage",stage);
+      label.textContent = activityLabels[stage];
+      bar.setAttribute("aria-label",label.textContent);
+    }
+    // Encoding progress measures local frames only. Never carry its 100% into a POST.
+    percent.hidden = stage !== "encoding";
+    if (percent.hidden) bar.removeAttribute("value");
+    else {
+      bar.value = state.status.progress;
+      const text = Math.round(100 * state.status.progress) + "%";
+      if (percent.textContent !== text) percent.textContent = text;
+    }
+  };
   const paintStatus = (override = "") => {
     const status = q("[data-status]");
     if (!status) return;
@@ -743,10 +789,11 @@ function hmbNativeUiImplementation(container, props = {}) {
     bind(candidate, "error", () => { if (current()) { pause(); q("[data-empty]").hidden = false; q("[data-empty-caption]").textContent = TEXT.ko.sourceError; say(TEXT.ko.sourceError, textFor(state).sourceError); } }, undefined, videoCleanups);
     candidate.src = url; candidate.load();
   };
-  const outputBusy = () => state.web_upload.phase === "uploading" ||
-    ["working", "busy", "exporting", "running", "probing", "encoding", "cancelling"].includes(state.status.phase);
-  const outputLocked = () => state.shot_edit_locks.some(lock =>
-    lock.channel_uuid === state.shot.channel_uuid && lock.shot_uuid === state.shot.shot_uuid);
+  // Probing a new take only holds output. Existing clips still own their media.
+  const editBusy = () => state.web_upload.phase === "uploading" || !!state.lut_activity ||
+    ["working", "busy", "exporting", "running", "encoding", "cancelling"].includes(state.status.phase) ||
+    (state.status.phase === "probing" && !state.gallery.length);
+  const outputBusy = () => editBusy() || state.status.phase === "probing";
   const emptySelection = () => editor && !state.timeline.length && q("[data-cut-scope]").value !== "source";
   const missingSelectedCut = () => editor?.isAuditioning() && q("[data-cut-scope]").value === "clip";
   const requestCutSelection = () => say(state.language==="ko" ? "타임라인에서 출력할 컷을 선택하세요." : "Select a cut on the timeline first.");
@@ -754,7 +801,7 @@ function hmbNativeUiImplementation(container, props = {}) {
     const original = editor.isAuditioning();
     // The gallery is for preview. Never grade the parked cut behind it.
     for (const el of all(".cl-grade-body,.cl-enable")) el.inert = original && !!state.timeline.length;
-    q("[data-cut-copy]").disabled = original || outputLocked() || outputBusy() || !state.timeline.length;
+    q("[data-cut-copy]").disabled = original || !!latestProps.disabled || editBusy() || !state.timeline.length;
     q('[data-view="boundary"]').disabled = original || state.timeline.length < 2;
   };
   // FFV1 is local only and uses the footer for the same save action.
@@ -763,7 +810,7 @@ function hmbNativeUiImplementation(container, props = {}) {
     const local = q("[data-export-local]");
     local.hidden = ffv1;
     const save = ffv1 ? q('[data-action="export"]') : local;
-    save.disabled = !state.output.manual_output_enabled || !!latestProps.disabled || outputBusy() || outputLocked() ||
+    save.disabled = !state.output.manual_output_enabled || !!latestProps.disabled || outputBusy() ||
       !state.source.path || !!state.source.grade_unavailable || !!emptySelection() ||
       (state.audio_mix.enabled && !state.sound.connected);
     const t = textFor(state);
@@ -803,11 +850,6 @@ function hmbNativeUiImplementation(container, props = {}) {
     }
     root.setAttribute("data-shot-number", String(selected?.number || 0));
     root.setAttribute("data-project-id", state.project_id);
-    const renderLocked = outputLocked();
-    root.setAttribute("data-render-locked", String(renderLocked));
-    for (const el of all(".cl-grade,.cl-sourcebar [data-action=browse_video],.cl-output input,.cl-output select,.cl-output button:not([data-action=cancel]),[data-action=browse_video]")) {
-      el.inert = renderLocked;
-    }
     const shot = q("[data-shot-selector]"), options = shotMarkup(state, shotOptions); if (shot.innerHTML !== options) shot.innerHTML = options;
     shot.value = selected?.key || HMB_COLOR_LUT_ONLY_SHOT_VALUE; shot.setAttribute("aria-label", t.shot);
     const published = Boolean(state.web_upload.published_shot && ["idle","complete"].includes(state.status.phase) && !busy);
@@ -816,7 +858,7 @@ function hmbNativeUiImplementation(container, props = {}) {
     q("[data-source-revision]").textContent = `${state.source.revision ? `r${state.source.revision} · ` : ""}${state.shot.shot_uuid ? t.bound : t.unbound}`;
     q('[data-action="browse_video"]').hidden = Boolean(state.shot.shot_uuid);
     if (editor) {
-      editor.sync(state,renderLocked || busy || !!latestProps.disabled);
+      editor.sync(state, editBusy() || !!latestProps.disabled);
       if (!tab) setTab("color");
       const btn=q("[data-cut-copy]");
       syncCutSelection();
@@ -845,7 +887,7 @@ function hmbNativeUiImplementation(container, props = {}) {
     if (editor) {
       const emptyEdit = emptySelection();
       const recovery = needsUploadRecovery(state) && state.output.codec !== "ffv1";
-      exportButton.disabled = busy || renderLocked || !!latestProps.disabled || (recovery
+      exportButton.disabled = busy || !!latestProps.disabled || (recovery
         ? !state.web_upload.enabled || groupReadOnlyDestination(state) : emptyEdit || Boolean(exportMode.reason));
       exportButton.textContent = recovery ? state.web_upload.phase === "unknown" ? t.uploadCheck : "미리보기 확인 · 복구"
         : exportMode.action === "export" ? t.saveLocal : state.language === "ko" ? "업로드" : "Upload";
@@ -861,8 +903,8 @@ function hmbNativeUiImplementation(container, props = {}) {
     syncLocalSave();
     const showReceipt = ["unknown","media_retry","complete","uploading","absent","offline"].includes(state.web_upload.phase);
     q("[data-upload-reason]").textContent = showReceipt ? state.web_upload.reason : "";
-    q("[data-progress]").hidden = !busy; q("[data-progress]").value = state.status.progress;
-    paintStatus(renderLocked ? (state.language === "ko" ? "렌더 중 · 읽기 전용" : "Rendering · read only") : "");
+    paintActivity();
+    paintStatus("");
     const result = q("[data-result]"); result.textContent = t.result; result.hidden = !state.result.url; if (state.result.url && /^(https?:|blob:|\/)/i.test(state.result.url)) result.href = state.result.url; else { result.removeAttribute("href"); result.hidden = true; }
     for (const key of ["seek"]) q(`[data-${key}]`).setAttribute("aria-label", t[key]); canvas.setAttribute("aria-label", t.preview);
     syncView();
@@ -870,7 +912,7 @@ function hmbNativeUiImplementation(container, props = {}) {
     editor?.draw();
     updateFrameLabel(); queueDraw();
     hostPaintKey = nextKey;
-    pickerDispose?.updateState(state, !!latestProps.disabled || busy || renderLocked);
+    pickerDispose?.updateState(state, !!latestProps.disabled || busy);
   };
   const publish = (shotSelection = false) => {
     const settledInteraction = interactiveUntil > 0 || previewSettleTimer;
@@ -916,7 +958,13 @@ function hmbNativeUiImplementation(container, props = {}) {
       action = mode.action;
     }
     if (action === "upload_web" && (!hasUploadDestination(state) || !state.web_upload.enabled || groupReadOnlyDestination(state))) return;
-    if (action === "upload_web") { extra = { ...extra, check_only: state.web_upload.phase === "unknown", repair_only: state.web_upload.phase === "media_retry" }; state.web_upload.enabled = false; state.web_upload.phase = "uploading"; }
+    const priorUpload = action === "upload_web" ? copy(state.web_upload) : null;
+    if (priorUpload) {
+      extra = { ...extra, check_only: priorUpload.phase === "unknown", repair_only: priorUpload.phase === "media_retry" };
+      state.web_upload.enabled = false;
+      state.web_upload.phase = "uploading";
+      state.web_upload.reason = extra.check_only || extra.repair_only ? "업로드 기록 확인 중…" : "웹 업로드 중…";
+    }
     const quiet = ["refresh_upload_projects", "refresh_upload_episodes", "refresh_cut_jobs", "refresh_cut_gallery"].includes(action);
     if (!quiet) {
       if (commitTimer) { win.clearTimeout(commitTimer); commitTimer = 0; }
@@ -931,6 +979,10 @@ function hmbNativeUiImplementation(container, props = {}) {
     const failed = error => {
       if (!current()) return;
       if (owner && owner === pickerDispose && action.startsWith("select_upload_")) owner.rejectSelection();
+      if (priorUpload && !state.lut_activity && state.web_upload.phase === "uploading") {
+        state.web_upload = priorUpload;
+        sync();
+      }
       say(TEXT.ko.commandError, `${textFor(state).commandError}: ${error?.message || error}`);
     };
     try {
@@ -1126,8 +1178,7 @@ function hmbNativeUiImplementation(container, props = {}) {
         if (Array.isArray(payload?.cgt_shots)) incomingJobs = payload.cgt_shots;
       }
       const previousResponseState = responseStateKey();
-      // Permissions are live even when an older settings revision is in flight.
-      state.shot_edit_locks = incoming.shot_edit_locks;
+      // Other LUT bindings are live even when an older settings revision is in flight.
       state.claimed_lut_shots = incoming.claimed_lut_shots;
       if (incoming.project_id !== state.project_id) {
         // Project selection belongs to ImageAsset. A local slider revision may
@@ -2452,7 +2503,7 @@ function hmbMountCutEditor(root, options) {
     release(sampler); sampler = null; sampleKey = "";
   }
   function poster(image,s,f,g,ready) {
-    const key = JSON.stringify([s.id,f]);
+    const key = JSON.stringify([s.id,f,s.url]);
     image.dataset.frame = key;
     if (!s.url) return ready?.(false);
     // Keep the requested grade even if another preview evicts it during decode.
@@ -2539,12 +2590,20 @@ function hmbMountCutEditor(root, options) {
   }
   let video = null, spare = null, playing = false, playToken=0, renderer = null, cubeKey = "";
   let animation=0, pendingCube=null, drawId=0, lost=false, elapsed=[], totalSeconds=0;
+  let spareFrame=0, afterFirstPaint=null, videoTick=null;
   const view = () => options.getView?.() || {mode:"compare",wipe:.5};
   const isBoundary = () => view().mode==="boundary" && !audition && clips.length>1;
   const syncPlayback = () => options.showPlayback?.(!!preview()?.url && !isBoundary() && !video?.error,playing);
+  const cancelPlaybackTick = () => {
+    afterFirstPaint=null;
+    if (videoTick !== null) video?.cancelVideoFrameCallback?.(videoTick);
+    videoTick=null;
+    if (animation) win.cancelAnimationFrame(animation);
+    animation=0;
+  };
   const stop = () => {
     playToken++; playing = false;
-    if(animation)win.cancelAnimationFrame(animation);animation = 0;
+    cancelPlaybackTick();
     video?.pause();if(video)video.muted=true;
     play.textContent="▶";play.setAttribute("aria-label","재생");
     root.removeAttribute("data-hmb-cut-playing");
@@ -2619,8 +2678,7 @@ function hmbMountCutEditor(root, options) {
       });
     }
   }
-  function paint() {
-    drawId=0;
+  function paint(mediaTime=video?.currentTime) {
     if (disposed || doc.hidden || screen.hidden || options.canDraw?.() === false) return;
     const edge=isBoundary();
     syncPlayback();
@@ -2630,6 +2688,11 @@ function hmbMountCutEditor(root, options) {
     if (edge) {stop();cancelCube();drawBoundary();return;}
     if (boundaryKey) clearBoundary();
     if(lost || !video || video.readyState<2 || video.seeking) return;
+    if (playing && !audition) {
+      const range=review ? review.ranges[review.part] : current();
+      const n=Math.floor(mediaTime*preview().fps+.0001)+1;
+      if (n<range.b || n>range.e) return;
+    }
     try {
       if(!renderer)renderer=createRenderer(canvas);
       const {mode,wipe} = view();
@@ -2643,12 +2706,19 @@ function hmbMountCutEditor(root, options) {
       if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h;}
       renderer.draw(video,gradeVisible?(mode==="compare"?1:2):0,clamp(wipe));
       showMessage("");
+      // Keep the transport paused through the initial seek and any LUT build.
+      // Even a one-frame insert must reach the canvas before its clock starts.
+      const resume=afterFirstPaint;
+      afterFirstPaint=null;
+      resume?.();
     } catch(error) {
       stop();showMessage("영상 미리보기를 표시할 수 없습니다.");options.say?.(message.textContent,String(error));
     }
   }
   function draw(){
-    if (!disposed && !drawId && !screen.hidden && options.canDraw?.() !== false) drawId=win.requestAnimationFrame(paint);
+    if (!disposed && !drawId && !screen.hidden && options.canDraw?.() !== false) {
+      drawId=win.requestAnimationFrame(()=>{drawId=0;paint();});
+    }
   }
   listen(canvas,"webglcontextlost",e=>{e.preventDefault();stop();lost=true;cancelCube();renderer?.dispose();renderer=null;cubeKey="";});
   listen(canvas,"webglcontextrestored",()=>{lost=false;draw();});
@@ -2699,14 +2769,18 @@ function hmbMountCutEditor(root, options) {
   }
   function prepareVideo(s,f) {
     const v=createVideo();
-    v.onloadedmetadata=()=>{if(v===video||v===spare)v.currentTime=frameSeconds(s,v===video?displayedFrame():f);};
+    v.onloadedmetadata=()=>{
+      if (v!==video && v!==spare) return;
+      const target=frameSeconds(s,v===video?displayedFrame():f);
+      if (Math.abs(v.currentTime-target)>.001) v.currentTime=target;
+    };
     v.onloadeddata=v.onseeked=()=>{if(v===video)draw();};
     v.onerror=()=>{if(v===video&&!disposed){stop();disableTransport(play,true);showMessage("원본 영상이나 미리보기 경로를 확인하세요.");}};
     v.onended=()=>{if(v===video&&playing&&v.ended)advance();};
     v.src=s.url;
     return v;
   }
-  function previewFrame() {
+  function previewFrame(handoff=false) {
     const s=preview();
     const active=Boolean(s);
     root.toggleAttribute("data-cut-preview-active",active);
@@ -2718,10 +2792,11 @@ function hmbMountCutEditor(root, options) {
     timeUI();
     if (!s.url) {stop();release(video);video=null;showMessage("원본 미리보기를 사용할 수 없습니다.");draw();return;}
     const target=frameSeconds(s,displayedFrame());
-    if(video?.src!==s.url){
+    const prepared=spare?.src===s.url && spareFrame===displayedFrame() && !spare.error;
+    if(video?.src!==s.url || (handoff && prepared)){
       const old=video;
-      showMessage("영상 준비 중…");
-      if (spare?.src===s.url) {video=spare;spare=null;}
+      if (!handoff) showMessage("영상 준비 중…");
+      if (prepared) {video=spare;spare=null;}
       else video=prepareVideo(s,displayedFrame());
       release(old);
     }
@@ -2759,37 +2834,51 @@ function hmbMountCutEditor(root, options) {
     syncPlayback();
     const upcoming=review && review.ranges[(review.part+1)%review.ranges.length];
     const following=audition ? null : clips[upcoming?.i??(index+1)],s=source(following);
-    if (s?.url && s.url!==v.src && spare?.src!==s.url){release(spare);spare=prepareVideo(s,upcoming?.b??following.b);}
-    const tick=()=>{
+    const nextFrame=upcoming?.b??following?.b;
+    if (s?.url && (spare?.src!==s.url || spareFrame!==nextFrame || spare.error)){
+      // The same file can occur twice with different in-points.
+      release(spare);spareFrame=nextFrame;spare=prepareVideo(s,nextFrame);
+    }
+    const schedule=()=>{
+      if(v.requestVideoFrameCallback) videoTick=v.requestVideoFrameCallback((_,meta)=>tick(meta.mediaTime));
+      else animation=win.requestAnimationFrame(()=>tick(v.currentTime));
+    };
+    const tick=mediaTime=>{
       if(disposed || !playing || token!==playToken || v!==video)return;
+      animation=0;videoTick=null;
       if(!v.seeking && v.readyState>=2) {
-        const f=Math.floor(v.currentTime*active.fps+.0001)+1;
+        const f=Math.floor(mediaTime*active.fps+.0001)+1;
         if (f>range.e || v.ended) {advance();return;}
         if (displayedFrame()!==f && f>=range.b){
           if(audition)auditionFrame=f;
           else if(review)review.frame=f;
           else frame=f;
-          timeUI();draw();
+          timeUI();
+          // Use the decoded frame now, before a later RAF can cross the out-point.
+          if (drawId) win.cancelAnimationFrame(drawId);
+          drawId=0;paint(mediaTime);
         }
       }
-      animation=win.requestAnimationFrame(tick);
+      if (playing && token===playToken) schedule();
     };
-    Promise.resolve(v.play()).then(()=>{
-      if(token!==playToken || disposed || v!==video)return;
-      tick();
-    }).catch(()=>{if(token===playToken){stop();display("재생할 수 없는 영상입니다.");}});
+    afterFirstPaint=()=>{
+      if(token!==playToken || disposed || v!==video || !playing)return;
+      schedule();
+      Promise.resolve(v.play()).catch(()=>{if(token===playToken){stop();display("재생할 수 없는 영상입니다.");}});
+    };
+    draw();
   }
   function advance() {
     if(review){
-      if(animation)win.cancelAnimationFrame(animation);
+      cancelPlaybackTick();
       video.pause();
       review.part=(review.part+1)%review.ranges.length;
       review.frame=review.ranges[review.part].b;
-      previewFrame();start();return;
+      previewFrame(true);start();return;
     }
     stop();
     if (audition) {auditionFrame=preview().frames;previewFrame();return;}
-    if (index+1<clips.length) {select(index+1); start();}
+    if (index+1<clips.length) {select(index+1,clips[index+1].b,true,true); start();}
     else {frame=current().e;previewFrame();}
   }
 
@@ -2877,12 +2966,12 @@ function hmbMountCutEditor(root, options) {
     if (follow && !audition) reveal(rail,rail.children[index]);
     options.onSelection?.();
   }
-  function select(i,at=clips[i]?.b,follow=true) {
+  function select(i,at=clips[i]?.b,follow=true,handoff=false) {
     if (!clips[i])return;
     setTrimSide("");
     if(i!==index)editTime=-Infinity;
     stop();audition=false;index=i;frame=clamp(at,current().b,current().e);picked=current().id;
-    grade();decorate(follow);previewFrame();
+    grade();decorate(follow);previewFrame(handoff);
     const c=current();
     display(`${label(source(c))} · F${c.b} – F${c.e} · ${length(c)}f`);
   }
@@ -3287,12 +3376,37 @@ function hmbMountCutEditor(root, options) {
   function restoreSelectedGrade(state) {
     if (current() && !audition) state.settings = hmbColorLUTSettings(current().g);
   }
+  // A new MOV can acquire a browser preview after its card is appended.
+  // Refresh just that poster if nothing used by playback or the edit changed.
+  function updateBackgroundPreviews(rows,nextGallery) {
+    if (!sources.size || rows.length !== sources.size) return false;
+    const previous = JSON.parse(galleryKey), updates = new Map();
+    if (previous.length !== rows.length) return false;
+    for (const [i,row] of rows.entries()) {
+      if (row.url === previous[i].url) continue;
+      const url = sourceUrl(row);
+      if (!url || row.id === picked || clips.some(c => c.id === row.id)) return false;
+      previous[i].url = row.url;
+      updates.set(row.id,url);
+    }
+    if (!updates.size || JSON.stringify(previous) !== nextGallery) return false;
+    for (const [id,url] of updates) sources.get(id).url = url;
+    for (const card of gallery.children) {
+      const id = card.dataset.source;
+      if (updates.has(id)) poster(card.querySelector("canvas"),sources.get(id),1);
+    }
+    return true;
+  }
   function sync(state,disabled=false){
     if (disposed)return;
     const rows=state.gallery||[], edits=normalizedClips(state.timeline||[]);
     const nextScope=JSON.stringify([state.project_id,state.shot?.channel_uuid,state.shot?.shot_uuid]);
     const nextGallery=JSON.stringify(rows), nextEdit=JSON.stringify(edits);
-    const changed=scope!==nextScope, refresh=changed||nextGallery!==galleryKey;
+    const changed=scope!==nextScope;
+    if (!changed && nextGallery!==galleryKey && editKey===nextEdit && updateBackgroundPreviews(rows,nextGallery)) {
+      galleryKey=nextGallery;
+    }
+    const refresh=changed||nextGallery!==galleryKey;
     // Gallery workers publish in batches. Only an exact extension of the
     // existing, valid list can leave the active edit and decoders untouched.
     const appendFrom=!changed && editKey===nextEdit && clips.length===edits.length &&

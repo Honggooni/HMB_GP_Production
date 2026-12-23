@@ -167,6 +167,50 @@ class ColorLUTCutNode(unittest.TestCase):
         self.assertEqual([r["path"] for r in self.state["gallery"]], [str(self.first), str(self.second)])
         self.assertEqual(self.state["timeline"][0]["e"], 24)
 
+    def test_new_bound_mov_preserves_edited_preview_until_source_replaced(self):
+        shot = dict(channel_uuid="channel", shot_uuid="shot", number=1, name="Shot 1")
+        self.send(dict(shot=shot, revision=1))
+        first, second = self.first.with_suffix(".mov"), self.second.with_suffix(".mov")
+        for original, movie in ((self.first, first), (self.second, second)):
+            subprocess.run([lut._find_ffmpeg(), "-nostdin", "-v", "error", "-n", "-i", str(original),
+                            "-c:v", "prores_ks", "-profile:v", "3", "-pix_fmt", "yuv422p10le", str(movie)],
+                           cwd=self.directory, timeout=30, check=True)
+
+        previews = []
+        def preview(*args):
+            path = lut.make_mov_preview(*args)
+            previews.append(path)
+            return path
+
+        def receive(path, revision):
+            with mock.patch.object(target, "make_mov_preview", side_effect=preview):
+                self.node._queue_source(dict(shot, path=str(path), completed=True,
+                                             generation_id=f"g{revision}", result_revision=revision))
+                self.wait(self.node)
+            self.assertEqual(len(previews), revision)
+            self.assertEqual(self.state["source"]["url"], previews[-1].as_uri())
+
+        receive(first, 1)
+        self.edit([{**self.state["timeline"][0], "b": 3, "e": 9, "mute": True}])
+        edited = copy.deepcopy(self.state["timeline"])
+        receive(second, 2)
+        self.assertEqual(self.state["timeline"], edited)
+        self.assertEqual([row["url"] for row in self.state["gallery"]], [p.as_uri() for p in previews])
+        self.assertEqual(target.probe_source(previews[0])["video_codec"], "h264")
+        self.assertEqual(target.probe_source(previews[1])["video_codec"], "h264")
+
+        first.write_bytes(second.read_bytes())  # Simulate replacing a fixture at the same filename.
+        receive(first, 3)
+        self.assertEqual(self.state["timeline"], edited)
+        self.assertFalse(self.state["gallery"][0]["url"])
+        self.assertFalse(previews[0].exists())
+        self.assertTrue(previews[1].exists() and previews[2].exists())
+        with self.assertRaisesRegex(ValueError, "편집 원본이 변경"):
+            target._cut_verify_sources(target._cut_sources(dict(self.state, cut_render={"scope": "all"})))
+        self.node.after_node_deleted()
+        self.assertFalse(any(p.exists() for p in previews))
+        self.assertEqual(first.read_bytes(), second.read_bytes())
+
     def test_local_save_needs_path_and_never_starts_upload(self):
         self.browse(self.first)
         destination = self.directory / "로컬 저장.mkv"

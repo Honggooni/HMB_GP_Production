@@ -160,6 +160,9 @@ class ColorLUTNodeRegression(unittest.TestCase):
         catalog = dict(source, schema="hmb-shot-routing-catalog", version=1,
                        publisher_instance_uuid="fixture-lut", metadata_sha256=digest)
         nodes = [self.node]
+        class Generator(types.SimpleNamespace):
+            """Like a registered node, this can be referenced by the weak lock registry."""
+
         def generator(name, uid, owner=channel, *, enabled=True, wrong_card=False):
             scope = gallery._gallery_scope(dict(channel_uuid=owner, shot_uuid=uid)) if uid else ""
             path = Path(self.media(name))
@@ -169,7 +172,7 @@ class ColorLUTNodeRegression(unittest.TestCase):
             review._write(gallery._gallery_root() / (key + ".json"), record)
             cards = types.SimpleNamespace(scope=scope, records={key:record}, items={key:{"id":key}})
             sub = types.SimpleNamespace(kind="seedance", channel_uuid=owner, shot_uuid=uid, enabled=enabled)
-            nodes.append(types.SimpleNamespace(_hmb_video_gallery=cards, subscription=sub))
+            nodes.append(Generator(_hmb_video_gallery=cards, subscription=sub))
         for shot in shots:
             generator(f"take-{shot['number']}.mp4", shot["shot_uuid"])
         generator("only.mp4", "", "", enabled=False)
@@ -219,9 +222,24 @@ class ColorLUTNodeRegression(unittest.TestCase):
             Path(self.media("take-3.mp4")).write_bytes(b"new version of take three")
             generator("take-3.mp4", shots[2]["shot_uuid"])
             generator("fifth-new.mp4", shots[4]["shot_uuid"])
-            with mock.patch.object(routing, "assert_shot_editable"):
+            # Hold the actual Generator input lock across a property edit and
+            # a subsequent gallery command that carries a newer pending edit.
+            owner = nodes[3]
+            routing.set_shot_edit_lock(owner, state["shot"])
+            try:
+                with self.assertRaises(ValueError):
+                    routing.assert_shot_editable(self.node, channel, shots[2]["shot_uuid"])
+                self.apply(timeline=authored["timeline"][:2], settings=authored["timeline"][0]["g"])
+                self.assertEqual(state["timeline"], authored["timeline"][:2])
+                self.assertEqual(state["settings"]["exposure"], 0.5)
+                authored["revision"] = state["revision"] + 1
                 self.node._command(dict(id="sync-five", action="refresh_cut_gallery", state=authored))
                 self.drain()
+                with self.assertRaises(ValueError):
+                    routing.assert_shot_editable(self.node, channel, shots[2]["shot_uuid"])
+            finally:
+                routing.set_shot_edit_lock(owner, None)
+            routing.assert_shot_editable(self.node, channel, shots[2]["shot_uuid"])
             visible = {r["name"]: r["id"] for r in state["gallery"] if not r.get("timeline_only")}
             hidden = {r["id"]: r for r in state["gallery"] if r.get("timeline_only")}
             self.assertEqual(set(visible), {"manual.mp4", "take-3.mp4", "take-4.mp4", "take-5.mp4", "fifth-new.mp4"})

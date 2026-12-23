@@ -608,8 +608,11 @@ class ColorLUTUploadRegression(unittest.TestCase):
         fake_transport = types.ModuleType("_hmb_broker_transport")
         fake_transport._broker_require_exact_response_url = lambda *_args: None
         fake_transport._broker_read_json = lambda *_args, **_kwargs: self.acknowledgement(context)
-        with mock.patch.dict(sys.modules, {"_hmb_broker_transport": fake_transport}):
-            self.node._upload_request(context, retrieve=False, cancel=threading.Event())
+        cancel = threading.Event()
+        with mock.patch.dict(sys.modules, {"_hmb_broker_transport": fake_transport}), \
+                mock.patch.object(self.node, "_upload_stage", wraps=self.node._upload_stage) as report:
+            self.node._upload_request(context, retrieve=False, cancel=cancel)
+            report.assert_called_once_with(cancel, "publishing")
         request, body = captured["request"], captured["body"]
         self.assertEqual(request.full_url, self.bridge.server_url + "/api/v1/reviews/tasks/" + self.source["task_id"] + "/color-lut")
         self.assertEqual(int(request.get_header("Content-length")), len(body))

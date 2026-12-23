@@ -105,19 +105,20 @@ try {
     observer.disconnect();
     await settle();
     const redraws = window.drawCount - before;
-    // The host can change permissions in place without advancing the settings revision.
+    // Legacy Generator notifications do not alter LUT permissions or its decoder.
     const state = structuredClone(window.state);
     const selected = root.querySelector('[data-shot-selector] option:checked');
     const label = root.querySelector('[data-text="grade"]').firstChild;
-    state.shot_edit_locks.push({ channel_uuid: state.shot.channel_uuid, shot_uuid: state.shot.shot_uuid });
+    state.shot_edit_locks = [{ channel_uuid: state.shot.channel_uuid, shot_uuid: state.shot.shot_uuid }];
     update(state);
-    const locked = root.dataset.renderLocked;
+    const editable = () => !root.querySelector(".cl-grade").inert && !root.querySelector("[data-adjust=exposure]").disabled;
+    const during = editable();
     state.shot_edit_locks.length = 0;
     update(state);
-    return { writes, redraws, locked, unlocked: root.dataset.renderLocked, decoders: window.media.length,
+    return { writes, redraws, during, after: editable(), decoders: window.media.length,
       retained: selected.isConnected && label.isConnected };
   });
-  assert.deepEqual(echoes, { writes: 0, redraws: 0, locked: "true", unlocked: "false", decoders: 1, retained: true });
+  assert.deepEqual(echoes, { writes: 0, redraws: 0, during: true, after: true, decoders: 1, retained: true });
   const revisionEchoes = await page.evaluate(async () => {
     const root = document.querySelector(".hmb-color-lut");
     const exposure = root.querySelector('[data-adjust="exposure"]');
