@@ -916,6 +916,73 @@ try {
   await page.waitForFunction(()=>document.querySelector(".ct-playing").textContent.includes("e202s001c001"));
   await page.keyboard.press("Escape");
   assert.deepEqual((await timeline()).map(c=>[c.b,c.e]),[[1,24],[1,1],[3,3]]);
+  // The Python host returns a revision one higher than the edit it accepted.
+  // Deliver that response after a second click, while the same handle is active.
+  {
+    await page.evaluate(()=>{
+      window.pendingCuts=[];
+      window.opts.onChange=data=>window.pendingCuts.push(data);
+      window.echo({revision:window.last.revision+1,
+        gallery:window.savedSources.map(s=>({...s,frames:200,duration:200/24})),
+        timeline:[60,145,38,40,85].map((n,i)=>({id:"clip"+i,b:5,e:4+n}))});
+    });
+    const ack=async i=>page.evaluate(i=>{
+      const edit=window.pendingCuts[i];
+      window.echo({...edit,revision:edit.revision+1});
+    },i);
+    const slot=el(".ct-item").nth(3);
+    const badge=slot.locator(".ct-caption small");
+    const checkLength=async (n,side)=>{
+      assert.equal(await badge.textContent(),n+"f");
+      assert.ok(await badge.evaluate(b=>{
+        const box=b.getBoundingClientRect(), item=b.closest(".ct-item");
+        return box.width>0 && box.left>=item.getBoundingClientRect().left &&
+          box.right<=item.querySelector(".ct-delete").getBoundingClientRect().left;
+      }),"Keep the used length visible, even on a one-frame cut");
+      for (const text of [await slot.locator(".ct-clip").getAttribute("title"),
+        await slot.locator(".ct-clip").getAttribute("aria-label"),await el(".ct-playing").getAttribute("title")])
+        assert.ok(text.includes(" · "+n+"f · ") && !text.includes("200f"));
+      assert.equal(await slot.locator(".ct-"+side).getAttribute("aria-pressed"),"true");
+      assert.equal(await el(".ct-edge[aria-pressed=true]").count(),1);
+      assert.ok((await el(".ct-total").textContent()).includes(" · "+(328+n)+"f · "));
+    };
+    assert.match(await el(".ct-source").nth(3).getAttribute("title"),/ · 200f · /);
+    await slot.locator(".ct-in").click();
+    await checkLength(40,"in");
+    await forward.dblclick();
+    await ack(0);
+    await checkLength(38,"in");
+    await forward.click();
+    await ack(1);
+    await checkLength(37,"in");
+    await ack(2);
+    await slot.locator(".ct-out").click();
+    await back.dblclick();
+    await ack(3);
+    await checkLength(35,"out");
+    await ack(4);
+    await page.evaluate(()=>window.echo({revision:window.last.revision+1,
+      gallery:window.last.gallery.map((s,i)=>i===3?{...s,name:"refreshed.mov"}:s)}));
+    await checkLength(35,"out");
+    await forward.click();
+    await ack(5);
+    await checkLength(36,"out");
+    assert.deepEqual((await timeline()).map(c=>[c.b,c.e]),[[5,64],[5,149],[5,42],[8,43],[5,89]]);
+    await slot.locator(".ct-out").press("Home");
+    await ack(6);
+    await checkLength(1,"out");
+    assert.ok(await back.isDisabled());
+    await forward.click();
+    await ack(7);
+    await checkLength(2,"out");
+    await page.evaluate(()=>{
+      window.opts.onChange=window.echo;
+      delete window.pendingCuts;
+      window.echo({revision:window.last.revision+1,
+        gallery:window.last.gallery.map((s,i)=>i===3?{...s,path:"C:/test/replaced.mov"}:s)});
+    });
+    assert.equal(await el("[data-trim],.ct-edge[aria-pressed=true]").count(),0);
+  }
   await page.evaluate(()=>window.echo({gallery:window.savedSources,timeline:[]}));
   await el("[data-cut-load]").click();
   assert.deepEqual(await page.evaluate(() => window.commands.map(c=>[c.action,c.gallery===true])),
@@ -1175,7 +1242,7 @@ try {
   assert.deepEqual(clipped, [], "The status and timeline must fit every supported size");
   assert.deepEqual(errors, []);
   console.log(JSON.stringify({result:"PASS", library, fullGallery:7, pixelScroll:true, overlayScrub:true,
-    wheelPixels:partial.offset-1, dragPixels:released.offset, previewShare:layout.previewShare, fineTrim:true, decodedEdges:true,
+    wheelPixels:partial.offset-1, dragPixels:released.offset, previewShare:layout.previewShare, fineTrim:true, delayedTrimAck:true, usedFrames:true, decodedEdges:true,
     reviewLoop:true, redo:true, mixedFPS:true, exclusiveSelection:true, fullSourcePlayback:true, clickRestart:true,
     emptyPanels:3, resizeCases:sizes.length, zoom:0.72, ripple:true, fixedTimelineStart:true, undo:true, audio:true,
     duplicateClips:true, usageChecks:true, playbackBoundary:true, split:true, grade:true, lock:true, cleanup:true,

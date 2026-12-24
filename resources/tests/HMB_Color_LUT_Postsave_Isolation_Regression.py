@@ -113,7 +113,6 @@ class ColorLUTPostsaveIsolationRegression(unittest.TestCase):
         boundaries = {
             "output_notification": "_publish_result_url",
             "ui_notification": "_publish",
-            "upload_probe": "_schedule_upload_probe",
         }
         for index, (stage, method) in enumerate(boundaries.items()):
             with self.subTest(stage=stage), mock.patch.object(self.node, method, side_effect=RuntimeError(stage)):
@@ -305,12 +304,26 @@ class ColorLUTPostsaveIsolationRegression(unittest.TestCase):
         node._apply_ui(copy.deepcopy(saved), initial_setup=True)
         return node
 
-    def test_restored_valid_grade_survives_native_ui_cache_probe_and_status_failures(self):
+    def test_local_export_and_cold_reopen_never_schedule_web_preparation(self):
+        with mock.patch.object(target.HMBColorLUTLibrary, "_schedule_upload_probe") as probe, \
+             mock.patch.object(target.HMBColorLUTLibrary, "_schedule_manual_projects") as catalog:
+            saved = self.saved_grade()
+            self.assert_saved()
+            probe.assert_not_called()
+            catalog.assert_not_called()
+            cold = self.reopen(saved)
+            self.assertEqual(cold._hmb_color_lut_state["status"]["phase"], "complete")
+            self.assertEqual(cold._hmb_color_lut_state["result"]["path"], saved["result"]["path"])
+            self.assertTrue(cold.parameter_output_values["video_url"])
+            probe.assert_not_called()
+            catalog.assert_not_called()
+
+    def test_restored_valid_grade_survives_native_ui_cache_and_status_failures(self):
         saved = self.saved_grade()
-        for stage in ("native_ui", "selection_cache", "upload_probe", "status", "state_storage"):
+        for stage in ("native_ui", "selection_cache", "status", "state_storage"):
             with self.subTest(stage=stage):
                 cold = self.cold_grade(saved)
-                boundary = {"selection_cache": "_remember_selection", "upload_probe": "_schedule_upload_probe", "status": "_status"}.get(stage)
+                boundary = {"selection_cache": "_remember_selection", "status": "_status"}.get(stage)
                 def rejected_ui(name, value):
                     if name == target.UI and value.get("source"):
                         raise RuntimeError("Native restored dashboard event unavailable")
@@ -421,12 +434,12 @@ class ColorLUTPostsaveIsolationRegression(unittest.TestCase):
                 state = copy.deepcopy(saved)
                 state["result"]["postprocess_warnings"] = warnings
                 cold = self.cold_grade(state)
-                with mock.patch.object(cold, "_schedule_upload_probe", side_effect=RuntimeError("optional probe unavailable")):
+                with mock.patch.object(cold, "_remember_selection", side_effect=RuntimeError("selection cache unavailable")):
                     cold._queue_source(state["source"])
                     self.fixture.drain()
                 self.assertEqual(cold._hmb_color_lut_state["status"]["phase"], "complete")
                 self.assertEqual(cold._hmb_color_lut_state["result"]["path"], state["result"]["path"])
-                self.assertIn("upload_probe", [item["stage"] for item in cold._hmb_color_lut_state["result"]["postprocess_warnings"]])
+                self.assertIn("selection_cache", [item["stage"] for item in cold._hmb_color_lut_state["result"]["postprocess_warnings"]])
                 self.assertIsNone(cold._source_worker)
 
     def test_real_encode_archive_permission_and_native_preview_faults(self):

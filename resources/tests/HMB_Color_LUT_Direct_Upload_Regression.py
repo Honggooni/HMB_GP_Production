@@ -215,17 +215,24 @@ class DirectUploadRegression(fixture.ManualLUTRegression):
             sent.assert_not_called()
         self.assertTrue(self.node._upload_projection()['enabled'])
 
-    def test_sound_update_refreshes_idle_probe_only_if_audio_is_used(self):
+    def test_sound_edit_stays_local_until_upload_picker_opens(self):
         self.ready()
-        with mock.patch.object(self.node, '_schedule_upload_probe', wraps=self.node._schedule_upload_probe) as refresh:
-            self.node._receive_sound({'sequence':1})
-            refresh.assert_not_called()
-            self.node._hmb_color_lut_state['audio_mix']['enabled'] = True
-            self.ready()
-            self.node._receive_sound({'sequence':2})
+        self.node._hmb_color_lut_state["audio_mix"]["enabled"] = True
+        self.ready()
+        with mock.patch.object(self.bridge, "_request_json", wraps=self.bridge._request_json) as reads, \
+             mock.patch.object(self.node, "_upload_request") as send:
+            self.node._receive_sound({"sequence": 1})
+            self.node._receive_sound({"sequence": 2})
             self.fixture.drain()
-            refresh.assert_called_once()
-        self.assertTrue(self.node._upload_projection()['enabled'])
+            reads.assert_not_called()
+            self.assertFalse(self.node._upload_projection()["enabled"])
+            self.node._command({"id": "first-click", "action": "refresh_upload_projects",
+                                "state": copy.deepcopy(self.node._hmb_color_lut_state)})
+            self.fixture.drain()
+            self.assertTrue(reads.called)
+            self.assertTrue(all(c.args[0] == "GET" for c in reads.call_args_list))
+            self.assertTrue(self.node._upload_projection()["enabled"])
+            send.assert_not_called()
 
     def test_original_upload_without_export_uses_original_bytes_and_neutral_settings(self):
         state=self.node._hmb_color_lut_state
@@ -325,6 +332,12 @@ class DirectUploadRegression(fixture.ManualLUTRegression):
              mock.patch('_hmb_color_lut.make_review_media') as review, \
              mock.patch.object(self.node,'_upload_review_media') as attach, \
              mock.patch.object(self.node,'_capture_usage_operation') as usage:
+            self.node._command({"id": "prepare-grade", "action": "refresh_upload_projects",
+                                "state": copy.deepcopy(state)})
+            self.fixture.drain()
+            self.assertTrue(self.node._upload_projection()["enabled"])
+            encoded.assert_not_called()
+            sent.assert_not_called()
             self.chain('grade-and-upload')
             self.chain('repeat-frozen-export')
             usage.assert_not_called()

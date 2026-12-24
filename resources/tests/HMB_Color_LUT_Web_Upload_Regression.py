@@ -408,49 +408,219 @@ class ColorLUTUploadRegression(unittest.TestCase):
         self.assertFalse(self.node._upload_projection()["enabled"])
         self.assertIn("서버 업데이트", self.node._upload_projection()["reason"])
 
-    def test_server_readiness_recovers_in_one_background_worker_without_rehashing(self):
-        ready = self.bridge.review_capabilities
-        self.bridge.review_capabilities = lambda: {}
-        def online(delay):
-            if delay == 30:
-                return True
-            self.bridge.review_capabilities = ready
-            return False
-        original = target._verified_export_hash
-        with mock.patch.object(self.node, "_upload_retry_wait", side_effect=online) as wait, \
-             mock.patch.object(target, "_verified_export_hash", wraps=original) as hashed:
+    def test_binding_edit_is_offline_then_picker_reads_once_and_waits_for_confirmation(self):
+        state, _ = self.prepare_private_picker()
+        self.bridge.review_capabilities()["color_lut_manual_upload"].pop("group_destination")
+        with mock.patch.object(target, "_usage_bridge", return_value=self.bridge) as catalog, \
+             mock.patch.object(self.bridge, "_request_json", wraps=self.bridge._request_json) as reads, \
+             mock.patch.object(self.node, "_upload_retry_wait", return_value=True) as wait, \
+             mock.patch.object(target, "_verified_export_hash", wraps=target._verified_export_hash) as hashed, \
+             mock.patch.object(self.node, "_upload_request") as send, \
+             mock.patch("_hmb_color_lut.export_timeline") as encode:
+            self.node._hmb_post_registration_shot_discovery()
+            self.fixture.apply(settings={"precision_version": 2, "enabled": True, "exposure": .5})
+            self.fixture.drain()
+            self.assertFalse(self.node._upload_picker_open)
+            catalog.assert_not_called()
+            reads.assert_not_called()
+            hashed.assert_not_called()
+            self.node._command({"id": "open-picker", "action": "refresh_upload_projects",
+                                "state": copy.deepcopy(state)})
+            self.fixture.drain()
+            self.assertTrue(self.node._upload_picker_open)
+            self.assertTrue(catalog.called)
+            self.assertTrue(self.node._upload_projection()["enabled"])
+            self.assertEqual([c.args[0] for c in reads.call_args_list if c.args[1].endswith("/color-lut")], ["GET"])
+            self.assertTrue(all(c.args[0] == "GET" for c in reads.call_args_list))
+            hashed.assert_called_once()
+            wait.assert_not_called()
+            send.assert_not_called()
+            encode.assert_not_called()
+            self.assertIsNone(self.node._web_upload_probe)
+
+    def test_bound_eligibility_can_take_twenty_seconds_without_second_request(self):
+        """The observed 19.937 s response must fit one GET, with a live delayed indicator."""
+        original = self.bridge._request_json
+        query = f"/api/v1/reviews/tasks/{self.source['task_id']}/color-lut"
+        observed = []
+        state = self.node._hmb_color_lut_state
+        target._cut_update(state, target._cut_entry(state["source"], state["shot"]), primary=True)
+        before = {k: copy.deepcopy(state[k]) for k in ("shot", "source", "settings", "timeline", "result")}
+
+        def slow(method, path, **kwargs):
+            if path == query:
+                observed.append(self.node._upload_projection())
+                # Advance the warning clock only. No real sleep or network request.
+                timer.call_args.args[1]()
+                observed.append(self.node._upload_projection())
+                if kwargs["timeout"] < 19.937:
+                    raise TimeoutError("short read deadline")
+            return original(method, path, **kwargs)
+
+        with mock.patch.object(target, "Timer") as timer, \
+             mock.patch.object(self.bridge, "_request_json", side_effect=slow) as reads, \
+             mock.patch.object(self.node, "_upload_request") as send:
+            self.node._schedule_upload_probe()
+            self.fixture.drain()
+            send.assert_not_called()
+        self.assertEqual([(c.args[0], c.kwargs["timeout"]) for c in reads.call_args_list if c.args[1] == query],
+                         [("GET", 45)])
+        self.assertTrue(all(c.args[0] == "GET" and c.kwargs["payload"] is None for c in reads.call_args_list))
+        self.assertEqual(timer.call_args.args[0], 5)
+        timer.return_value.start.assert_called_once()
+        timer.return_value.cancel.assert_called_once()
+        self.assertEqual([(v["phase"], v["enabled"]) for v in observed],
+                         [("checking", False), ("delayed", False)])
+        self.assertEqual(self.node._upload_projection()["phase"], "ready")
+        self.assertTrue(self.node._upload_projection()["enabled"])
+        self.assertEqual({k: state[k] for k in before}, before)
+
+    def test_bound_timeout_recovers_with_read_only_probe_and_no_new_edit(self):
+        from _hmb_broker_transport import _BrokerUnavailableError
+        original = self.bridge._request_json
+        observed, attempts = [], []
+        self.node._upload_picker_open = True
+
+        def timeout_once(method, path, **kwargs):
+            if path.endswith("/color-lut"):
+                attempts.append((method, kwargs["timeout"]))
+                if len(attempts) == 1:
+                    # Match both the transport wrapper and urllib's nested timeout.
+                    raise _BrokerUnavailableError("broker detail") from URLError(TimeoutError("socket detail"))
+            return original(method, path, **kwargs)
+
+        def retry(delay):
+            view = self.node._upload_projection()
+            observed.append((delay, view["phase"], view["enabled"]))
+            self.assertNotIn("detail", view["reason"])
+            return len(observed) >= 2
+
+        with mock.patch.object(self.bridge, "_request_json", side_effect=timeout_once), \
+             mock.patch.object(self.node, "_upload_retry_wait", side_effect=retry), \
+             mock.patch.object(self.node, "_upload_request") as send, \
+             mock.patch.object(target, "_verified_export_hash", wraps=target._verified_export_hash) as hashed:
+            self.node._schedule_upload_probe()
+            self.fixture.drain()
+            send.assert_not_called()
+            self.assertEqual(hashed.call_count, 1)
+        self.assertEqual(observed, [(5, "delayed", False)])
+        self.assertEqual(self.node._upload_projection()["phase"], "ready")
+        self.assertTrue(self.node._upload_projection()["enabled"])
+        self.assertEqual(attempts, [("GET", 45), ("GET", 45)])
+
+    def test_slow_eligibility_cannot_reenable_a_different_shot(self):
+        original = self.bridge._request_json
+        state = self.node._hmb_color_lut_state
+        observed = []
+
+        def switched(method, path, **kwargs):
+            if path.endswith("/color-lut"):
+                state["shot"] = copy.deepcopy(SHOT_B)
+                state["settings"]["exposure"] = .25
+                timer.call_args.args[1]()
+                observed.append(self.node._upload_projection())
+            return original(method, path, **kwargs)
+
+        with mock.patch.object(target, "Timer") as timer, \
+             mock.patch.object(self.bridge, "_request_json", side_effect=switched), \
+             mock.patch.object(self.node, "_upload_request") as send:
+            self.node._schedule_upload_probe()
+            self.fixture.drain()
+            send.assert_not_called()
+        self.assertEqual(len(observed), 1)
+        for view in (observed[0], self.node._upload_projection()):
+            self.assertFalse(view["enabled"])
+            self.assertNotIn(view["phase"], ("delayed", "ready"))
+        self.assertEqual(state["shot"], SHOT_B)
+        self.assertEqual(state["settings"]["exposure"], .25)
+
+    def test_new_cut_name_cannot_bypass_pending_or_offline_readiness(self):
+        state = self.node._hmb_color_lut_state
+        target._cut_update(state, target._cut_entry(state["source"], state["shot"]), primary=True)
+        self.assertTrue(state["timeline"])
+        before = copy.deepcopy(state["timeline"])
+        self.ready()
+        # A new name changes the readiness stamp. Reject before capturing it.
+        for phase in ("checking", "delayed", "offline"):
+            with self.subTest(phase=phase), \
+                 mock.patch("_hmb_color_lut.export_timeline") as encode, \
+                 mock.patch.object(self.node, "_upload_request") as send:
+                self.node._web_upload = {"enabled": False, "phase": phase, "reason": "waiting for Broker"}
+                self.assertEqual(self.node._upload_projection()["phase"], phase)
+                self.node._command({"id": "blocked-" + phase, "action": "export_upload", "cut_scope": "all",
+                                    "cut_name": "new-cut-" + phase, "state": copy.deepcopy(state)})
+                self.fixture.drain()
+                encode.assert_not_called()
+                send.assert_not_called()
+                self.assertEqual(state["timeline"], before)
+                self.assertFalse(state.get("cut_render"))
+                self.assertEqual(self.node._upload_projection()["phase"], phase)
+
+    def test_disconnected_picker_stops_after_two_retries_without_post(self):
+        self.node._upload_picker_open = True
+        calls = []
+        def disconnected(delay):
+            view = self.node._upload_projection()
+            calls.append((delay, view["phase"], view["enabled"]))
+            return len(calls) > 2  # Fail boundedly if periodic polling returns.
+        with mock.patch.object(self.node, "_upload_retry_wait", side_effect=disconnected), \
+             mock.patch.object(self.bridge, "review_capabilities", side_effect=ConnectionRefusedError()) as capability, \
+             mock.patch.object(self.node, "_upload_request") as request:
             self.node._schedule_upload_probe()
             self.node._schedule_upload_probe()
             self.assertEqual(len(ControlledThread.pending), 1)
             self.fixture.drain()
-            self.assertEqual([entry.args[0] for entry in wait.call_args_list], [5, 30])
-            self.assertEqual(hashed.call_count, 1)
-            self.assertTrue(self.node._upload_projection()["enabled"])
-
-    def test_ready_upload_button_disables_on_shutdown_and_recovers_without_post(self):
-        ready = self.bridge.review_capabilities
-        def disconnected():
-            raise ConnectionRefusedError("synthetic stopped Broker")
-        calls = []
-        def toggle(delay):
-            calls.append(delay)
-            if len(calls) == 1:
-                self.assertTrue(self.node._upload_projection()["enabled"])
-                self.bridge.review_capabilities = disconnected
-            elif len(calls) == 2:
-                self.assertEqual(self.node._upload_projection()["phase"], "offline")
-                self.assertFalse(self.node._upload_projection()["enabled"])
-                self.bridge.review_capabilities = ready
-            else:
-                self.assertTrue(self.node._upload_projection()["enabled"])
-                return True
-            return False
-        with mock.patch.object(self.node, "_upload_retry_wait", side_effect=toggle), \
-             mock.patch.object(self.node, "_upload_request") as request:
+            # A routing echo cannot restart the exhausted retry budget.
             self.node._schedule_upload_probe()
             self.fixture.drain()
             request.assert_not_called()
-        self.assertEqual(calls, [30, 5, 30])
+        self.assertEqual(calls, [(5, "offline", False), (10, "offline", False)])
+        self.assertEqual(capability.call_count, 3)
+        self.assertFalse(self.node._upload_projection()["enabled"])
+        self.assertIsNone(self.node._web_upload_probe)
+
+    def test_reopen_does_not_wait_on_or_lose_new_read_to_cancelled_probe(self):
+        self.node._upload_picker_open = True
+        self.node._schedule_upload_probe()
+        first = self.node._web_upload_probe
+        self.node._command({"id": "close-first", "action": "dismiss_upload_picker"})
+        self.node._upload_picker_open = True
+        self.node._schedule_upload_probe()
+        second = self.node._web_upload_probe
+        self.assertIsNotNone(second)
+        self.assertIsNot(first, second)
+        with mock.patch.object(self.bridge, "review_capabilities", wraps=self.bridge.review_capabilities) as check:
+            first.run()
+            self.assertIs(second, self.node._web_upload_probe)
+            check.assert_not_called()
+            self.fixture.drain()
+            self.assertEqual(check.call_count, 1)
+        self.assertEqual(self.node._upload_projection()["phase"], "ready")
+
+    def test_dismiss_during_eligibility_discards_late_reply_and_timer(self):
+        original = self.bridge._request_json
+        seen = []
+        self.node._upload_picker_open = True
+        def dismiss(method, path, **kwargs):
+            if path.endswith("/color-lut"):
+                self.node._command({"id": "close-picker", "action": "dismiss_upload_picker"})
+                timer.call_args.args[1]()
+                seen.append(self.node._upload_projection())
+            return original(method, path, **kwargs)
+
+        with mock.patch.object(target, "Timer") as timer, \
+             mock.patch.object(self.bridge, "_request_json", side_effect=dismiss), \
+             mock.patch.object(self.node, "_upload_retry_wait", return_value=True) as wait, \
+             mock.patch.object(self.node, "_upload_request") as send:
+            self.node._schedule_upload_probe()
+            self.fixture.drain()
+            send.assert_not_called()
+            wait.assert_not_called()
+        self.assertFalse(self.node._upload_picker_open)
+        self.assertEqual(len(seen), 1)
+        for view in (seen[0], self.node._upload_projection()):
+            self.assertFalse(view["enabled"])
+            self.assertNotIn(view["phase"], ("checking", "delayed", "ready"))
 
     def test_duplicate_click_and_completed_reopen_never_submit_twice(self):
         self.ready()

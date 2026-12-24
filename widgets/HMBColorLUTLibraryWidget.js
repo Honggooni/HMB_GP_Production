@@ -260,7 +260,7 @@ export function hmbColorLUTFallbackBudget() {
   };
 }
 export function hmbColorLUTCommand(action, state, id = `cl-${Date.now()}-${Math.random().toString(36).slice(2)}`) {
-  if (!["browse_video", "export", "export_upload", "cancel", "save_profile", "delete_profile", "upload_web", "select_upload_group", "select_upload_project", "refresh_upload_projects", "select_upload_episode", "refresh_upload_episodes", "refresh_cut_jobs", "refresh_cut_gallery", "remove_cut_source"].includes(action)) throw new Error("Unsupported Color LUT action.");
+  if (!["browse_video", "export", "export_upload", "cancel", "save_profile", "delete_profile", "upload_web", "select_upload_group", "select_upload_project", "refresh_upload_projects", "dismiss_upload_picker", "select_upload_episode", "refresh_upload_episodes", "refresh_cut_jobs", "refresh_cut_gallery", "remove_cut_source"].includes(action)) throw new Error("Unsupported Color LUT action.");
   const captured = hmbColorLUTState(state);
   if (action === "delete_profile") {
     if (!hmbColorLUTCanDeleteProfile(captured)) throw new Error("Select a saved personal preset before deleting.");
@@ -299,6 +299,18 @@ const uploadDestinationHint = (state) => state.manual_project.id
   ? (state.language === "ko" ? "업로드할 에피소드를 선택하세요." : "Select an episode to upload.")
   : textFor(state).outputUploadProject;
 const needsUploadRecovery = state => ["unknown", "media_retry"].includes(state.web_upload.phase);
+// Eligibility checks are read-only. Keep the picker and the editor usable while waiting.
+const uploadProbeReason = (state, inPicker = false) => {
+  const { phase, reason } = state.web_upload;
+  const ko = state.language !== "en";
+  switch (phase) {
+    case "idle": return inPicker ? (ko ? "업로드 자격을 확인하는 중입니다." : "Checking upload eligibility…") : "";
+    case "checking": return ko ? reason || "업로드 자격을 확인하는 중입니다." : "Checking upload eligibility…";
+    case "delayed": return ko ? reason || "응답이 늦어지고 있습니다. 자동으로 다시 확인합니다." : "The broker is slow to respond. Rechecking automatically…";
+    case "offline": return ko ? reason || "브로커에 연결할 수 없습니다. 자동으로 다시 확인합니다." : "Cannot reach the broker. Rechecking automatically…";
+    default: return "";
+  }
+};
 const exportAction = (state, openingPicker = false) => {
   const text = textFor(state);
   const local = state.output.codec === "ffv1";
@@ -307,7 +319,7 @@ const exportAction = (state, openingPicker = false) => {
   if (!reason && state.source.grade_unavailable) reason = state.source.grade_unavailable;
   if (!reason && state.audio_mix.enabled && !state.sound.connected) reason = text.soundMissing;
   if (!local && !openingPicker) {
-    if (!reason && state.web_upload.phase === "offline") reason = state.web_upload.reason || text.transportError;
+    if (!reason) reason = uploadProbeReason(state, true);
     if (!reason && !state.shot.shot_uuid && !state.upload_projects.some(project => project.id === state.manual_project.id
       && project.name === state.manual_project.name)) reason = text.outputUploadProject;
     if (!hasUploadDestination(state)) reason = uploadDestinationHint(state);
@@ -447,6 +459,9 @@ export function hmbRenderColorLUTWidget(input = {}) {
 .hmb-color-lut .cl-side .cl-file-actions button.cl-export{color:#ffe4f2;background:#692f51;border-color:#d681b0;font-weight:700;padding:4px}
 .hmb-color-lut .cl-side button{font-size:12px}
 .hmb-color-lut .cl-side [data-upload-reason]:empty{display:none}
+.hmb-color-lut [data-upload-reason][data-probe=checking]{color:#93c5fd}
+.hmb-color-lut [data-upload-reason][data-probe=delayed]{color:#fcd34d}
+.hmb-color-lut [data-upload-reason][data-probe=offline]{color:#fda4af}
 .hmb-color-lut .cl-output [data-export-local]{width:100%}
 .hmb-color-lut .cl-output [data-export-local]:enabled{color:#ffe4f2;background:#692f51;border-color:#d681b0;font-weight:700}
 .hmb-color-lut .cl-side .cl-file-actions button.cl-export:disabled{background:#24252b;border-color:#424550;color:#90929c;box-shadow:none}
@@ -898,11 +913,13 @@ function hmbNativeUiImplementation(container, props = {}) {
     if (state.output.manual_output_enabled && state.output.codec !== "ffv1") {
       exportButton.disabled = true;
       exportButton.title = t.uploadManualOff;
-      if (pickerDispose) { pickerDispose(); pickerDispose = null; }
+      dismissPicker();
     }
     syncLocalSave();
-    const showReceipt = ["unknown","media_retry","complete","uploading","absent","offline"].includes(state.web_upload.phase);
-    q("[data-upload-reason]").textContent = showReceipt ? state.web_upload.reason : "";
+    const showReceipt = ["unknown","media_retry","complete","uploading","absent"].includes(state.web_upload.phase);
+    const probe = uploadProbeReason(state), notice = q("[data-upload-reason]");
+    notice.setAttribute("data-probe", probe ? state.web_upload.phase : "");
+    notice.textContent = probe || (showReceipt ? state.web_upload.reason : "");
     paintActivity();
     paintStatus("");
     const result = q("[data-result]"); result.textContent = t.result; result.hidden = !state.result.url; if (state.result.url && /^(https?:|blob:|\/)/i.test(state.result.url)) result.href = state.result.url; else { result.removeAttribute("href"); result.hidden = true; }
@@ -914,13 +931,17 @@ function hmbNativeUiImplementation(container, props = {}) {
     hostPaintKey = nextKey;
     pickerDispose?.updateState(state, !!latestProps.disabled || busy);
   };
-  const publish = (shotSelection = false) => {
+  const publish = (shotSelection = false, timelineEdit = false) => {
     const settledInteraction = interactiveUntil > 0 || previewSettleTimer;
     cancelPreviewSettle(); interactiveUntil = 0;
     if (renderer?.fallback && settledInteraction) queueDraw();
     if (commitTimer) { win.clearTimeout(commitTimer); commitTimer = 0; }
     if (disposed) return false;
-    pendingEdit = false; if (!shotSelection) invalidateUpload(); state.revision++; settingsCache.set(cacheKey(), copy(state.settings));
+    pendingEdit = false; if (!shotSelection) invalidateUpload();
+    // The host acknowledges a submitted edit at revision + 1. A second
+    // timeline edit must already be newer if that acknowledgement is delayed.
+    state.revision += timelineEdit ? 2 : 1;
+    settingsCache.set(cacheKey(), copy(state.settings));
     const token = ++responseRevision, current = () => !disposed && token === responseRevision;
     if (typeof latestProps.onChange !== "function") { if (shotSelection) pendingShot = null; say(TEXT.ko.transportError, textFor(state).transportError); return false; }
     const captured = copy(state);
@@ -936,7 +957,7 @@ function hmbNativeUiImplementation(container, props = {}) {
   };
   const scheduleCommit = () => { invalidateUpload(); responseRevision++; pendingEdit = true; if (commitTimer) win.clearTimeout(commitTimer); commitTimer = win.setTimeout(publish, 180); };
   const command = (action, extra = {}) => {
-    if (state.output.manual_output_enabled && ["upload_web", "export_upload"].includes(action)) return;
+    if (["upload_web", "export_upload"].includes(action) && (state.output.manual_output_enabled || uploadProbeReason(state, true))) return;
     if ((action==="export" || action==="export_upload") && missingSelectedCut()) return requestCutSelection();
     if (action === "export" && (extra.local_only || state.output.codec === "ffv1")) {
       if (!syncLocalSave()) return;
@@ -965,7 +986,7 @@ function hmbNativeUiImplementation(container, props = {}) {
       state.web_upload.phase = "uploading";
       state.web_upload.reason = extra.check_only || extra.repair_only ? "업로드 기록 확인 중…" : "웹 업로드 중…";
     }
-    const quiet = ["refresh_upload_projects", "refresh_upload_episodes", "refresh_cut_jobs", "refresh_cut_gallery"].includes(action);
+    const quiet = ["dismiss_upload_picker", "refresh_upload_projects", "refresh_upload_episodes", "refresh_cut_jobs", "refresh_cut_gallery"].includes(action);
     if (!quiet) {
       if (commitTimer) { win.clearTimeout(commitTimer); commitTimer = 0; }
       pendingEdit = false;
@@ -991,9 +1012,16 @@ function hmbNativeUiImplementation(container, props = {}) {
       else if (typeof latestProps.onChange === "function") result = latestProps.onChange({ ...captured, [HMB_COLOR_LUT_COMMAND_FIELD]: request });
       else throw new Error(textFor(state).transportError);
       // A list-only removal can be acknowledged with an idle, empty status.
-      if (current()) { if (!quiet && action !== "remove_cut_source") say(textFor(state).pending); sync(); }
+      if (current() && action !== "dismiss_upload_picker") { if (!quiet && action !== "remove_cut_source") say(textFor(state).pending); sync(); }
       Promise.resolve(result).catch(failed);
     } catch (error) { failed(error); }
+  };
+  const dismissPicker = () => {
+    if (!pickerDispose) return;
+    const close = pickerDispose;
+    pickerDispose = null;
+    close();
+    command("dismiss_upload_picker");
   };
   const submitEdit = () => {
     if (q('[data-action="export"]')?.disabled) return;
@@ -1014,12 +1042,15 @@ function hmbNativeUiImplementation(container, props = {}) {
       state.timeline,state.source.path,state.source.revision,state.settings,state.output,state.audio_mix,
       state.sound,state.shot_catalog.generation,q("[data-cut-scope]").value,editor.getIndex()]);
     const stamp = signature();
-    const cancel = () => { pickerDispose=null; q('[data-action="export"]')?.focus?.({preventScroll:true}); };
-    pickerDispose=hmbOpenLutShotPicker({container,state,shots,onCancel:cancel,onDestination:command,
+    const restoreFocus = () => q('[data-action="export"]')?.focus?.({preventScroll:true});
+    pickerDispose=hmbOpenLutShotPicker({container,state,shots,onCancel:()=>{dismissPicker();restoreFocus();},onDestination:command,
       onUpload:selection=>{
-        cancel();
+        // The explicit confirmation hands the prepared context to export_upload.
+        pickerDispose=null;
+        restoreFocus();
         if (disposed || latestProps.disabled || signature()!==stamp || q('[data-action="export"]').disabled
             || needsUploadRecovery(state) || exportAction(state).reason) {
+          if (!disposed) command("dismiss_upload_picker");
           say("편집 내용이나 대상이 변경되었습니다. 다시 확인하세요.");return;
         }
         command("export_upload",{cut_name:selection.name,...selection.destination});
@@ -1028,7 +1059,7 @@ function hmbNativeUiImplementation(container, props = {}) {
     pickerDispose?.loadJobs();
   };
   const switchContext = (mutate) => {
-    pickerDispose?.();pickerDispose=null;editor?.stop();
+    dismissPicker();editor?.stop();
     if (pendingEdit) publish(); settingsCache.set(cacheKey(), copy(state.settings)); pause();
     const previousKey = shotKey(state);
     mutate();
@@ -1245,7 +1276,7 @@ function hmbNativeUiImplementation(container, props = {}) {
     cleanup() {
       if (disposed) return;
       announceNativeHeader("retire");
-      pickerDispose?.();pickerDispose=null;editor?.cleanup();editor=null;
+      dismissPicker();editor?.cleanup();editor=null;
       if (pendingEdit) publish(); disposed = true; responseRevision++;
       pendingShot = null;
       if (commitTimer) win.clearTimeout(commitTimer); clearVideo(); observer?.disconnect();
@@ -1277,7 +1308,7 @@ function hmbNativeUiImplementation(container, props = {}) {
         state.settings=hmbColorLUTSettings(g);
         syncGradeControls();
       },
-      change: timeline=>{if(!disposed){state.timeline=copy(timeline);publish();sync()}}
+      change: timeline=>{if(!disposed){state.timeline=copy(timeline);publish(false,true);sync()}}
     });
   }
   container.__hmbColorLUTController = controller; sync(true); announceNativeHeader("ready"); return controller;
@@ -1891,6 +1922,8 @@ export function hmbOpenLutShotPicker({container, state, shots = [], onUpload, on
     .hmb-lut-picker :is(header,footer){display:flex;align-items:center;gap:9px;background:linear-gradient(105deg,#402039,#101626 70%);padding:12px 16px}
     .hmb-lut-picker header{justify-content:space-between;font-size:15px}
     .hmb-lut-picker [role=status]{flex:1;color:#fda4af}
+    .hmb-lut-picker [role=status][data-probe=checking]{color:#93c5fd}
+    .hmb-lut-picker [role=status][data-probe=delayed]{color:#fcd34d}
     .hmb-lut-picker [data-upload]{background:#88305f;border-color:#f472b6}
     .hmb-lut-picker .picker-body{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,1fr);gap:14px;flex:1;min-height:0;padding:14px 16px;overflow:auto;overscroll-behavior:contain}
     .hmb-lut-picker section{background:#0e1525;border:1px solid #354058;border-radius:8px;padding:12px;display:flex;flex-direction:column;gap:9px;min-height:516px}
@@ -1999,6 +2032,9 @@ export function hmbOpenLutShotPicker({container, state, shots = [], onUpload, on
   function destinationError() {
     if (locked) return t("작업 중에는 업로드할 수 없습니다.", "Busy");
     if (pending) return t("업로드 대상 확인 중…", "Checking destination…");
+    if (needsUploadRecovery(state)) return state.web_upload.phase === "unknown"
+      ? t("이전 업로드 기록이 있습니다. 창을 닫고 ‘업로드 상태 확인’을 누르세요.", "Close this dialog and check the previous upload status.")
+      : t("기존 업로드의 미리보기를 확인해야 합니다. 창을 닫고 ‘미리보기 확인 · 복구’를 누르세요.", "Close this dialog and check the previous upload preview.");
     if (selectionError) return selectionError;
     if (privateCopy && !state.upload_projects.some(item => item.id === "my-box")) return t("마이박스 권한을 확인하세요.", "Check My Box access.");
     const reason = exportAction(state).reason;
@@ -2041,6 +2077,8 @@ export function hmbOpenLutShotPicker({container, state, shots = [], onUpload, on
     find("output").title = name;
     find("[data-count]").textContent = t("선택한 샷 · 대표 / 하위", "Selected shots · Parent / child") + ` (${rows.length}/5)`;
     find("footer b").textContent = t(`${owners.length}개 대표 · ${rows.length - owners.length}개 하위`, `${owners.length} parent · ${rows.length - owners.length} child`);
+    feedback.setAttribute("data-probe", error && error === uploadProbeReason(state, true)
+      ? state.web_upload.phase === "idle" ? "checking" : state.web_upload.phase : "");
     feedback.textContent = error || (active.size > 5 ? t("타임라인의 샷 중 최대 5개를 선택하세요.", "Choose up to five shots from the timeline.") : "");
     send.disabled = !!error;
     apply.textContent = target.value ? t("이름 적용", "Rename") : t("수동 추가", "Add");
@@ -2160,9 +2198,6 @@ export function hmbOpenLutShotPicker({container, state, shots = [], onUpload, on
   };
   episode.onfocus = retryEpisodes;
   episode.onpointerdown = () => { if (doc.activeElement === episode) retryEpisodes(); };
-  project.onfocus = () => {
-    if (!bound && !pending && !state.upload_projects.length) onDestination("refresh_upload_projects");
-  };
   prev.onclick = () => go(page - 1);
   next.onclick = () => go(page + 1);
   manual.oninput = target.onchange = () => refresh();
@@ -2335,9 +2370,9 @@ function hmbMountCutEditor(root, options) {
 .hmb-color-lut .ct-item{position:relative;flex:none;min-width:0;box-sizing:border-box;border:1px solid var(--cl-line);background:var(--cl-bg);border-radius:7px;overflow:hidden;container:ct-card / inline-size}
 .hmb-color-lut .ct-item.ct-selected{border-color:var(--ct-color);box-shadow:inset 0 0 0 1px var(--ct-color);background:color-mix(in srgb,var(--ct-color) 12%,var(--cl-bg))}
 .hmb-color-lut .ct-rail button.ct-clip{display:block;width:100%;padding:0;cursor:grab;background:transparent;border:0;border-radius:0;color:inherit;text-align:left;touch-action:none;user-select:none}
-.hmb-color-lut .ct-caption{display:flex;height:30px;gap:5px;padding:0 25px 0 7px;align-items:center;white-space:nowrap}
+.hmb-color-lut .ct-caption{display:flex;height:30px;gap:5px;padding:0 30px 0 7px;align-items:center;white-space:nowrap}
 .hmb-color-lut .ct-caption:before{content:"";width:8px;height:8px;flex:none;border-radius:50%;background:var(--ct-color)}
-.hmb-color-lut .ct-caption small{font-size:11px;color:var(--cl-muted)}
+.hmb-color-lut .ct-caption small{flex:none;font-size:11px;color:var(--cl-muted)}
 .hmb-color-lut .ct-rail button.ct-delete{position:absolute;top:2px;right:2px;min-height:24px;height:24px;width:24px;background:transparent;padding:0;border:0;font-size:17px;color:var(--cl-muted);line-height:1}
 .hmb-color-lut .ct-rail button.ct-delete:hover{color:#ff9fc5;background:#512942}
 .hmb-color-lut .ct-film{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));position:relative;height:49px;width:100%;background:#080f1e}
@@ -2405,7 +2440,6 @@ function hmbMountCutEditor(root, options) {
   .hmb-color-lut [data-cut-gallery] .ct-gallery-actions button{font-size:12px;padding-inline:2px}
   .hmb-color-lut [data-cut-gallery] .ct-gallery-actions svg{display:none}
 }
-@container ct-card (max-width:109px){.hmb-color-lut .ct-caption small{display:none}}
 @container ct-card (max-width:84px){.hmb-color-lut .ct-caption:before{display:none}.hmb-color-lut .ct-caption{padding-left:4px;font-size:11px}}
 </style>
 <div class="ct-gallery-wrap"><div class="ct-gallery" role="group" aria-label="영상 갤러리"></div><input class="ct-scroll" aria-label="갤러리 좌우 스크롤" type="range" min="0" max="1" step="1" value="0" hidden></div>
@@ -2443,7 +2477,7 @@ function hmbMountCutEditor(root, options) {
     const full = s.shot_name || s.name || "영상";
     return full.match(/\be\d{3,}s\d{3,}c\d{3,}/i)?.[0] || full;
   };
-  const title = s => `${s.name || s.shot_name} · ${s.frames}f · ${+s.fps.toFixed(3)} fps`;
+  const title = (s,frames=s.frames) => `${s.name || s.shot_name} · ${frames}f · ${+s.fps.toFixed(3)} fps`;
   // Playback across an edit has its own cursor, never the user's editing target.
   const viewIndex = () => review ? review.ranges[review.part].i : index;
   const preview = () => audition ? sources.get(picked) : source(clips[viewIndex()]);
@@ -2822,7 +2856,7 @@ function hmbMountCutEditor(root, options) {
     if (!active) {stop();release(video);release(spare);video=spare=null;root.removeAttribute("data-cut-boundary");return;}
     options.pauseSource?.();
     q(".ct-playing").textContent=`${audition?"원본 전체":"편집본"} · ${label(s)} · ${+s.fps.toFixed(3)} fps`;
-    q(".ct-playing").title=title(s);
+    q(".ct-playing").title=audition ? title(s) : title(s,length(clips[viewIndex()]));
     timeUI();
     if (!s.url) {stop();release(video);video=null;showMessage("원본 미리보기를 사용할 수 없습니다.");draw();return;}
     const target=seekSeconds(s,displayedFrame());
@@ -3223,6 +3257,9 @@ function hmbMountCutEditor(root, options) {
   }
   function updateTrim(slot,c,scrollLeft,dragging=false) {
     sizeClip(slot,c);
+    const setTitle=(el,text)=>{el.title=text;el.setAttribute("aria-label",text);};
+    setTitle(slot.querySelector(".ct-clip"),clipTitle(index,c));
+    for(const left of [true,false])setTitle(slot.querySelector(left?".ct-in":".ct-out"),edgeTitle(c,left));
     restoreRailScroll(scrollLeft);
     slot.querySelector(".ct-caption small").textContent=`${length(c)}f`;
     summary();
@@ -3234,9 +3271,6 @@ function hmbMountCutEditor(root, options) {
   // Keep the handle, decoder and other cuts mounted during repeated one-frame edits.
   function saveTrim(slot,c) {
     const s=source(c);
-    const setTitle=(el,text)=>{el.title=text;el.setAttribute("aria-label",text);};
-    setTitle(slot.querySelector(".ct-clip"),clipTitle(index,c));
-    for(const left of [true,false])setTitle(slot.querySelector(left?".ct-in":".ct-out"),edgeTitle(c,left));
     const frames=[c.b,Math.round((c.b+c.e)/2),c.e];
     slot.querySelectorAll(".ct-film canvas").forEach((image,i)=>{
       if(image.dataset.frame!==JSON.stringify([s.id,frames[i],s.url]))poster(image,s,frames[i],c.g);
@@ -3262,14 +3296,14 @@ function hmbMountCutEditor(root, options) {
     reveal(rail,slot.querySelector(left?".ct-in":".ct-out"));
     saveTrim(slot,c);
   }
-  const clipTitle=(i,c)=>`${i+1}번째 컷 · ${title(source(c))} · F${c.b} – F${c.e}`;
+  const clipTitle=(i,c)=>`${i+1}번째 컷 · ${title(source(c),length(c))} · F${c.b} – F${c.e}`;
   const edgeTitle=(c,left)=>`${label(source(c))} · ${left?"시작":"끝"} F${left?c.b:c.e} · 드래그 또는 방향키`;
   function edge(slot,i,left){
     const cls=left?"ct-in":"ct-out",side=left?"b":"e",c=clips[i],s=source(c);
     const h=button("ct-edge "+cls,"",edgeTitle(c,left),e=>{
       if(!locked && !interaction && e.detail===0)selectEdge(i,left);
     });
-    h.setAttribute("aria-pressed","false");
+    h.setAttribute("aria-pressed",String(i===index && trimSide===side));
     slot.append(h);h.disabled=locked;
     h.onkeydown=e=>{
       if(locked || interaction || e.altKey || e.ctrlKey || e.metaKey || !["ArrowLeft","ArrowRight","Home","End"].includes(e.key))return;
@@ -3387,6 +3421,8 @@ function hmbMountCutEditor(root, options) {
   function stepPreview(dir) {if (!interaction) {clearTrim();normalView();step(dir);}}
   const stepControl=dir=>trimSide?nudgeTrim(dir):stepPreview(dir);
   prev.onclick=()=>stepControl(-1);next.onclick=()=>stepControl(1);
+  // Each click already applied one frame. Keep double clicks out of Flow.
+  for (const btn of [prev,next]) listen(btn,"dblclick",e=>e.stopPropagation());
   play.onclick=()=>{
     if(playing){stop();return;}
     if(!preview()||interaction)return;
@@ -3536,7 +3572,9 @@ function hmbMountCutEditor(root, options) {
       sources.size>0 && rows.length>sources.size && JSON.stringify(rows.slice(0,sources.size))===galleryKey
       ? sources.size : 0;
     const adopt=(refresh&&!appendFrom)||editKey!==nextEdit;
-    if (adopt||disabled){interaction?.cancel();setTrimSide("");}
+    if (adopt||disabled) interaction?.cancel();
+    const previousTrim=trimSide && source(current());
+    const restoreEdgeFocus=adopt && trimSide && rail.contains(doc.activeElement);
     if (refresh){
       const old=sources;
       if (!appendFrom) {resetMedia();sources=new Map();}
@@ -3563,6 +3601,13 @@ function hmbMountCutEditor(root, options) {
     // A catalog-only refresh must not rewind an edit or make Undo depend
     // on a source that no longer exists in this workspace.
     const sameEdit=!changed && !invalid && editKey===nextEdit && clips.length===edits.length;
+    // A refresh can change poster URLs or labels while the user nudges an
+    // edge. Retain it only for the same valid edit and the same source frames.
+    if (trimSide && (adopt || readOnly)) {
+      const nextSource=source(current());
+      if (readOnly || !sameEdit || !previousTrim || !nextSource || previousTrim.path!==nextSource.path ||
+          previousTrim.frames!==nextSource.frames || previousTrim.fps!==nextSource.fps) setTrimSide("");
+    }
     if(adopt||pruned){
       history=sameEdit ? history.filter(snapshot=>!snapshot.clips.some(invalidClip)) : [];
       if(!sameEdit||redoStack.some(entry=>entry.clips.some(invalidClip)))redoStack.length=0;
@@ -3575,11 +3620,12 @@ function hmbMountCutEditor(root, options) {
       index=changed?0:clamp(index,0,Math.max(0,clips.length-1));
       if (!audition) picked=current()?.id || gallery.querySelector(".ct-source")?.dataset.source || "";
       frame=sameEdit && current() ? clamp(frame,current().b,current().e) : current()?.b||1;
-      display(invalid?"타임라인 원본과 프레임 범위를 확인하세요.":clips.length?"양끝 드래그 · I / O 시작과 끝 · S 분할 · Ctrl+Z 취소":"");
+      if (!trimSide) display(invalid?"타임라인 원본과 프레임 범위를 확인하세요.":clips.length?"양끝 드래그 · I / O 시작과 끝 · S 분할 · Ctrl+Z 취소":"");
     }
     if (adopt||lockChanged){
       if(locked)stop();
       renderRail(sameEdit?undefined:0);decorate();previewFrame();
+      if (restoreEdgeFocus && trimSide) rail.querySelector('.ct-edge[aria-pressed="true"]')?.focus({preventScroll:true});
     }else if(appendFrom||removeBusyChanged) syncRemovalButtons();
     // The host synchronizes its controls immediately after this method.
     restoreSelectedGrade(state);

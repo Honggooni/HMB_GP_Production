@@ -20,6 +20,7 @@ import time
 import unicodedata
 import uuid
 from pathlib import Path
+from threading import Timer
 from typing import Any, Mapping
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlsplit
@@ -241,14 +242,36 @@ _UPLOAD_PENDING_REASON = "이전 업로드의 완료 여부를 확인하세요. 
 _GROUP_READ_ONLY_NOTICE = "이 그룹은 조회 전용입니다. 업로드하려면 로그인 계정의 소속 그룹 또는 My Box를 선택하세요."
 
 
+# Eligibility includes validation of the original on the Broker. Keep these
+# budgets local to LUT reads. Never extend or replay a submission here.
+_UPLOAD_ELIGIBILITY_TIMEOUT = 45
+_UPLOAD_CATALOG_TIMEOUT = 15
+_UPLOAD_SLOW_AFTER = 5
+_UPLOAD_CHECKING = "업로드 자격을 확인하고 있습니다."
+_UPLOAD_WAITING = "업로드 자격 확인이 지연되고 있습니다. 응답을 기다리는 중입니다."
+_UPLOAD_DELAYED = "브로커 응답이 지연되고 있습니다. 업로드 자격을 자동으로 다시 확인합니다."
+_UPLOAD_OFFLINE = "브로커에 연결할 수 없습니다. 연결을 자동으로 다시 확인합니다."
+
+
+def _upload_read_delayed(error: Exception) -> bool:
+    # The shared transport raises BrokerUnavailableError from a socket
+    # timeout or URLError. A 401/403 must still use the normal auth path.
+    code = _upload_error_status(error)
+    if code is not None:
+        return code in (408, 504)
+    cause = error.__cause__ or error
+    return isinstance(cause, TimeoutError) or isinstance(cause, URLError) and isinstance(cause.reason, TimeoutError)
+
+
 def _upload_broker_offline(error: Exception) -> bool:
     try:
         from _hmb_broker_transport import _BrokerUnavailableError
     except ImportError:
         _BrokerUnavailableError = ()
     code = _upload_error_status(error)
-    return isinstance(error, (TimeoutError, ConnectionError, URLError)) or isinstance(error, _BrokerUnavailableError) or (
-        type(code) is int and 500 <= code <= 599)
+    if code is not None:
+        return 500 <= code <= 599
+    return isinstance(error, (TimeoutError, ConnectionError, URLError)) or isinstance(error, _BrokerUnavailableError)
 
 
 def _usage_bridge(origin: str) -> Any:
@@ -499,13 +522,13 @@ def _upload_company_scope(bridge: Any, capabilities: Mapping[str, Any], me=None)
     if capabilities.get("company_groups_supported") is not True:
         return "legacy", {}, {}, False
     try:
-        catalog = bridge._request_json("GET", "/api/company-groups", payload=None, timeout=5)
+        catalog = bridge._request_json("GET", "/api/company-groups", payload=None, timeout=_UPLOAD_CATALOG_TIMEOUT)
     except Exception as exc:
         status = _upload_error_status(exc)
         if not (status in {429, 500, 502, 503, 504} or status is None and _upload_broker_offline(exc)):
             raise
         # An unavailable list of display names must not change the write scope.
-        user = me if me is not None else bridge._request_json("GET", "/api/me", payload=None, timeout=5)
+        user = me if me is not None else bridge._request_json("GET", "/api/me", payload=None, timeout=_UPLOAD_CATALOG_TIMEOUT)
         identity = user.get("company_group_id")
         if "company_group_id" in user and identity is None:
             return "unassigned", {"id": "ungrouped", "name": ""}, {}, False
@@ -1029,12 +1052,16 @@ class HMBColorLUTLibrary(DataNode):
         self._worker: threading.Thread | None = None
         self._cancel = threading.Event()
         self._job_id = ""
-        self._web_upload: dict[str, Any] = {"enabled": False, "phase": "unavailable", "reason": "영상과 업로드할 프로젝트를 선택하세요."}
+        # Upload intent is transient. Restoring a save never opens a network session.
+        self._upload_picker_open = False
+        self._upload_picker_generation = 0
+        self._web_upload: dict[str, Any] = {"enabled": False, "phase": "idle", "reason": ""}
         self._upload_source_facts: dict[tuple[Any, ...], dict[str, Any]] = {}
         self._web_upload_context: dict[str, Any] = {}
         self._web_upload_worker: threading.Thread | None = None
         self._upload_activity: dict[str, Any] | None = None
         self._web_upload_probe: threading.Thread | None = None
+        self._closing_upload_probe: threading.Thread | None = None
         self._web_upload_probe_key = ""
         self._web_node_id = uuid.uuid4().hex
         self._web_upload_epoch = 0
@@ -1189,9 +1216,7 @@ class HMBColorLUTLibrary(DataNode):
             self._hmb_color_lut_state["sound"] = {"connected": bool(snapshot), "revision": digest}
             self._hmb_color_lut_state["revision"] += 1
             refresh_upload = old_audio != _audio_mix_identity(self._hmb_color_lut_state)
-        if refresh_upload:
-            # A previous readiness worker may already have exited. Schedule the
-            # new read rather than just waking the old worker.
+        if refresh_upload and self._upload_picker_open:
             self._schedule_upload_probe()
         if publish:
             self._publish()
@@ -1333,6 +1358,8 @@ class HMBColorLUTLibrary(DataNode):
             return {"enabled": False, "phase": "unavailable", "reason": _GROUP_READ_ONLY_NOTICE}
         if not current["shot"].get("shot_uuid") and not _upload_project(current.get("manual_project")):
             return {"enabled": False, "phase": "unavailable", "reason": "업로드할 프로젝트를 선택하세요."}
+        if view["phase"] == "idle":
+            return view
         if context.get("state_stamp") != self._upload_state_stamp(current):
             return {"enabled": False, "phase": "unavailable", "reason": "현재 영상의 업로드 연결을 확인하는 중입니다."}
         if (context.get("source_token") != self._source_token or context.get("route_epoch") != self._web_upload_epoch
@@ -1388,6 +1415,7 @@ class HMBColorLUTLibrary(DataNode):
             if not force and time.monotonic() - self._manual_projects_checked < (30 if self._manual_projects and not self._projects_notice else 2):
                 return
             self._manual_projects_checked = time.monotonic()
+            generation = self._upload_picker_generation
         def load() -> None:
             origin, projects, notice = "", [], "unavailable"
             group_status, group = "unavailable", {}
@@ -1401,6 +1429,8 @@ class HMBColorLUTLibrary(DataNode):
                     notice = "login"
                     raise ValueError("브로커 로그인이 필요합니다.")
                 capabilities = bridge.review_capabilities()
+                if self._hmb_node_deleted or generation != self._upload_picker_generation:
+                    return
                 cap = capabilities.get("color_lut_manual_upload", {})
                 if (not isinstance(cap, dict) or cap.get("schema") != COLOR_LUT_MANUAL_UPLOAD_SCHEMA
                         or type(cap.get("version")) is not int or cap["version"] != 1
@@ -1408,11 +1438,13 @@ class HMBColorLUTLibrary(DataNode):
                     raise ValueError("서버 업데이트 후 프로젝트를 선택할 수 있습니다.")
                 explicit = cap.get("group_destination") == "group-v1"
                 projects, group_rows = self._manual_upload_catalog(bridge, explicit=explicit)
+                if self._hmb_node_deleted or generation != self._upload_picker_generation:
+                    return
                 if explicit and not _advertised_api_path_matches(cap.get("episodes_path"), _MANUAL_EPISODES_PATH, origin):
                     raise ValueError("서버의 LUT 에피소드 경로를 확인하세요.")
                 me = None
                 if explicit or capabilities.get("company_groups_supported") is True:
-                    me = bridge._request_json("GET", "/api/me", payload=None, timeout=5)
+                    me = bridge._request_json("GET", "/api/me", payload=None, timeout=_UPLOAD_CATALOG_TIMEOUT)
                     if not me.get("id"):
                         raise ValueError("브로커 로그인 계정을 확인하세요.")
                     owner = _digest([origin, str(me["id"])])
@@ -1428,7 +1460,7 @@ class HMBColorLUTLibrary(DataNode):
             except Exception:
                 LOGGER.debug("Color LUT manual projects unavailable")
             with self._lock:
-                if self._hmb_node_deleted:
+                if self._hmb_node_deleted or generation != self._upload_picker_generation:
                     return
                 state = self._hmb_color_lut_state
                 old_group_id = self._member_group_id
@@ -1459,10 +1491,13 @@ class HMBColorLUTLibrary(DataNode):
                     self._web_upload_epoch += 1
                 self._projects_notice = notice
                 self._hmb_color_lut_state["revision"] += 1
-                self._web_upload_probe_key = ""
+                # Bound originals are checked in parallel with the optional My Box
+                # catalog. This read must not initiate a second source validation.
+                if not state["shot"].get("shot_uuid"):
+                    self._web_upload_probe_key = ""
+                    self._schedule_upload_probe()
+                    self._schedule_episodes()
             self._publish()
-            self._schedule_upload_probe()
-            self._schedule_episodes()
         self._manual_projects_worker = threading.Thread(target=contextvars.copy_context().run, args=(load,), name="HMB LUT projects", daemon=True)
         self._manual_projects_worker.start()
 
@@ -1475,6 +1510,7 @@ class HMBColorLUTLibrary(DataNode):
             group_id = self._upload_group.get("id", "")
             explicit = self._explicit_upload_groups
             generation = self._catalog_generation
+            picker_generation = self._upload_picker_generation
             selected = state["manual_project"].get("id") if not state["shot"].get("shot_uuid") else None
             allowed = {row["id"] for row in self._manual_projects if row["id"] != "my-box"}
             if not origin or self._upload_group_status == "unavailable":
@@ -1509,6 +1545,7 @@ class HMBColorLUTLibrary(DataNode):
 
             def still_allowed() -> bool:
                 return (not self._hmb_node_deleted and origin == self._manual_projects_origin
+                        and picker_generation == self._upload_picker_generation
                         and generation == self._catalog_generation
                         and group_id == self._upload_group.get("id", "")
                         and any(row["id"] == project_id for row in self._manual_projects))
@@ -1531,7 +1568,7 @@ class HMBColorLUTLibrary(DataNode):
                                 return
                         for attempt in range(3):
                             try:
-                                page = bridge._request_json("GET", path, payload=None, timeout=12)
+                                page = bridge._request_json("GET", path, payload=None, timeout=_UPLOAD_CATALOG_TIMEOUT)
                                 break
                             except Exception as exc:
                                 status = _upload_error_status(exc)
@@ -1567,6 +1604,8 @@ class HMBColorLUTLibrary(DataNode):
                     LOGGER.debug("Color LUT episode suggestions unavailable")
                 finally:
                     with self._lock:
+                        if picker_generation != self._upload_picker_generation:
+                            return
                         self._episode_worker = None
                         valid = still_allowed()
                         if valid and complete:
@@ -1588,7 +1627,7 @@ class HMBColorLUTLibrary(DataNode):
 
     @staticmethod
     def _manual_upload_catalog(bridge: Any, *, explicit: bool):
-        reply = bridge._request_json("GET", COLOR_LUT_MANUAL_UPLOAD_PATH + "/projects", payload=None, timeout=5)
+        reply = bridge._request_json("GET", COLOR_LUT_MANUAL_UPLOAD_PATH + "/projects", payload=None, timeout=_UPLOAD_CATALOG_TIMEOUT)
         if reply.get("schema") != "hmb-color-lut-manual-projects" or type(reply.get("version")) is not int or reply["version"] != 1:
             raise ValueError("서버 프로젝트 목록을 확인할 수 없습니다.")
 
@@ -1996,7 +2035,7 @@ class HMBColorLUTLibrary(DataNode):
             raise ValueError("편집본을 업로드할 그룹과 프로젝트 권한을 확인하세요.")
         episode = _episode_code(name[:4]) or _episode_code(context["original_shot"][:4])
         query = _MANUAL_EPISODES_PATH.format(group_id=quote(group, safe=""), project_id=quote(project, safe=""))
-        page = bridge._request_json("GET", query, payload=None, timeout=12)
+        page = bridge._request_json("GET", query, payload=None, timeout=_UPLOAD_CATALOG_TIMEOUT)
         if (not episode or (page.get("group_id"), page.get("project_id")) != (group, project)
                 or not isinstance(page.get("items"), list) or not any(isinstance(row, dict)
                     and _episode_code(row.get("episode")) == episode for row in page["items"])):
@@ -2030,8 +2069,15 @@ class HMBColorLUTLibrary(DataNode):
         else:
             raise ValueError("Unknown upload artifact.")
         context["artifact"] = artifact
+        def check_selection():
+            if not recheck_file and (self._hmb_node_deleted or context["source_token"] != self._source_token
+                                     or context["route_epoch"] != self._web_upload_epoch):
+                raise ValueError("업로드 확인 대상이 변경되었습니다.")
+
+        check_selection()
         bridge = _upload_bridge(context["server_url"])
         capabilities = bridge.review_capabilities()
+        check_selection()
         cap = capabilities.get("color_lut_manual_upload" if context.get("manual") else "color_lut_upload", {})
         client_media = isinstance(cap, dict) and cap.get("client_review_media") == "client-v1"
         context["workstation_media"] = (client_media and (cap.get("workstation_review_media") == "pc-v1"
@@ -2055,9 +2101,10 @@ class HMBColorLUTLibrary(DataNode):
             # Private uploads stay on the existing contract even if a public
             # project permission or grouping service is currently unavailable.
             projects, group_rows = self._manual_upload_catalog(bridge, explicit=explicit)
+            check_selection()
             if {"id": context["project_id"], "name": context["project_name"]} not in projects:
                 raise ValueError("선택한 프로젝트가 서버의 업로드 목록에 없습니다. 프로젝트를 다시 선택하세요.")
-            me = bridge._request_json("GET", "/api/me", payload=None, timeout=5)
+            me = bridge._request_json("GET", "/api/me", payload=None, timeout=_UPLOAD_CATALOG_TIMEOUT)
             owner = str(me.get("id") or me.get("user_id") or (me.get("user") or {}).get("id") or "")
             if not owner:
                 raise ValueError("브로커 로그인 계정을 확인하세요.")
@@ -2100,7 +2147,9 @@ class HMBColorLUTLibrary(DataNode):
             raise ValueError("보정 영상이 서버의 업로드 용량 제한을 초과했습니다.")
         if path.suffix.lower() not in {".mov", ".mp4"}:
             raise ValueError("이 출력 형식은 웹 업로드를 지원하지 않습니다.")
-        eligibility = bridge._request_json("GET", "/api/v1/reviews/tasks/" + quote(context["source_task_id"], safe="") + "/color-lut", payload=None, timeout=5)
+        eligibility = bridge._request_json("GET", "/api/v1/reviews/tasks/" + quote(context["source_task_id"], safe="") + "/color-lut",
+                                           payload=None, timeout=_UPLOAD_ELIGIBILITY_TIMEOUT)
+        check_selection()
         bound = eligibility.get("shot") if isinstance(eligibility.get("shot"), dict) else {}
         if (eligibility.get("schema") != COLOR_LUT_UPLOAD_SCHEMA or type(eligibility.get("version")) is not int or eligibility.get("version") != 1
                 or eligibility.get("enabled") is not True or eligibility.get("eligible") is not True
@@ -2121,7 +2170,7 @@ class HMBColorLUTLibrary(DataNode):
             raise ValueError("서버에 저장된 생성 당시 샷 이름을 확인하지 못했습니다.")
         context["library_shot_name"] = context["shot_name"]
         context["shot_name"] = captured_name
-        me = bridge._request_json("GET", "/api/me", payload=None, timeout=5)
+        me = bridge._request_json("GET", "/api/me", payload=None, timeout=_UPLOAD_CATALOG_TIMEOUT)
         owner = str(me.get("id") or me.get("user_id") or (me.get("user") or {}).get("id") or "")
         if not owner:
             raise ValueError("브로커 로그인 계정을 확인하세요.")
@@ -2164,6 +2213,65 @@ class HMBColorLUTLibrary(DataNode):
                 return recovery["receipt"]
         return ""
 
+    def _show_upload_check(self, previous, stamp, token, epoch):
+        """Publish a slow-read hint only for the same live probe and selection."""
+        with self._lock:
+            if (self._hmb_node_deleted or self._web_upload is not previous
+                    or self._web_upload_pending is not None or token != self._source_token
+                    or epoch != self._web_upload_epoch or stamp != self._upload_state_stamp(self._hmb_color_lut_state)
+                    or self._upload_projection()["phase"] in {"unknown", "absent", "complete", "media_retry"}):
+                return previous, None
+            waiting = {"enabled": False, "phase": "checking", "reason": _UPLOAD_CHECKING}
+            self._web_upload = waiting
+            self._web_upload_context = {"state_stamp": stamp, "source_token": token, "route_epoch": epoch}
+            self._hmb_color_lut_state["revision"] += 1
+
+        def notify():
+            try:
+                self._publish()
+            except Exception:
+                LOGGER.debug("Color LUT check notification deferred", exc_info=True)
+
+        def slow():
+            with self._lock:
+                if (self._hmb_node_deleted or self._web_upload is not waiting
+                        or self._web_upload_pending is not None or token != self._source_token
+                        or epoch != self._web_upload_epoch or stamp != self._upload_state_stamp(self._hmb_color_lut_state)):
+                    return
+                waiting.update(phase="delayed", reason=_UPLOAD_WAITING)
+                self._hmb_color_lut_state["revision"] += 1
+            notify()
+
+        notify()
+        ctx = contextvars.copy_context()
+        timer = Timer(_UPLOAD_SLOW_AFTER, lambda: ctx.run(slow))
+        timer.daemon = True
+        timer.start()
+        return waiting, timer
+
+    def _close_upload_picker(self, *, submitting=False):
+        """Invalidate picker reads only. An accepted upload owns its own lifetime."""
+        if not self._upload_picker_open:
+            return
+        self._upload_picker_open = False
+        self._upload_picker_generation += 1
+        self._manual_projects_worker = self._episode_worker = None
+        if self._cut_jobs_cancel:
+            self._cut_jobs_cancel.set()
+        self._web_upload_pending = None
+        self._web_upload_probe_key = ""
+        self._web_upload_wake.set()
+        # One in-flight read can finish in the background. Reopening need not
+        # wait for its timeout, and rapid toggles cannot spawn unlimited readers.
+        if self._web_upload_probe and not (self._closing_upload_probe and self._closing_upload_probe.is_alive()):
+            self._closing_upload_probe, self._web_upload_probe = self._web_upload_probe, None
+        if submitting or self._web_upload["phase"] in {"uploading", "unknown", "absent", "media_retry", "complete"}:
+            return
+        self._web_upload_epoch += 1
+        self._web_upload_context = {}
+        self._web_upload = {"enabled": False, "phase": "idle", "reason": ""}
+        self._hmb_color_lut_state["revision"] += 1
+
     def _schedule_upload_probe(self) -> None:
         with self._lock:
             if self._hmb_node_deleted:
@@ -2175,6 +2283,7 @@ class HMBColorLUTLibrary(DataNode):
             if not state["shot"].get("shot_uuid") and not _upload_project(state.get("manual_project")):
                 return
             if self._web_upload_probe_key == stamp and (self._web_upload_context.get("bridge") is not None
+                    or self._web_upload["phase"] in {"delayed", "offline"}
                     or self._web_upload_probe is not None and self._web_upload_probe.is_alive()):
                 return
             self._web_upload_probe_key = stamp
@@ -2185,19 +2294,19 @@ class HMBColorLUTLibrary(DataNode):
         def prepare() -> None:
             retry = 0
             selected = None
-            monitored = None
-            export_context = None
+            picker_generation = None
             while True:
                 with self._lock:
+                    if self._web_upload_probe is not reader:
+                        return
                     if self._hmb_node_deleted:
                         self._web_upload_probe = None
                         return
                     if self._web_upload_pending is not None:
                         selected, self._web_upload_pending = self._web_upload_pending, None
                         retry = 0
-                        monitored = None
-                        export_context = None
-                    if selected is None:
+                        picker_generation = self._upload_picker_generation
+                    if selected is None or picker_generation != self._upload_picker_generation:
                         self._web_upload_probe = None
                         return
                     selected_stamp = self._upload_state_stamp(selected)
@@ -2205,13 +2314,12 @@ class HMBColorLUTLibrary(DataNode):
                     previous_view = self._web_upload
                     self._web_upload_wake.clear()
                 if previous_view["phase"] == "uploading":
-                    monitored = None
-                    if self._upload_retry_wait(5):
-                        with self._lock:
-                            self._web_upload_probe = None
-                        return
+                    selected = None
                     continue
-                context, error, local_error, offline = {}, "", False, False
+                export_context = None
+                context, error, local_error = {}, "", False
+                delayed = offline = False
+                timer = None
                 try:
                     # Invalid local ownership/route is not an offline service.
                     # Do not hold a readiness worker waiting for the Broker.
@@ -2223,32 +2331,29 @@ class HMBColorLUTLibrary(DataNode):
                 try:
                     if local_error:
                         raise ValueError(error)
-                    if monitored is None:
-                        recovery = self._export_recovery_receipt(selected)
-                        private = (selected.get("cut_render") or {}).get("destination") == "my-box"
-                        artifact = "export" if recovery or private else "source"
-                        prepared = self._prepare_upload_context(selected, recheck_file=False, artifact=artifact)
-                        if recovery and prepared["receipt_id"] != recovery:
-                            raise ValueError("기존 업로드의 대상이나 계정이 변경되었습니다.")
-                        context = prepared
-                        if artifact == "source":
-                            export_context = self._published_export_context(selected, context)
-                    else:
-                        # Read reachability only while idle. Verify full ownership
-                        # again on recovery and before any actual upload.
-                        monitored["bridge"].review_capabilities()
-                        context = monitored
+                    recovery = self._export_recovery_receipt(selected)
+                    private = (selected.get("cut_render") or {}).get("destination") == "my-box"
+                    artifact = "export" if recovery or private else "source"
+                    previous_view, timer = self._show_upload_check(previous_view, selected_stamp, token, epoch)
+                    prepared = self._prepare_upload_context(selected, recheck_file=False, artifact=artifact)
+                    if recovery and prepared["receipt_id"] != recovery:
+                        raise ValueError("기존 업로드의 대상이나 계정이 변경되었습니다.")
+                    context = prepared
+                    if artifact == "source":
+                        export_context = self._published_export_context(selected, context)
                 except Exception as exc:
                     error = str(exc)
-                    offline = not local_error and _upload_broker_offline(exc)
+                    delayed = not local_error and _upload_read_delayed(exc)
+                    offline = not local_error and not delayed and _upload_broker_offline(exc)
+                finally:
+                    if timer is not None:
+                        timer.cancel()
                 with self._lock:
-                    if (self._hmb_node_deleted or selected_stamp != self._upload_state_stamp(self._hmb_color_lut_state)
-                            or token != self._source_token or epoch != self._web_upload_epoch):
+                    if (self._hmb_node_deleted or picker_generation != self._upload_picker_generation
+                            or selected_stamp != self._upload_state_stamp(self._hmb_color_lut_state)
+                            or token != self._source_token or epoch != self._web_upload_epoch
+                            or self._web_upload is not previous_view):
                         selected = None
-                        monitored = None
-                        continue
-                    if self._web_upload is not previous_view:
-                        monitored = None
                         continue
                     old_context = self._web_upload_context
                     self._web_upload_context = context or {"state_stamp": selected_stamp, "source_token": token, "route_epoch": epoch}
@@ -2275,10 +2380,16 @@ class HMBColorLUTLibrary(DataNode):
                         reason = error or "최종 출력 없이 원본 영상을 바로 업로드합니다."
                     if context and context.get("library_shot_name") and context["library_shot_name"] != context.get("shot_name"):
                         reason += " 생성 당시 샷: " + context["shot_name"]
-                    if offline:
-                        reason = "브로커가 응답하지 않아 웹 업로드를 사용할 수 없습니다."
+                    retry_read = (delayed or offline) and self._upload_picker_open and retry < 2
+                    if delayed or offline:
+                        if retry_read:
+                            reason = _UPLOAD_DELAYED if delayed else _UPLOAD_OFFLINE
+                        else:
+                            reason = ("브로커 응답이 지연되고 있습니다." if delayed else "브로커에 연결할 수 없습니다.")
+                            reason += " 업로드 창을 닫고 다시 열어 확인하세요."
                     view = {"enabled": bool(context) and (not complete or bool(retry_media)), "phase": "media_retry" if retry_media else "complete" if complete else
-                            "unknown" if pending else "absent" if absent else "ready" if context else "offline" if offline else "unavailable",
+                            "unknown" if pending else "absent" if absent else "ready" if context else
+                            "delayed" if delayed else "offline" if offline else "unavailable",
                             "reason": reason}
                     if context and (not receipt or complete) and (_confirmed_publication(context, receipt) or
                             (export_context and _confirmed_publication(export_context,
@@ -2297,28 +2408,22 @@ class HMBColorLUTLibrary(DataNode):
                         self._publish()
                     except Exception:
                         LOGGER.debug("Color LUT readiness notification deferred", exc_info=True)
-                if local_error:
+                # Only a transient failure in the open picker warrants another
+                # advisory GET. Never poll after success or replay a submission.
+                if not retry_read or self._upload_retry_wait(5 * 2**retry):
                     selected = None
-                    monitored = None
-                    continue
-                # A successful probe expires too: an idle ready button cannot
-                # stay enabled after the Broker goes offline. This repeats
-                # only advisory reads; unchanged video bytes are not rehashed.
-                if context:
-                    retry = 0
-                monitored = context or None
-                if self._upload_retry_wait(30 if context else min(60, 5 * 2**min(retry, 4))):
-                    with self._lock:
-                        self._web_upload_probe = None
-                    return
-                if not context:
+                else:
                     retry += 1
-        self._web_upload_probe = threading.Thread(target=contextvars.copy_context().run, args=(prepare,), name="HMB LUT upload readiness", daemon=True)
-        self._web_upload_probe.start()
+        with self._lock:
+            if self._hmb_node_deleted or self._web_upload_pending is None:
+                return
+            if self._web_upload_probe is not None and self._web_upload_probe.is_alive():
+                return
+            reader = self._web_upload_probe = threading.Thread(target=contextvars.copy_context().run, args=(prepare,), name="HMB LUT upload readiness", daemon=True)
+            self._web_upload_probe.start()
 
     def _upload_retry_wait(self, seconds: float) -> bool:
-        self._web_upload_wake.wait(seconds)
-        return self._hmb_node_deleted
+        return self._web_upload_wake.wait(seconds) or self._hmb_node_deleted
 
     def _cut_source_task_ids(self, state, context, cancel):
         """Resolve only bytes used by this upload to public, same-project generation receipts.
@@ -2752,12 +2857,14 @@ class HMBColorLUTLibrary(DataNode):
                     # A projection or follow-up error cannot invalidate the verified original.
                     LOGGER.warning("Color LUT original accepted; local completion update was interrupted", exc_info=True)
                     return
-                offline = not sent and _upload_broker_offline(exc)
+                delayed = not sent and _upload_read_delayed(exc)
+                offline = not sent and (delayed or _upload_broker_offline(exc))
                 absent = bool(sent and retrieve and _upload_error_status(exc) == 404)
                 if sent and not retrieve:
                     durable["submission_issue"] = _upload_failure_summary(exc)
                 reason = (" ".join(filter(None, (durable.get("submission_issue"), _UPLOAD_ABSENT_REASON))) if absent else _unknown_upload_reason(exc) if sent else
-                          "브로커가 응답하지 않아 웹 업로드를 사용할 수 없습니다." if offline else str(exc))
+                          "브로커 응답이 지연되고 있습니다. 업로드 버튼을 다시 눌러 확인하세요." if delayed else
+                          "브로커에 연결할 수 없습니다. 업로드 버튼을 다시 눌러 확인하세요." if offline else str(exc))
                 if sent and identity:
                     try:
                         _write_upload_receipt(context["receipt_id"], {**durable, "schema": COLOR_LUT_UPLOAD_SCHEMA,
@@ -2774,7 +2881,8 @@ class HMBColorLUTLibrary(DataNode):
                                     "receipt": context["receipt_id"], "stamp": context["state_stamp"],
                                     "output": copy.deepcopy(state["output"])}
                                 self._remember_selection()
-                        self._web_upload = {"enabled": bool(sent), "phase": "absent" if absent else "unknown" if sent else "offline" if offline else "unavailable",
+                        self._web_upload = {"enabled": bool(sent), "phase": "absent" if absent else "unknown" if sent else
+                                            "delayed" if delayed else "offline" if offline else "unavailable",
                                             "reason": reason}
             finally:
                 if encoded is not None and not encoded.done():
@@ -2794,12 +2902,11 @@ class HMBColorLUTLibrary(DataNode):
                             self._web_upload = {"enabled": False, "phase": "unavailable",
                                                 "reason": "업로드가 취소되었습니다." if cancel.is_set() else ""}
                 self._publish()
-                if artifact == "export" or offline:
-                    # Re-probe after recording the exact pending export, before the
-                    # picker can request recovery of a different artifact.
-                    with self._lock:
+                with self._lock:
+                    if self._upload_picker_open and (artifact == "export" or offline):
+                        # A picker opened during recovery must see the exact receipt.
                         self._web_upload_probe_key = ""
-                    self._schedule_upload_probe()
+                        self._schedule_upload_probe()
         self._web_upload_worker = threading.Thread(target=contextvars.copy_context().run, args=(upload,), name="HMB LUT web upload", daemon=True)
         self._web_upload_worker.start()
         self._publish()
@@ -3231,6 +3338,7 @@ class HMBColorLUTLibrary(DataNode):
     def _switch(self, shot: Any, project: str | None = None) -> None:
         self._remember_selection()
         if shot != self._hmb_color_lut_state["shot"]:
+            self._close_upload_picker()
             previous = self._hmb_color_lut_state["shot"]
             if previous.get("shot_uuid") and not shot.get("shot_uuid"):
                 self._hmb_color_lut_state["binding_shot"] = {
@@ -3273,9 +3381,9 @@ class HMBColorLUTLibrary(DataNode):
         with self._lock:
             if self._hmb_node_deleted:
                 return
-            if isinstance(command, Mapping) and command.get("action") == "remove_cut_source":
-                # Embedded widget commands must not switch Shots or replace the
-                # authoritative timeline before the deletion guard has run.
+            if isinstance(command, Mapping) and command.get("action") in {"remove_cut_source", "dismiss_upload_picker"}:
+                # Neither a dismissed picker nor a removal request should restore
+                # the widget's stale selection over the authoritative timeline.
                 self._command(command)
                 return
             # A serialized backend state contains shot_states; a live widget
@@ -3398,7 +3506,8 @@ class HMBColorLUTLibrary(DataNode):
                 if (not self._hmb_node_deleted and shot == state["shot"] and shot.get("shot_uuid")
                         and state["shot_catalog"] and not state["source"] and not self._pending_source_key):
                     self._cut_load_gallery(automatic=True)
-        self._schedule_upload_probe()
+        if self._upload_picker_open and not command:
+            self._schedule_upload_probe()
         if command:
             self._command(command)
 
@@ -3554,7 +3663,7 @@ class HMBColorLUTLibrary(DataNode):
                     for stage, exc in warnings:
                         remember_warning(stage, exc)
                     callbacks = [("output_notification", lambda: self._publish_result_url(result.get("url", "")))] if restored else []
-                    callbacks += [("selection_cache", self._remember_selection), ("upload_probe", self._schedule_upload_probe), ("ui_notification", self._publish)]
+                    callbacks += [("selection_cache", self._remember_selection), ("ui_notification", self._publish)]
                     for stage, callback in callbacks:
                         if token != self._source_token or self._hmb_node_deleted:
                             break
@@ -3670,11 +3779,31 @@ class HMBColorLUTLibrary(DataNode):
             if action=="refresh_cut_jobs":
                 self._cut_read_jobs()
                 return
+            if action == "dismiss_upload_picker":
+                self._close_upload_picker()
+                self._publish()
+                return
             if action == "refresh_upload_projects":
-                self._schedule_manual_projects()
+                authored = value.get("state")
+                state = self._hmb_color_lut_state
+                if isinstance(authored, Mapping) and _selection_key(authored) != _selection_key(state):
+                    return
+                if not self._capture_picker_edits(authored):
+                    return
+                opening = not self._upload_picker_open
+                self._upload_picker_open = True
+                if opening:
+                    self._web_upload_probe_key = ""
+                    if self._web_upload["phase"] not in {"uploading", "unknown", "absent", "media_retry", "complete"}:
+                        self._web_upload = {"enabled": False, "phase": "idle", "reason": ""}
+                        self._web_upload_context = {}
+                if state["shot"].get("shot_uuid"):
+                    self._schedule_upload_probe()
+                self._schedule_manual_projects(force=opening)
                 return
             if action == "refresh_upload_episodes":
-                self._schedule_episodes()
+                if self._upload_picker_open:
+                    self._schedule_episodes()
                 return
             if action in {"export", "export_upload", "browse_video", "upload_web"} and self._worker is not None and self._worker.is_alive():
                 self._status("busy", "A local operation is already running.")
@@ -3708,6 +3837,15 @@ class HMBColorLUTLibrary(DataNode):
                     self._status("error", "업로드하려면 출력 경로 직접 지정을 끄세요."
                                  if captured["language"] == "ko" else "Turn off manual output to upload.")
                     return
+            # Check the live selection before capturing edits changes its stamp.
+            # A queued picker command must not start an encode while waiting.
+            if action in {"export_upload", "upload_web"}:
+                readiness = self._upload_projection()
+                if readiness.get("phase") in {"checking", "delayed", "offline"} or (
+                        self._upload_picker_open and readiness.get("phase") == "idle"):
+                    self._status("error", readiness.get("reason") or _UPLOAD_CHECKING)
+                    return
+                self._close_upload_picker(submitting=True)
             if action == "select_upload_group" and any(
                     worker is not None and worker.is_alive() for worker in (self._worker, self._web_upload_worker)):
                 self._publish()
@@ -3908,8 +4046,6 @@ class HMBColorLUTLibrary(DataNode):
                         self._start_web_upload(captured, artifact="export", chained=True, repair_receipt=retry["receipt"])
                         return
                     try:
-                        if self._upload_projection().get("phase") == "offline":
-                            raise ValueError("브로커가 응답하지 않아 웹 업로드를 사용할 수 없습니다.")
                         self._upload_source_context(captured)
                         if CODEC_EXTENSIONS[captured["output"]["codec"]] != ".mov":
                             raise ValueError(_MOV_UPLOAD_NOTICE)
@@ -4132,8 +4268,6 @@ class HMBColorLUTLibrary(DataNode):
         # Each notification is independent: a broken output subscriber or UI
         # bridge must not reclassify a successfully saved local video as error.
         callbacks = [("output_notification", lambda: self._publish_result_url(result.get("url", "")))] if current and not early_preview else []
-        if not state.get("_local_only"):
-            callbacks.append(("upload_probe", self._schedule_upload_probe))
         for stage, callback in callbacks:
             with self._lock:
                 if self._hmb_node_deleted or self._job_id != job_id:
@@ -4414,7 +4548,7 @@ class HMBColorLUTLibrary(DataNode):
                 self._web_upload_wake.set()
                 self._web_upload["enabled"] = False
             self._publish()
-        else:
+        elif self._upload_picker_open:
             self._schedule_upload_probe()
 
     def _hmb_hydrate_color_lut_from_source(self, source: Any, source_parameter: str = "HMB_GENERATED_VIDEO_SOURCE") -> bool:
@@ -4444,7 +4578,6 @@ class HMBColorLUTLibrary(DataNode):
         if not self._hmb_node_deleted:
             self._reconcile()
             self._hmb_post_hydration_state_restore()
-            self._schedule_manual_projects()
 
     def _hmb_post_hydration_state_restore(self) -> None:
         with self._lock:
@@ -4453,8 +4586,6 @@ class HMBColorLUTLibrary(DataNode):
                 self._receive_sound(_raw_parameter(self, SOUND_IN))
             if not self._hmb_node_deleted and self._hydrated and not state["shot"].get("shot_uuid") and state["source"].get("path"):
                 self._queue_source(state["source"])
-            if self._hydrated and state.get("manual_group_id"):
-                self._schedule_episodes()
         if not self._hmb_node_deleted and self._edit_sources:
             self._notify_edit_sources()
 

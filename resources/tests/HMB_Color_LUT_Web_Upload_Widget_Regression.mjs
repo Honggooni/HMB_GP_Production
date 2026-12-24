@@ -81,19 +81,24 @@ try {
   }, { state, revision });
   const last = action => page.evaluate(key => window.commands.findLast(c => c.action === key), action);
   const writes = () => page.evaluate(() => window.commands.filter(c => ["export", "export_upload", "upload_web"].includes(c.action)).length);
+  const actionCount = action => page.evaluate(key => window.commands.filter(c => c.action === key).length, action);
   const open = async () => {
+    const prepares = await actionCount("refresh_upload_projects");
     const before = await writes();
     assert.ok(await outputButton.isEnabled(), "A valid source can open the destination picker");
     await outputButton.click();
     assert.ok(await picker.isVisible());
+    assert.equal(await actionCount("refresh_upload_projects"), prepares + 1, "Exactly one preparation per open");
     assert.equal(await writes(), before, "Choosing a destination must not send a video");
     assert.equal(await page.locator("#widget [data-action=upload_web], #widget [data-project], #widget [data-group-select], #widget [data-episode]").count(), 0);
   };
   const dismiss = async () => {
+    const stops = await actionCount("dismiss_upload_picker");
     const before = await writes();
     await picker.locator("footer [data-dismiss]").click();
     assert.equal(await picker.count(), 0);
     assert.equal(await writes(), before, "Cancel must not send a video");
+    assert.equal(await actionCount("dismiss_upload_picker"), stops + 1);
   };
   const addName = async name => {
     await picker.locator(".manual input").fill(name);
@@ -101,12 +106,14 @@ try {
     assert.equal(await picker.locator("output").textContent(), name + "__");
   };
   const submit = async name => {
+    const stops = await actionCount("dismiss_upload_picker");
     const before = await writes();
     assert.ok(await send.isEnabled());
     // Keep the old element to simulate a queued second click after dismissal.
     await send.evaluate(el => { el.click(); el.click(); });
     assert.equal(await picker.count(), 0);
     assert.equal(await writes(), before + 1, "Only one command per confirmation");
+    assert.equal(await actionCount("dismiss_upload_picker"), stops, "Confirmation hands preparation to the exporter");
     const sent = await last("export_upload");
     assert.deepEqual([sent.cut_scope, sent.cut_name, sent.state.source.path], ["source", name + "__", manual.source.path]);
     return sent;
@@ -122,6 +129,8 @@ try {
   assert.ok(!await page.locator("[data-cut-copy]").isVisible());
   await page.locator("[data-cut-scope]").selectOption("source");
   assert.equal(await outputButton.isDisabled(), true, "No source video");
+  assert.equal(await actionCount("refresh_upload_projects"), 0, "Changing tabs or scope must not start a broker check");
+  assert.equal(await actionCount("refresh_cut_jobs"), 0);
   assert.equal(await page.locator('[data-lut-shot-number]').count(), 0);
   const checks=await page.evaluate(()=>{
     const original=state, proof={channel_uuid:'channel-one',shot_uuid:'shot-1'};
@@ -308,7 +317,10 @@ try {
   await setState(privateAvailable, 135);
   await open();
   await addName("e202s016c001");
-  await page.evaluate(() => window.controller.update({...window.props(), onCommand:()=>Promise.reject(new Error("Fixture transport offline"))}));
+  await page.evaluate(() => window.controller.update({...window.props(), onCommand:raw=>{
+    window.commands.push(JSON.parse(raw));
+    return Promise.reject(new Error("Fixture transport offline"));
+  }}));
   await project.selectOption("my-box");
   await page.waitForFunction(() => !document.querySelector(".hmb-lut-picker [data-project]").disabled);
   assert.equal(await project.inputValue(), "superwings12");
@@ -385,12 +397,14 @@ try {
   await setState(manual, 180);
   await open();
   await addName("e202s017c001");
+  const priorStops = await actionCount("dismiss_upload_picker");
   const priorSend = await send.elementHandle();
   const priorCount = await writes();
   await setState({ ...manual, source:{ path:"C:/synthetic/change.mp4", name:"change.mp4", revision:"2" } }, 181);
   await priorSend.evaluate(el => el.click());
   assert.equal(await writes(), priorCount);
   if (await picker.count()) await dismiss();
+  assert.equal(await actionCount("dismiss_upload_picker"), priorStops + 1);
   // Native select changes must repaint the action before any host echo.
   await page.evaluate(local=>{window.state={...local,output:{...local.output,codec:'hevc10'},revision:200};window.controller.update(window.props());},localFFV1);
   assert.equal(await outputButton.isDisabled(),true);
@@ -418,9 +432,78 @@ try {
   await confirmUpload();
   await codec.selectOption('prores');
   await confirmUpload();
+  // A slow eligibility GET must only delay confirmation. Keep the grouped shots
+  // and edits alive across multiple retries, with no submission on recovery.
+  const idle = {enabled:false, phase:"idle"};
+  const beforeIdle = await actionCount("refresh_upload_projects");
+  await setState({...bound, web_upload:idle}, 230);
+  assert.equal(await page.locator("[data-upload-reason]").textContent(), "");
+  assert.equal(await actionCount("refresh_upload_projects"), beforeIdle);
+  const stops = await actionCount("dismiss_upload_picker");
+  await open();
+  const beforeProbe = await writes();
+  assert.ok(await send.isDisabled(), "A linked source needs fresh eligibility before the first reply");
+  await send.dispatchEvent("click");
+  assert.equal(await writes(), beforeProbe);
+  assert.match(await picker.locator("[role=status]").textContent(), /자격.*확인/);
+  const grouped = picker.locator(".selection article");
+  await picker.locator("tbody tr").nth(1).locator("button").click();
+  await grouped.nth(1).locator("select").selectOption("1");
+  await grouped.nth(1).locator("input").fill("e201s099c001__");
+  const draftName = "e201_s001c001-s099c001__";
+  const probeNotice = page.locator("[data-upload-reason]");
+  for (const [revision, phase, expected] of [
+    [231, "checking", /자격.*확인/], [232, "delayed", /늦어.*자동/],
+    [233, "offline", /연결.*자동/], [234, "checking", /자격.*확인/],
+  ]) {
+    await setState({...bound,web_upload:{enabled:false,phase}}, revision);
+    assert.ok(await send.isDisabled());
+    assert.match(await probeNotice.textContent(), expected);
+    assert.equal(await picker.locator("[role=status]").textContent(), await probeNotice.textContent());
+    assert.equal(await picker.locator("footer b").textContent(), "1개 대표 · 1개 하위");
+    assert.equal(await picker.locator("output").textContent(), draftName);
+    await send.dispatchEvent("click");
+    assert.equal(await writes(), beforeProbe);
+  }
+  await setState(bound, 235);
+  assert.equal(await probeNotice.textContent(), "");
+  assert.equal(await picker.locator("[role=status]").textContent(), "");
+  assert.ok(await send.isEnabled());
+  assert.equal(await writes(), beforeProbe, "Recovery is read-only");
+  await send.click();
+  assert.equal(await writes(), beforeProbe + 1);
+  assert.equal((await last("export_upload")).cut_name, draftName);
+  assert.equal(await actionCount("dismiss_upload_picker"), stops);
+  assert.equal(await actionCount("refresh_upload_projects"), beforeIdle + 1, "Updates do not start more checks");
+
+  await setState({...manual,web_upload:{enabled:false,phase:"delayed",reason:"응답 지연 · 자동 재확인 중"}}, 240);
+  await open();
+  await addName("e202s018c001");
+  assert.equal(await picker.locator("[role=status]").textContent(),"응답 지연 · 자동 재확인 중");
+  assert.ok(await send.isDisabled());
+  await setState(manual, 241);
+  assert.equal(await episode.inputValue(), "e202");
+  await submit("e202s018c001");
+
+  await setState({...manual,web_upload:idle}, 250);
+  await open();
+  await addName("e202s019c001");
+  assert.ok(await send.isDisabled(), "A saved Only target does not authorize an idle upload");
+  await setState({...manual,web_upload:{enabled:false,phase:"delayed",reason:"창을 닫고 다시 열어 주세요."}}, 251);
+  assert.equal(await picker.locator("[role=status]").textContent(), "창을 닫고 다시 열어 주세요.");
+  await page.keyboard.press("Escape");
+  await picker.waitFor({state:"detached"});
+  assert.equal(await actionCount("dismiss_upload_picker"), stops + 1);
+  await setState({...bound,web_upload:idle}, 252);
+  await open();
+  await setState({...bound,web_upload:{enabled:true,phase:"unknown"}}, 253);
+  assert.ok(await send.isDisabled(), "A discovered receipt requires explicit recovery");
+  assert.match(await picker.locator("[role=status]").textContent(), /업로드 상태 확인/);
+  await dismiss();
+  assert.equal(await outputButton.textContent(), "업로드 상태 확인");
   assert.equal(await page.locator('[data-preview]').evaluate(el=>el===window.originalCanvas),true);
   assert.deepEqual(errors,[]);
   console.log(JSON.stringify({result:"PASS",singleUpload:true,boundPrivateCopy:true,onlyExplicitProject:true,filenamePreserved:true,
     oneClickOneCommand:true,staleConfirmationRejected:true,immediateCodecSwitchWithoutHostEcho:true,
-    recoverExisting:true,webExportLabelFixed:true,localFFV1Preserved:true,manualOutputGate:true,retainedCanvas:true,realBrowser:true}));
+    prepareOnClickOnly:true,cancelStopsPreparation:true,probeRecoveryKeepsGrouping:true,onlyProbeRecovery:true,recoverExisting:true,webExportLabelFixed:true,localFFV1Preserved:true,manualOutputGate:true,retainedCanvas:true,realBrowser:true}));
 } finally { if(browser)await browser.close();await new Promise(resolve=>server.close(resolve)); }

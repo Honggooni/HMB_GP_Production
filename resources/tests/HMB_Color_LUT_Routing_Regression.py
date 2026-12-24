@@ -459,6 +459,8 @@ def exercise_deletion_orders(lut_module):
         # replaces _publish/_queue_source below. Mirror the constructor's
         # worker fences so real switch/status callbacks can invalidate a
         # prepared upload without creating any worker or network request.
+        lut._upload_picker_open = False
+        lut._upload_picker_generation = 0
         lut._web_upload_wake = threading.Event()
         lut._web_upload_epoch = 0
         lut._web_upload_context = {}
