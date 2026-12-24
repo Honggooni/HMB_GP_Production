@@ -2331,7 +2331,7 @@ function hmbMountCutEditor(root, options) {
 .hmb-color-lut .ct-title .cl-status a{flex:none}
 .hmb-color-lut .ct-title small{color:var(--cl-muted);font-size:11px}
 .hmb-color-lut .ct-info{flex:1;text-align:right;min-width:0;white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
-.hmb-color-lut .ct-rail{position:relative;display:flex;gap:6px;min-height:110px;overflow-x:auto;overflow-y:hidden;overscroll-behavior-x:contain;overflow-anchor:none;scrollbar-width:thin;scrollbar-color:#6a7890 var(--cl-line);padding-bottom:2px}
+.hmb-color-lut .ct-rail{position:relative;display:flex;min-height:110px;overflow-x:auto;overflow-y:hidden;overscroll-behavior-x:contain;overflow-anchor:none;scrollbar-width:thin;scrollbar-color:#6a7890 var(--cl-line);padding-bottom:2px}
 .hmb-color-lut .ct-item{position:relative;flex:none;min-width:0;box-sizing:border-box;border:1px solid var(--cl-line);background:var(--cl-bg);border-radius:7px;overflow:hidden;container:ct-card / inline-size}
 .hmb-color-lut .ct-item.ct-selected{border-color:var(--ct-color);box-shadow:inset 0 0 0 1px var(--ct-color);background:color-mix(in srgb,var(--ct-color) 12%,var(--cl-bg))}
 .hmb-color-lut .ct-rail button.ct-clip{display:block;width:100%;padding:0;cursor:grab;background:transparent;border:0;border-radius:0;color:inherit;text-align:left;touch-action:none;user-select:none}
@@ -2350,8 +2350,7 @@ function hmbMountCutEditor(root, options) {
 .hmb-color-lut [data-cut-transport][data-trim] :is([data-cut-prev],[data-cut-next]){color:#6aebcd;border-color:#6aebcd}
 .hmb-color-lut .ct-rail button.ct-in{left:0;border-radius:0 5px 5px 0}
 .hmb-color-lut .ct-rail button.ct-out{right:0;border-radius:5px 0 0 5px}
-.hmb-color-lut .ct-marker,.hmb-color-lut .ct-guide{position:absolute;top:30px;height:49px;background:white;width:2px;box-shadow:0 0 2px #0008;pointer-events:none}
-.hmb-color-lut .ct-guide{background:#6aebcd;width:3px}
+.hmb-color-lut .ct-marker{position:absolute;top:30px;height:49px;background:white;width:2px;box-shadow:0 0 2px #0008;pointer-events:none}
 .hmb-color-lut [data-cut-timeline] canvas.ct-wave{height:25px;width:100%}
 .hmb-color-lut .ct-rail.ct-target,.hmb-color-lut .ct-item.ct-target{outline:2px dashed #f69bc6;outline-offset:-3px}
 .hmb-color-lut .ct-rail .ct-drop{background:#10292e;border:1px dashed #458f87;color:#8cebd7}
@@ -2386,7 +2385,7 @@ function hmbMountCutEditor(root, options) {
   .hmb-color-lut .ct-rail{min-height:calc(90px + 13*var(--ct-space))}
   .hmb-color-lut .ct-caption{height:var(--ct-caption)}
   .hmb-color-lut .ct-film{height:var(--ct-film)}
-  .hmb-color-lut .ct-rail button.ct-edge,.hmb-color-lut .ct-marker,.hmb-color-lut .ct-guide{top:var(--ct-caption);height:var(--ct-film)}
+  .hmb-color-lut .ct-rail button.ct-edge,.hmb-color-lut .ct-marker{top:var(--ct-caption);height:var(--ct-film)}
   .hmb-color-lut [data-cut-timeline] canvas.ct-wave{height:calc(20px + 3*var(--ct-space))}
 }
 @container cl-frame (min-width:760px) and (max-height:745px){
@@ -2428,7 +2427,8 @@ function hmbMountCutEditor(root, options) {
   const display = text => { info.textContent = text; info.title = text; };
   const thumb = (width=192) => { const image = node("canvas"); image.width = width; image.height = width*9/16; return image; };
   const length = clip => clip.e - clip.b + 1;
-  const stepWidth = 1.25;
+  const stepWidth = 1.25, railGap = 6;
+  rail.style.columnGap=railGap+"px";
   let sources = new Map(), clips = [], history = [], index = 0, frame = 1, picked = "", audition = false;
   let scope = "", galleryKey = "", editKey = "", locked = true, removeBusy = true, disposed = false, interaction = null;
   let trimSide = "", trimOrigin = 0, review = null;
@@ -2454,7 +2454,7 @@ function hmbMountCutEditor(root, options) {
   // host echo of a local edit must not reset playback or erase the undo stack.
   const normalizedClips = rows => rows.map(c=>({id:c.id,b:c.b,e:c.e,mute:c.mute===true,g:hmbColorLUTSettings(c.g)}));
   const getTimeline = () => normalizedClips(clips);
-  const snapshot = () => ({clips:getTimeline(),index,frame});
+  const snapshot = () => ({clips:getTimeline(),index,frame,origin:railOrigin()});
   const redoStack=[];
   const remember = (old = snapshot()) => {
     redoStack.length=0;
@@ -3011,7 +3011,7 @@ function hmbMountCutEditor(root, options) {
     const c=current();
     display(`${label(source(c))} · F${c.b} – F${c.e} · ${length(c)}f`);
   }
-  function commit(text) {
+  function commit(text,origin) {
     setTrimSide("");
     stop();audition=false;editTime=-Infinity;
     const restoreFocus=rail.contains(doc.activeElement);
@@ -3019,7 +3019,7 @@ function hmbMountCutEditor(root, options) {
     if (current()) {frame=clamp(frame,current().b,current().e); picked=current().id;}
     else frame=1;
     editKey=JSON.stringify(getTimeline());
-    renderRail();decorate(true);grade();previewFrame();
+    renderRail(origin);decorate(origin===undefined);grade();previewFrame();
     if (restoreFocus)rail.querySelector(".ct-selected .ct-clip,.ct-drop")?.focus({preventScroll:true});
     display(text);options.change(getTimeline());
   }
@@ -3049,7 +3049,7 @@ function hmbMountCutEditor(root, options) {
     (redo?history:redoStack).push(snapshot());
     const old=stack.pop();
     clips=old.clips;index=old.index;frame=old.frame;
-    commit(redo?"편집 다시 실행":"직전 편집 취소");
+    commit(redo?"편집 다시 실행":"직전 편집 취소",old.origin);
   }
   function pointer(el,onStart){
     el.onpointerdown=e=>{
@@ -3169,7 +3169,26 @@ function hmbMountCutEditor(root, options) {
     }
     gallery.scrollLeft=prior;scrollState();
   }
-  function sizeClip(slot,c){slot.style.width=`${66+Math.min(32000,stepWidth*length(c))}px`;}
+  const clipWidth=c=>66+Math.min(32000,stepWidth*length(c));
+  function sizeClip(slot,c){slot.style.width=clipWidth(c)+"px";}
+  // The viewport offset belongs to undo history, never to the saved edit.
+  function railOrigin(){
+    return (parseFloat(rail.firstElementChild?.style.marginLeft)||0)-rail.scrollLeft;
+  }
+  function positionRail(origin){
+    if(!clips.length)return;
+    // Keep fractional frames in CSS. Scroll negative offsets into view so the
+    // first cut can always be reached, even when the whole edit fits on screen.
+    const scroll=Math.max(0,Math.ceil(-origin));
+    rail.firstElementChild.style.marginLeft=(origin+scroll)+"px";
+    let tail="";
+    if(scroll){
+      const width=clips.reduce((sum,c)=>sum+clipWidth(c),railGap*(clips.length-1));
+      tail="max(0px, calc(100% - "+(width+origin)+"px))";
+    }
+    rail.lastElementChild.style.marginRight=tail;
+    rail.scrollLeft=scroll;
+  }
   function trim(c,left,n) {
     if(left)c.b=clamp(n,1,c.e);
     else c.e=clamp(n,c.b,source(c).frames);
@@ -3208,8 +3227,10 @@ function hmbMountCutEditor(root, options) {
     timeUI();
     display(`${left?"시작":"끝"} F${frame} · ← → 1f · Shift 5f · Space 구간 반복`);
   }
-  function updateTrim(slot,c,dragging=false) {
+  function updateTrim(slot,c,origin,width,dragging=false) {
     sizeClip(slot,c);
+    // In moves this cut's start and the preceding cuts. Out moves the suffix.
+    positionRail(origin+(trimSide==="b"?width-clipWidth(c):0));
     slot.querySelector(".ct-caption small").textContent=`${length(c)}f`;
     summary();
     if (dragging) timeUI();
@@ -3239,12 +3260,13 @@ function hmbMountCutEditor(root, options) {
     const n=clamp(limit??old+delta,left?1:c.b,left?c.e:source(c).frames);
     if(n===old)return;
     stop();normalView();remember();
+    const origin=railOrigin(),width=clipWidth(c);
     trim(c,left,n);
     const slot=rail.children[index];
     const focused=doc.activeElement;
-    updateTrim(slot,c);
+    updateTrim(slot,c,origin,width);
     if((focused===prev || focused===next)&&focused.disabled)slot.querySelector(left?".ct-in":".ct-out").focus({preventScroll:true});
-    if(!left)reveal(rail,slot.querySelector(".ct-out"));
+    reveal(rail,slot.querySelector(left?".ct-in":".ct-out"));
     saveTrim(slot,c);
   }
   const clipTitle=(i,c)=>`${i+1}번째 컷 · ${title(source(c))} · F${c.b} – F${c.e}`;
@@ -3263,13 +3285,10 @@ function hmbMountCutEditor(root, options) {
       nudgeTrim((e.key==="ArrowRight"?1:-1)*(e.shiftKey?5:1),e.key==="Home"?1:e.key==="End"?s.frames:null);
     };
     pointer(h,(e,scale)=>{
-      e.preventDefault();const before=snapshot(),start=left?c.b:c.e, guide=node("i","ct-guide");
+      e.preventDefault();const before=snapshot(),start=left?c.b:c.e,width=clipWidth(c);
       const previous={picked,audition,auditionFrame};
-      selectEdge(i,left);h.focus({preventScroll:true});h.setPointerCapture(e.pointerId);rail.append(guide);
-      const rect=rail.getBoundingClientRect();
-      const origin=(e.clientX-rect.left)/scale+rail.scrollLeft;
+      selectEdge(i,left);h.focus({preventScroll:true});h.setPointerCapture(e.pointerId);
       let lastX=e.clientX, pos=start, dragged=false, pending=0;
-      guide.hidden=true;
       const paintEdge=()=>{
         pending=0;
         wave(slot.querySelector(".ct-wave"),c);
@@ -3287,12 +3306,8 @@ function hmbMountCutEditor(root, options) {
         lastX=p.clientX;
         trim(c,left,Math.round(pos));
         if(old===frame)return;
-        updateTrim(slot,c,true);
+        updateTrim(slot,c,before.origin,width,true);
         if(!pending)pending=win.requestAnimationFrame(paintEdge);
-        // The rippled start stays on the previous cut. Track its source delta
-        // with the guide while the following cuts move with the new duration.
-        guide.style.left=`${clamp(origin+(frame-start)*stepWidth,rail.scrollLeft,rail.scrollLeft+rail.clientWidth-3)}px`;
-        guide.hidden=!left || frame===start;
       };
       return {adjust,finish(cancel,p){
         if(!cancel)adjust(p);
@@ -3300,18 +3315,17 @@ function hmbMountCutEditor(root, options) {
           win.cancelAnimationFrame(pending);
           if(!cancel)paintEdge();
         }
-        guide.remove();
         if(cancel) {
           setTrimSide("");
           clips=before.clips;index=before.index;frame=before.frame;
           ({picked,audition,auditionFrame}=previous);
-          renderRail();decorate();grade();previewFrame();display("구간 조절 취소");return;
+          renderRail(before.origin);decorate();grade();previewFrame();display("구간 조절 취소");return;
         }
         if(frame!==start){remember(before);saveTrim(slot,c);}
       }};
     });
   }
-  function renderRail() {
+  function renderRail(origin=railOrigin()) {
     // Usage follows the full edit, independently of the preview selection.
     const used=new Set(clips.map(c=>c.id));
     for(const card of gallery.querySelectorAll(".ct-source")){
@@ -3320,7 +3334,7 @@ function hmbMountCutEditor(root, options) {
       card.setAttribute("aria-label",active ? card.title+" · 타임라인 사용 중" : card.title);
     }
     syncRemovalButtons();
-    const prior=rail.scrollLeft; rail.replaceChildren();
+    rail.replaceChildren();
     if(!clips.length) {
       const available=sources.has(picked) && !sources.get(picked).timeline_only;
       const drop=available ? button("ct-drop","","선택한 영상 추가",()=>add(picked,-1)) : node("div","ct-drop");
@@ -3348,7 +3362,7 @@ function hmbMountCutEditor(root, options) {
       slot.append(clip,del);rail.append(slot);
       edge(slot,i,true);edge(slot,i,false);
     });
-    rail.scrollLeft=prior;summary();
+    positionRail(origin);summary();
     void prepareWaves();
   }
 
@@ -3572,7 +3586,7 @@ function hmbMountCutEditor(root, options) {
     }
     if (adopt||lockChanged){
       if(locked)stop();
-      renderRail();decorate();previewFrame();
+      renderRail(sameEdit?undefined:0);decorate();previewFrame();
     }else if(appendFrom||removeBusyChanged) syncRemovalButtons();
     // The host synchronizes its controls immediately after this method.
     restoreSelectedGrade(state);
