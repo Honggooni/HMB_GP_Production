@@ -220,6 +220,43 @@ assert.deepEqual(status.ranges, [
   { start: -12000, end: -11000 },
 ]);
 
+// Image Range editing combines shared frames on one row. Raw imports, other
+// rows, adjacent spans and the generic video context normalizer remain literal.
+{
+  const ranges = (...pairs) => pairs.map(([start, end]) => ({ start, end }));
+  const authored = ranges([14,59], [193,230], [259,349], [329,376]);
+  const combined = ranges([14,59], [193,230], [259,376]);
+  const saved = { ...activeIntent(), start_frame:1, end_frame:384, ranges:authored, selected_index:3 };
+  const state = baseState(baseImage({frame_range_intent:structuredClone(saved)}));
+  const row = state.images[0];
+  const restored = prompt.frameRangeUiStatus(state, row);
+  assert.deepEqual(restored.ranges, combined);
+  assert.equal(restored.intent.selected_index, 2);
+  assert.deepEqual(row.frame_range_intent, saved, "Opening an old edit cannot rewrite its raw draft");
+  assert.deepEqual(prompt.storeCurrentFrameRanges(row, authored, 3), combined);
+  assert.equal(row.frame_range_intent.selected_index, 2);
+  const reopened = prompt.normalizeState(JSON.parse(JSON.stringify(state))).images[0];
+  assert.deepEqual(reopened.frame_range_intent, { ...saved, ranges:combined, selected_index:2 });
+  assert.deepEqual(prompt.storeCurrentFrameRanges(row, ranges(
+    [301,384], [31,49], [1,10], [11,20], [41,52], [19,34], [12,14], [11,20],
+  ), 6), ranges([301,384], [11,52], [1,10]));
+  assert.equal(row.frame_range_intent.selected_index, 1);
+  assert.deepEqual(prompt.storeCurrentFrameRanges(row, ranges([50,59], [59,80], [81,90]), 2),
+    ranges([50,80], [81,90]));
+  assert.equal(row.frame_range_intent.selected_index, 1);
+  const touched = prompt.hmbApplyFrameRangeKeyboard(
+    ranges([-15,-1], [0,24]), 1, "ArrowLeft", {ctrlKey:true}, -20, 40,
+  );
+  assert.deepEqual(touched.ranges, ranges([-15,24]));
+  assert.equal(touched.selectedIndex, 0);
+  const edited = prompt.hmbApplyFrameRangeKeyboard(
+    touched.ranges, touched.selectedIndex, "ArrowLeft", {shiftKey:true}, -20, 40,
+  );
+  assert.deepEqual(edited.ranges, ranges([-15,14]));
+  assert.deepEqual(authored, ranges([14,59], [193,230], [259,349], [329,376]));
+  assert.deepEqual(noVideoImage.frame_range_intent.ranges, status.ranges);
+}
+
 const beforeOff = structuredClone(noVideoImage.frame_range_intent);
 assert.equal(prompt.setFrameRangeEnabled(noVideoImage, false), false);
 assert.deepEqual(noVideoImage.frame_range_intent, { ...beforeOff, enabled: false });

@@ -2454,7 +2454,7 @@ function hmbMountCutEditor(root, options) {
   // host echo of a local edit must not reset playback or erase the undo stack.
   const normalizedClips = rows => rows.map(c=>({id:c.id,b:c.b,e:c.e,mute:c.mute===true,g:hmbColorLUTSettings(c.g)}));
   const getTimeline = () => normalizedClips(clips);
-  const snapshot = () => ({clips:getTimeline(),index,frame,origin:railOrigin()});
+  const snapshot = () => ({clips:getTimeline(),index,frame,scrollLeft:rail.scrollLeft});
   const redoStack=[];
   const remember = (old = snapshot()) => {
     redoStack.length=0;
@@ -3011,7 +3011,7 @@ function hmbMountCutEditor(root, options) {
     const c=current();
     display(`${label(source(c))} · F${c.b} – F${c.e} · ${length(c)}f`);
   }
-  function commit(text,origin) {
+  function commit(text,scrollLeft) {
     setTrimSide("");
     stop();audition=false;editTime=-Infinity;
     const restoreFocus=rail.contains(doc.activeElement);
@@ -3019,7 +3019,7 @@ function hmbMountCutEditor(root, options) {
     if (current()) {frame=clamp(frame,current().b,current().e); picked=current().id;}
     else frame=1;
     editKey=JSON.stringify(getTimeline());
-    renderRail(origin);decorate(origin===undefined);grade();previewFrame();
+    renderRail(scrollLeft);decorate(scrollLeft===undefined);grade();previewFrame();
     if (restoreFocus)rail.querySelector(".ct-selected .ct-clip,.ct-drop")?.focus({preventScroll:true});
     display(text);options.change(getTimeline());
   }
@@ -3049,7 +3049,7 @@ function hmbMountCutEditor(root, options) {
     (redo?history:redoStack).push(snapshot());
     const old=stack.pop();
     clips=old.clips;index=old.index;frame=old.frame;
-    commit(redo?"편집 다시 실행":"직전 편집 취소",old.origin);
+    commit(redo?"편집 다시 실행":"직전 편집 취소",old.scrollLeft);
   }
   function pointer(el,onStart){
     el.onpointerdown=e=>{
@@ -3171,23 +3171,17 @@ function hmbMountCutEditor(root, options) {
   }
   const clipWidth=c=>66+Math.min(32000,stepWidth*length(c));
   function sizeClip(slot,c){slot.style.width=clipWidth(c)+"px";}
-  // The viewport offset belongs to undo history, never to the saved edit.
-  function railOrigin(){
-    return (parseFloat(rail.firstElementChild?.style.marginLeft)||0)-rail.scrollLeft;
-  }
-  function positionRail(origin){
+  // Both trim handles change the source range. Only later cuts move in the edit.
+  // Preserve an existing scroll position at the right end without offsetting frame 1.
+  function restoreRailScroll(scrollLeft){
     if(!clips.length)return;
-    // Keep fractional frames in CSS. Scroll negative offsets into view so the
-    // first cut can always be reached, even when the whole edit fits on screen.
-    const scroll=Math.max(0,Math.ceil(-origin));
-    rail.firstElementChild.style.marginLeft=(origin+scroll)+"px";
     let tail="";
-    if(scroll){
+    if(scrollLeft>0){
       const width=clips.reduce((sum,c)=>sum+clipWidth(c),railGap*(clips.length-1));
-      tail="max(0px, calc(100% - "+(width+origin)+"px))";
+      tail="max(0px, calc(100% - "+(width-scrollLeft)+"px))";
     }
     rail.lastElementChild.style.marginRight=tail;
-    rail.scrollLeft=scroll;
+    rail.scrollLeft=scrollLeft;
   }
   function trim(c,left,n) {
     if(left)c.b=clamp(n,1,c.e);
@@ -3227,10 +3221,9 @@ function hmbMountCutEditor(root, options) {
     timeUI();
     display(`${left?"시작":"끝"} F${frame} · ← → 1f · Shift 5f · Space 구간 반복`);
   }
-  function updateTrim(slot,c,origin,width,dragging=false) {
+  function updateTrim(slot,c,scrollLeft,dragging=false) {
     sizeClip(slot,c);
-    // In moves this cut's start and the preceding cuts. Out moves the suffix.
-    positionRail(origin+(trimSide==="b"?width-clipWidth(c):0));
+    restoreRailScroll(scrollLeft);
     slot.querySelector(".ct-caption small").textContent=`${length(c)}f`;
     summary();
     if (dragging) timeUI();
@@ -3260,11 +3253,11 @@ function hmbMountCutEditor(root, options) {
     const n=clamp(limit??old+delta,left?1:c.b,left?c.e:source(c).frames);
     if(n===old)return;
     stop();normalView();remember();
-    const origin=railOrigin(),width=clipWidth(c);
+    const scrollLeft=rail.scrollLeft;
     trim(c,left,n);
     const slot=rail.children[index];
     const focused=doc.activeElement;
-    updateTrim(slot,c,origin,width);
+    updateTrim(slot,c,scrollLeft);
     if((focused===prev || focused===next)&&focused.disabled)slot.querySelector(left?".ct-in":".ct-out").focus({preventScroll:true});
     reveal(rail,slot.querySelector(left?".ct-in":".ct-out"));
     saveTrim(slot,c);
@@ -3285,7 +3278,7 @@ function hmbMountCutEditor(root, options) {
       nudgeTrim((e.key==="ArrowRight"?1:-1)*(e.shiftKey?5:1),e.key==="Home"?1:e.key==="End"?s.frames:null);
     };
     pointer(h,(e,scale)=>{
-      e.preventDefault();const before=snapshot(),start=left?c.b:c.e,width=clipWidth(c);
+      e.preventDefault();const before=snapshot(),start=left?c.b:c.e;
       const previous={picked,audition,auditionFrame};
       selectEdge(i,left);h.focus({preventScroll:true});h.setPointerCapture(e.pointerId);
       let lastX=e.clientX, pos=start, dragged=false, pending=0;
@@ -3306,7 +3299,7 @@ function hmbMountCutEditor(root, options) {
         lastX=p.clientX;
         trim(c,left,Math.round(pos));
         if(old===frame)return;
-        updateTrim(slot,c,before.origin,width,true);
+        updateTrim(slot,c,before.scrollLeft,true);
         if(!pending)pending=win.requestAnimationFrame(paintEdge);
       };
       return {adjust,finish(cancel,p){
@@ -3319,13 +3312,13 @@ function hmbMountCutEditor(root, options) {
           setTrimSide("");
           clips=before.clips;index=before.index;frame=before.frame;
           ({picked,audition,auditionFrame}=previous);
-          renderRail(before.origin);decorate();grade();previewFrame();display("구간 조절 취소");return;
+          renderRail(before.scrollLeft);decorate();grade();previewFrame();display("구간 조절 취소");return;
         }
         if(frame!==start){remember(before);saveTrim(slot,c);}
       }};
     });
   }
-  function renderRail(origin=railOrigin()) {
+  function renderRail(scrollLeft=rail.scrollLeft) {
     // Usage follows the full edit, independently of the preview selection.
     const used=new Set(clips.map(c=>c.id));
     for(const card of gallery.querySelectorAll(".ct-source")){
@@ -3362,7 +3355,7 @@ function hmbMountCutEditor(root, options) {
       slot.append(clip,del);rail.append(slot);
       edge(slot,i,true);edge(slot,i,false);
     });
-    positionRail(origin);summary();
+    restoreRailScroll(scrollLeft);summary();
     void prepareWaves();
   }
 

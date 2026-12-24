@@ -1899,6 +1899,33 @@ export function normalizeFrameRanges(value) {
   }).filter(Boolean);
 }
 
+// Only the Prompt image track combines inclusive frame intervals. The generic
+// normalizer also reads literal drafts and video context, which must stay intact.
+function mergePromptFrameTrack(ranges, selectedIndex) {
+  if (ranges.length < 2 || ranges.some(r => r.start > r.end)) return { ranges, selectedIndex };
+  const ordered = ranges.map(({start, end}, index) => ({
+    start, end, index, selected: index === selectedIndex,
+  })).sort((a, b) => a.start - b.start);
+  const groups = [];
+  for (const next of ordered) {
+    const last = groups[groups.length - 1];
+    if (!last || next.start > last.end) {
+      groups.push(next);
+      continue;
+    }
+    last.end = Math.max(last.end, next.end);
+    last.index = Math.min(last.index, next.index);
+    last.selected ||= next.selected;
+  }
+  if (groups.length === ranges.length) return { ranges, selectedIndex };
+  // Keep independent ranges in authored order, even on a backwards drag.
+  groups.sort((a, b) => a.index - b.index);
+  return {
+    ranges: groups.map(({start, end}) => ({start, end})),
+    selectedIndex: groups.findIndex(group => group.selected),
+  };
+}
+
 function normalizeFrameDomainEndpoint(value) {
   if (
     value === null
@@ -2164,7 +2191,7 @@ export function frameRangeUiStatus(state, item) {
     ? `Manual START ${manualStart} is after END ${manualEnd}.`
     : "";
   const canEnable = true;
-  const ranges = normalizeFrameRanges(intent.ranges);
+  let ranges = intent.ranges;
   let status = intent.enabled
     ? (korean ? "범위 선택 (선택 사항)" : "SELECT RANGE · OPTIONAL")
     : (korean ? "전체 샷 · 범위 끔" : "FULL SHOT · RANGE OFF");
@@ -2175,6 +2202,14 @@ export function frameRangeUiStatus(state, item) {
   }
   else if (intent.enabled && ranges.length) {
     const outside = ranges.some((range) => range.start < metadata.start_frame || range.end > metadata.end_frame || range.start > range.end);
+    if (!outside) {
+      // Project older overlapping saves as editable bars without changing the
+      // source draft on read. The next track edit writes the merged selection.
+      const merged = mergePromptFrameTrack(ranges, intent.selected_index);
+      ranges = merged.ranges;
+      intent.ranges = ranges;
+      intent.selected_index = merged.selectedIndex;
+    }
     status = outside
       ? (korean ? "선택 범위 무시됨" : "OPTIONAL RANGE IGNORED")
       : (korean ? `${ranges.length}개 범위` : `${ranges.length} RANGE${ranges.length === 1 ? "" : "S"}`);
@@ -4613,16 +4648,14 @@ function renderFrameRangeRow(item, index, state) {
 export function storeCurrentFrameRanges(item, ranges, selectedIndex = -1) {
   if (!item || typeof item !== "object") return [];
   normalizeImageBindingFields(item, MAX_VIDEOS);
-  const normalizedRanges = normalizeFrameRanges(ranges);
-  const current = normalizeFrameRangeIntent(item.frame_range_intent, item);
-  item.frame_range_intent = normalizeFrameRangeIntent({
-    ...current,
-    ranges: normalizedRanges,
-    selected_index: normalizedRanges.length && Number(selectedIndex) >= 0
-      ? Math.min(normalizedRanges.length - 1, Math.floor(Number(selectedIndex)))
-      : -1,
+  const intent = normalizeFrameRangeIntent({
+    ...item.frame_range_intent,
+    ranges,
+    selected_index: selectedIndex,
   });
-  return normalizedRanges;
+  const merged = mergePromptFrameTrack(intent.ranges, intent.selected_index);
+  item.frame_range_intent = { ...intent, ranges: merged.ranges, selected_index: merged.selectedIndex };
+  return merged.ranges;
 }
 
 export function storeCurrentFrameDomain(item, startFrame, endFrame) {
@@ -6029,7 +6062,7 @@ export function hmbApplyFrameRangeKeyboard(
     }
   }
   const changed = JSON.stringify(next) !== JSON.stringify(current);
-  return { handled: true, changed, ranges: next, selectedIndex: selected };
+  return { handled: true, changed, ...mergePromptFrameTrack(next, selected) };
 }
 
 function hmbInstallFrameRangeInteractions(container, state, props, listeners) {
@@ -6155,7 +6188,10 @@ function hmbInstallFrameRangeInteractions(container, state, props, listeners) {
       moveEvent.preventDefault();
       movedPixels = Math.max(movedPixels, Math.abs(Number(moveEvent.clientX || 0) - anchorClientX));
       const frame = frameFromPointer(moveEvent, track, minimum, maximum, trackRect);
+      // Recompute from pointer-down each time so crossing a range and moving
+      // away before release does not permanently consume that range.
       previewRanges = originalRanges.map((range) => ({ ...range }));
+      previewSelected = rangeIndex;
       if (mode === "create") {
         previewRanges.push({ start: Math.min(anchorFrame, frame), end: Math.max(anchorFrame, frame) });
         previewSelected = previewRanges.length - 1;
@@ -6172,13 +6208,21 @@ function hmbInstallFrameRangeInteractions(container, state, props, listeners) {
           previewRanges[rangeIndex].end = Math.min(maximum, Math.max(original.start, frame));
         }
       }
+      const merged = mergePromptFrameTrack(previewRanges, previewSelected);
+      if (merged.ranges.length > MAX_FRAME_RANGES_PER_BINDING) {
+        previewRanges = originalRanges;
+        previewSelected = status.intent.selected_index;
+      } else {
+        previewRanges = merged.ranges;
+        previewSelected = merged.selectedIndex;
+      }
       hmbScheduleFrameTrackPreview(
         container,
         track,
         previewRanges,
         metadata,
         previewSelected,
-        `${previewRanges[previewSelected]?.start || anchorFrame}–${previewRanges[previewSelected]?.end || frame}`,
+        `${previewRanges[previewSelected]?.start ?? anchorFrame}–${previewRanges[previewSelected]?.end ?? frame}`,
       );
     };
 
@@ -6220,12 +6264,11 @@ function hmbInstallFrameRangeInteractions(container, state, props, listeners) {
         commitFrameState(row, item);
         return;
       }
-      const normalized = normalizeFrameRanges(previewRanges);
-      const targetRange = previewRanges[Math.max(0, previewSelected)];
-      const selected = targetRange
-        ? normalized.findIndex((range) => range.start <= targetRange.start && range.end >= targetRange.end)
-        : -1;
-      storeCurrentFrameRanges(item, normalized, Math.max(0, selected));
+      if (previewRanges === originalRanges) {
+        updateFrameTrackPreview(track, originalRanges, metadata, previewSelected, status.status);
+        return;
+      }
+      storeCurrentFrameRanges(item, previewRanges, previewSelected);
       commitFrameState(row, item);
     };
 

@@ -366,18 +366,24 @@ try {
     return [left,right];
   }));
   const pixelsPerFrame = 1.25 * .72;
+  const railLeft = (await el(".ct-rail").boundingBox()).x;
   function assertRipple(before,after,index,side,frames) {
     assert.equal(after.length,before.length);
-    // Each join moves as a pair, maintaining the original gap. The other half stays put.
+    assert.ok(Math.abs(after[0][0]-railLeft)<.15,"The first cut must stay flush with the timeline");
+    // A later source in-point shortens the cut. Only its right edge and later cuts move.
+    const change = (side==="b" ? -frames : frames)*pixelsPerFrame;
     before.forEach((edges,i)=>edges.forEach((x,k)=>{
-      const moving = side==="b" ? i<index || (i===index && k===0) : i>index || (i===index && k===1);
-      const expected = x + (moving ? frames*pixelsPerFrame : 0);
+      const moving = i>index || (i===index && k===1);
+      const expected = x + (moving ? change : 0);
       assert.ok(Math.abs(after[i][k]-expected)<.15,
         JSON.stringify({side,frames,clip:i+1,edge:k?"right":"left",expected,actual:after[i][k]}));
     }));
   }
   await showCuts(five);
-  async function trim(side,direction,cancel=false) {
+  const originalBoxes = await boxes();
+  async function trim(side,direction,{cancel=false,keep=false}={}) {
+    const prior = await timeline();
+    const total = prior.reduce((sum,c)=>sum+c.e-c.b+1,0);
     const handle = el(side==="b"?".ct-in":".ct-out").nth(2);
     const box = await handle.boundingBox();
     const x = Math.round(box.x+box.width/2), y = Math.round(box.y+box.height/2);
@@ -389,29 +395,39 @@ try {
     for(const distance of [4,8,5]) { // Reverse while holding the same edge.
       const dx = direction*distance;
       await page.mouse.move(x+dx,y,{steps:3});
-      frames = (await edgeFrame())-five[2][side];
-      assert.ok(Math.abs(frames*pixelsPerFrame-dx)<.55,"The edge must track the pointer at canvas zoom");
+      frames = (await edgeFrame())-prior[2][side];
+      assert.ok(Math.abs(frames*pixelsPerFrame-dx)<.55,"The source frame must track the pointer at canvas zoom");
+      const displayed = (await el(".ct-total").textContent()).match(/(\d+)f/);
+      assert.equal(Number(displayed[1]),total+(side==="b" ? -frames : frames));
       assertRipple(before,await boxes(),2,side,frames);
     }
     if(cancel)await page.keyboard.press("Escape");
     await page.mouse.up();
     if(!cancel){
-      const edited = structuredClone(five);
+      const edited = structuredClone(prior);
       edited[2][side]+=frames;
       assert.deepEqual(await timeline(),edited);
       assertRipple(before,await boxes(),2,side,frames);
+      if(keep)return;
       await handle.focus();
       await undo();
     }
-    assert.deepEqual(await timeline(),five);
+    assert.deepEqual(await timeline(),prior);
     assert.equal(await el(".ct-total").textContent(),duration);
     assertRipple(before,await boxes(),2,side,0);
   }
   for(const side of ["b","e"]){
     await trim(side,1);
     await trim(side,-1);
-    await trim(side,1,true);
+    await trim(side,1,{cancel:true});
   }
+  // Start a second drag from a committed in-point to catch accumulating front gaps.
+  await trim("b",1,{keep:true});
+  await trim("b",1,{cancel:true});
+  await trim("b",1);
+  await undo();
+  assert.deepEqual(await timeline(),five);
+  assertRipple(originalBoxes,await boxes(),2,"b",0);
   await showCuts(initial);
   // A single gesture owns its edge across fine/coarse changes, clamps and cancellation.
   const edgeBox=await el(".ct-out").nth(1).boundingBox();
@@ -502,6 +518,7 @@ try {
   assert.ok(await back.isEnabled(),"The first clip may extend back to the first source frame");
   await back.click();
   assert.equal((await timeline())[0].b,1);
+  assertRipple(beforeNudge,await boxes(),0,"b",-1);
   assert.ok(await back.isDisabled());
   await page.keyboard.press("ArrowRight");
   assert.deepEqual(await timeline(),initial);
@@ -1160,7 +1177,7 @@ try {
   console.log(JSON.stringify({result:"PASS", library, fullGallery:7, pixelScroll:true, overlayScrub:true,
     wheelPixels:partial.offset-1, dragPixels:released.offset, previewShare:layout.previewShare, fineTrim:true, decodedEdges:true,
     reviewLoop:true, redo:true, mixedFPS:true, exclusiveSelection:true, fullSourcePlayback:true, clickRestart:true,
-    emptyPanels:3, resizeCases:sizes.length, zoom:0.72, ripple:true, bidirectionalRipple:true, undo:true, audio:true,
+    emptyPanels:3, resizeCases:sizes.length, zoom:0.72, ripple:true, fixedTimelineStart:true, undo:true, audio:true,
     duplicateClips:true, usageChecks:true, playbackBoundary:true, split:true, grade:true, lock:true, cleanup:true,
     editDuringGeneration:true, nativeLock:true, exportLock:true, activityStages:6, activityControls:true,
     refreshGallery:true, manualRemoval:["Only","Binding"], centeredRemove:true, retainedPlayhead:true, unavailableSource:true, backgroundArrival:true,

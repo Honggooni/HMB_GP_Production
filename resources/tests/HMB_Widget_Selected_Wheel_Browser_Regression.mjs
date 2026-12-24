@@ -194,12 +194,30 @@ async function verifyPromptImageViewport(page, record) {
   await track.scrollIntoViewIfNeeded();
   const box = await track.boundingBox();
   const y = box.y + box.height/2;
-  await page.mouse.move(box.x + box.width*.25,y);
-  await page.mouse.down();
-  await page.mouse.move(box.x + box.width*.55,y,{steps:4});
-  await page.mouse.up();
+  const bars = track.locator('[data-frame-range-index]');
+  const selected = track.locator('.frame-range-bar.selected');
+  const frameX = frame => box.x + box.width * (frame - 1) / 119; // Fixture spans frames 1–120.
+  const drag = async (from, to) => {
+    if (typeof from === 'number') await page.mouse.move(frameX(from), y);
+    else await selected.locator('[data-frame-range-handle="'+from+'"]').hover();
+    await page.mouse.down();
+    await page.mouse.move(frameX(to), y, {steps:4});
+    await page.mouse.up();
+  };
+  const onlySelected = async label => await bars.count() === 1 && await selected.count() === 1
+    && await selected.textContent() === label;
+  await drag(31, 66);
   record('prompt_range_single_drag_edits_with_whole_table_selected',
-    await highlighted() && await track.locator('[data-frame-range-index]').count() === 1);
+    await highlighted() && await bars.count() === 1);
+  await drag(85, 105);
+  record('prompt_range_disjoint_bars_stay_separate',
+    await bars.count() === 2 && await selected.textContent() === '85–105');
+  await drag('start', 55);
+  await page.evaluate(() => afterPaint());
+  record('prompt_range_overlap_merges_and_selects_union', await onlySelected('31–105'));
+  await drag('start', 41);
+  await drag('end', 96);
+  record('prompt_range_both_merged_handles_remain_editable', await onlySelected('41–96'));
   await page.locator('#blank').click();
   record('prompt_background_clears_table_enables_zoom',
     await name.evaluate(el => scrollHighlightIs(null) && wheel(el).length === 1));
