@@ -82,6 +82,7 @@ try {
   const last = action => page.evaluate(key => window.commands.findLast(c => c.action === key), action);
   const writes = () => page.evaluate(() => window.commands.filter(c => ["export", "export_upload", "upload_web"].includes(c.action)).length);
   const actionCount = action => page.evaluate(key => window.commands.filter(c => c.action === key).length, action);
+  const opened = new Set();
   const open = async () => {
     const prepares = await actionCount("refresh_upload_projects");
     const before = await writes();
@@ -89,6 +90,9 @@ try {
     await outputButton.click();
     assert.ok(await picker.isVisible());
     assert.equal(await actionCount("refresh_upload_projects"), prepares + 1, "Exactly one preparation per open");
+    const request = await last("refresh_upload_projects");
+    assert.ok(request.picker_open && request.picker_id && !opened.has(request.picker_id), "Each new dialog has its own identity");
+    opened.add(request.picker_id);
     assert.equal(await writes(), before, "Choosing a destination must not send a video");
     assert.equal(await page.locator("#widget [data-action=upload_web], #widget [data-project], #widget [data-group-select], #widget [data-episode]").count(), 0);
   };
@@ -99,6 +103,7 @@ try {
     assert.equal(await picker.count(), 0);
     assert.equal(await writes(), before, "Cancel must not send a video");
     assert.equal(await actionCount("dismiss_upload_picker"), stops + 1);
+    assert.equal((await last("dismiss_upload_picker")).picker_id, (await last("refresh_upload_projects")).picker_id);
   };
   const addName = async name => {
     await picker.locator(".manual input").fill(name);
@@ -115,6 +120,7 @@ try {
     assert.equal(await writes(), before + 1, "Only one command per confirmation");
     assert.equal(await actionCount("dismiss_upload_picker"), stops, "Confirmation hands preparation to the exporter");
     const sent = await last("export_upload");
+    assert.equal(sent.picker_id, (await last("refresh_upload_projects")).picker_id);
     assert.deepEqual([sent.cut_scope, sent.cut_name, sent.state.source.path], ["source", name + "__", manual.source.path]);
     return sent;
   };
@@ -385,6 +391,9 @@ try {
   await setState(withProject, 167);
   await episode.selectOption("e202");
   assert.equal((await last("select_upload_episode")).group_id, "grp-seoul");
+  for (const action of ["select_upload_group", "select_upload_project", "select_upload_episode"]) {
+    assert.equal((await last(action)).picker_id, (await last("refresh_upload_projects")).picker_id);
+  }
   const authorized = { ...withProject, manual_episode:"e202" };
   await setState(authorized, 170);
   await dismiss();
@@ -501,6 +510,21 @@ try {
   assert.match(await picker.locator("[role=status]").textContent(), /업로드 상태 확인/);
   await dismiss();
   assert.equal(await outputButton.textContent(), "업로드 상태 확인");
+  await setState({...bound,web_upload:idle}, 260);
+  await open();
+  const beforeDenied = await writes();
+  await setState({...bound,web_upload:{enabled:false,phase:"auth_required",reason:"브로커 인증을 확인하세요."}}, 261);
+  assert.match(await picker.locator("[role=status]").textContent(), /인증/);
+  assert.ok(await send.isDisabled());
+  await send.dispatchEvent("click");
+  assert.equal(await writes(),beforeDenied);
+  await dismiss();
+  await open();
+  assert.ok(await send.isDisabled(), "Reopening is allowed, but sign-in is still required");
+  await setState(bound, 262);
+  assert.ok(await send.isEnabled());
+  await dismiss();
+  assert.equal(await writes(),beforeDenied);
   assert.equal(await page.locator('[data-preview]').evaluate(el=>el===window.originalCanvas),true);
   assert.deepEqual(errors,[]);
   console.log(JSON.stringify({result:"PASS",singleUpload:true,boundPrivateCopy:true,onlyExplicitProject:true,filenamePreserved:true,

@@ -438,6 +438,67 @@ class ColorLUTUploadRegression(unittest.TestCase):
             encode.assert_not_called()
             self.assertIsNone(self.node._web_upload_probe)
 
+    def test_dismiss_from_check_notification_or_login_does_not_begin_another_read(self):
+        def close(*_):
+            if self.node._upload_picker_open:
+                self.node._command(dict(id="close-" + step, action="dismiss_upload_picker", picker_id=step))
+            return self.bridge
+
+        def notify():
+            if step == "publish" and self.node._web_upload["phase"] == "checking":
+                close()
+
+        for step in ("publish", "login"):
+            with self.subTest(step=step), mock.patch.object(self.node, "_schedule_manual_projects"), \
+                 mock.patch.object(self.node, "_publish", side_effect=notify), \
+                 mock.patch.object(target, "_upload_bridge", side_effect=close) as login, \
+                 mock.patch.object(self.bridge, "review_capabilities") as capabilities, \
+                 mock.patch.object(self.bridge, "_request_json") as get:
+                self.node._command(dict(id="open-" + step, action="refresh_upload_projects",
+                                        picker_open=True, picker_id=step))
+                self.fixture.drain()
+                self.assertFalse(self.node._upload_picker_open)
+                self.assertEqual(login.call_count, int(step == "login"))
+                capabilities.assert_not_called()
+                get.assert_not_called()
+                self.assertEqual(self.node._upload_projection()["phase"], "idle")
+
+    def test_auth_refusal_blocks_confirmation_before_encode_and_allows_reopen(self):
+        from _hmb_broker_transport import _BrokerAuthenticationError
+        state = self.node._hmb_color_lut_state
+        target._cut_update(state, target._cut_entry(state["source"], state["shot"]), primary=True)
+        refusals = (HTTPError(self.bridge.server_url, 401, "secret", None, None),
+                    HTTPError(self.bridge.server_url, 403, "secret", None, None),
+                    _BrokerAuthenticationError("secret"), target._UploadLoginRequired("로그인이 필요합니다."))
+        with mock.patch.object(self.node, "_schedule_manual_projects"), \
+             mock.patch.object(self.node, "_run_command") as encode, \
+             mock.patch.object(self.node, "_upload_request") as send:
+            for index, error in enumerate(refusals):
+                pid = str(index)
+                with self.subTest(error=type(error)), \
+                     mock.patch.object(self.bridge, "review_capabilities", side_effect=error) as check:
+                    self.node._command(dict(id="open-" + pid, action="refresh_upload_projects",
+                                            picker_id=pid, picker_open=True))
+                    self.fixture.drain()
+                    view = self.node._upload_projection()
+                    self.assertEqual(view["phase"], "auth_required")
+                    self.assertFalse(view["enabled"])
+                    self.assertNotIn("secret", view["reason"])
+                    for action in ("export_upload", "upload_web"):
+                        self.node._command(dict(id=action + pid, action=action, picker_id=pid, cut_scope="all",
+                                                cut_name="another-shot", state=copy.deepcopy(state)))
+                    self.fixture.drain()
+                    encode.assert_not_called()
+                    send.assert_not_called()
+                    check.assert_called_once()
+                    self.assertFalse(state.get("cut_render"))
+                    self.node._command(dict(id="close-" + pid, action="dismiss_upload_picker", picker_id=pid))
+            self.node._command(dict(id="reopen", action="refresh_upload_projects", picker_id="next", picker_open=True))
+            self.fixture.drain()
+            self.assertEqual(self.node._upload_projection()["phase"], "ready")
+            encode.assert_not_called()
+            send.assert_not_called()
+
     def test_bound_eligibility_can_take_twenty_seconds_without_second_request(self):
         """The observed 19.937 s response must fit one GET, with a live delayed indicator."""
         original = self.bridge._request_json

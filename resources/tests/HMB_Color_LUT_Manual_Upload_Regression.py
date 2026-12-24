@@ -55,6 +55,76 @@ class ManualLUTRegression(unittest.TestCase):
                     "projects": [{"project_id": p["id"], "project_name": p["name"]} for p in PROJECTS]}
         raise AssertionError(path)
 
+    def test_close_before_project_episode_or_cgt_worker_avoids_login(self):
+        self.node._upload_group_status = "confirmed"
+        self.node._upload_group = {"id": "ungrouped", "name": "test"}
+        with mock.patch.object(target, "_usage_bridge") as bridge, \
+             mock.patch.object(target, "_upload_bridge") as probe, \
+             mock.patch.object(target, "_lut_cgt_shots") as cgt:
+            for n in range(5):
+                for action in ("refresh_upload_projects", "refresh_upload_episodes", "refresh_cut_jobs", "dismiss_upload_picker"):
+                    self.node._command(dict(id=f"{action}-{n}", action=action, picker_id=str(n),
+                                            picker_open=action == "refresh_upload_projects"))
+            self.fixture.drain()
+            bridge.assert_not_called()
+            probe.assert_not_called()
+            cgt.assert_not_called()
+            self.assertFalse(self.node._upload_picker_open)
+
+    def test_catalog_dismiss_during_configuration_or_login_blocks_followup(self):
+        for step in ("configuration", "login"):
+            def close(*_):
+                self.node._command(dict(id="close-" + step, action="dismiss_upload_picker", picker_id=step))
+                return ORIGIN if step == "configuration" else self.bridge
+
+            with self.subTest(step=step), mock.patch.object(self.node, "_publish"), \
+                 mock.patch.object(config, "load_broker_base_url", side_effect=close if step == "configuration" else None,
+                                   return_value=ORIGIN), \
+                 mock.patch.object(target, "_usage_bridge", side_effect=close) as login, \
+                 mock.patch.object(self.bridge, "review_capabilities") as check:
+                self.node._command(dict(id="open-" + step, action="refresh_upload_projects",
+                                        picker_id=step, picker_open=True))
+                self.fixture.drain()
+                self.assertEqual(login.call_count, int(step == "login"))
+                check.assert_not_called()
+                self.assertFalse(self.node._upload_picker_open)
+
+    def test_late_picker_messages_cannot_change_reopened_dialog_or_restore_stale_edits(self):
+        state = self.node._hmb_color_lut_state
+        state["manual_episode"] = "e001"
+        self.node._command(dict(id="early-close", action="dismiss_upload_picker", picker_id="delayed"))
+        self.node._command(dict(id="late-open", action="refresh_upload_projects", picker_id="delayed", picker_open=True))
+        self.assertFalse(self.node._upload_picker_open)
+        self.assertFalse(fixture.ControlledThread.pending)
+        for pid in ("old", "current"):
+            self.node._command(dict(id="open-" + pid, action="refresh_upload_projects", picker_id=pid, picker_open=True))
+        self.fixture.drain()
+        before = copy.deepcopy(state)
+        stale = copy.deepcopy(state)
+        stale["revision"] += 100
+        stale["settings"]["enabled"] = not state["settings"]["enabled"]
+        with mock.patch.object(self.node, "_schedule_upload_probe") as probe, \
+             mock.patch.object(self.node, "_cut_read_jobs") as cgt, \
+             mock.patch.object(self.node, "_run_command") as encode, \
+             mock.patch.object(self.node, "_start_web_upload") as send:
+            for action in ("dismiss_upload_picker", "refresh_upload_projects", "refresh_upload_episodes", "refresh_cut_jobs",
+                           "select_upload_project", "select_upload_episode", "select_upload_group", "export_upload", "upload_web"):
+                command = dict(id="late-" + action, action=action, picker_id="old", picker_open=True,
+                               project_id=state["project_id"], episode="e002", state=stale)
+                self.node._apply_ui(dict(stale, __hmb_color_lut_command__=command))
+            self.assertEqual(state, before)
+            self.assertTrue(self.node._upload_picker_open)
+            self.assertEqual(self.node._upload_picker_id, "current")
+            self.node._command(dict(id="close", action="dismiss_upload_picker", picker_id="current"))
+            self.node._command(dict(id="queued", action="select_upload_episode", project_id=state["project_id"],
+                                    episode="e002", state=stale))
+            self.assertEqual(state["manual_episode"], "e001")
+            self.assertFalse(fixture.ControlledThread.pending)
+            probe.assert_not_called()
+            cgt.assert_not_called()
+            encode.assert_not_called()
+            send.assert_not_called()
+
     def choose(self, identity, **kwargs):
         self.node._command({"id": "choose-" + str(len(self.node._seen_commands)), "action": "select_upload_project",
                              "state": copy.deepcopy(self.node._hmb_color_lut_state), "project_id": identity, **kwargs})

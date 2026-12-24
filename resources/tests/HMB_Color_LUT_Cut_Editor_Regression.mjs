@@ -975,6 +975,68 @@ try {
     await forward.click();
     await ack(7);
     await checkLength(2,"out");
+
+    // A trim's delayed Python echo must not replace a newer color edit.
+    const enable=el("[data-enable]"), contrast=el("[data-adjust=contrast]");
+    await forward.click();
+    await enable.click();
+    await ack(8);
+    await checkLength(3,"out");
+    assert.ok(await enable.isChecked());
+    await forward.click();
+    await ack(9);
+    await ack(10);
+    await checkLength(4,"out");
+    assert.equal((await timeline())[3].g.enabled,true);
+
+    await back.click();
+    await contrast.press("ArrowRight");
+    const adjusted=await contrast.inputValue();
+    await ack(11);
+    await checkLength(3,"out");
+    assert.equal(await contrast.inputValue(),adjusted);
+    await slot.locator(".ct-out").click();
+    await forward.click();
+    await ack(12);
+    await ack(13);
+    await checkLength(4,"out");
+    assert.equal(await contrast.inputValue(),adjusted);
+
+    // Deliver the echo in the same turn as slider input, before its 180ms commit.
+    await forward.click();
+    const dragged=await contrast.evaluate(slider=>{
+      slider.stepUp();
+      const value=slider.value;
+      slider.dispatchEvent(new Event("input",{bubbles:true}));
+      const edit=window.pendingCuts[14];
+      window.echo({...edit,revision:edit.revision+1});
+      return value;
+    });
+    await page.waitForFunction(()=>window.pendingCuts.length===16);
+    await ack(15);
+    await checkLength(5,"out");
+    assert.equal(await contrast.inputValue(),dragged);
+    await forward.click();
+    await ack(16);
+    await checkLength(6,"out");
+    assert.equal(await contrast.inputValue(),dragged);
+
+    // Focus alone must not send gallery keys to the selected cut or the host.
+    const galleryFocus=async()=>{
+      await el(".ct-source").nth(3).focus();
+      await page.keyboard.press("Shift+Tab");
+      assert.equal(await el(".ct-source[data-source=clip2]:focus").count(),1);
+      for (const key of ["ArrowLeft","Shift+ArrowRight","Delete","Backspace","s","i","o"])
+        await page.keyboard.press(key);
+      assert.equal(await page.evaluate(()=>window.pendingCuts.length),17);
+      assert.equal(await count(),5);
+    };
+    await galleryFocus();
+    await checkLength(6,"out");
+    await slot.locator(".ct-out").press("Escape");
+    await galleryFocus();
+    await slot.locator(".ct-out").click();
+    await checkLength(6,"out");
     await page.evaluate(()=>{
       window.opts.onChange=window.echo;
       delete window.pendingCuts;
@@ -1242,7 +1304,7 @@ try {
   assert.deepEqual(clipped, [], "The status and timeline must fit every supported size");
   assert.deepEqual(errors, []);
   console.log(JSON.stringify({result:"PASS", library, fullGallery:7, pixelScroll:true, overlayScrub:true,
-    wheelPixels:partial.offset-1, dragPixels:released.offset, previewShare:layout.previewShare, fineTrim:true, delayedTrimAck:true, usedFrames:true, decodedEdges:true,
+    wheelPixels:partial.offset-1, dragPixels:released.offset, previewShare:layout.previewShare, fineTrim:true, delayedTrimAck:true, delayedGradeAck:true, galleryFocus:true, usedFrames:true, decodedEdges:true,
     reviewLoop:true, redo:true, mixedFPS:true, exclusiveSelection:true, fullSourcePlayback:true, clickRestart:true,
     emptyPanels:3, resizeCases:sizes.length, zoom:0.72, ripple:true, fixedTimelineStart:true, undo:true, audio:true,
     duplicateClips:true, usageChecks:true, playbackBoundary:true, split:true, grade:true, lock:true, cleanup:true,

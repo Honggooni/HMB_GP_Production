@@ -307,6 +307,7 @@ const uploadProbeReason = (state, inPicker = false) => {
     case "idle": return inPicker ? (ko ? "업로드 자격을 확인하는 중입니다." : "Checking upload eligibility…") : "";
     case "checking": return ko ? reason || "업로드 자격을 확인하는 중입니다." : "Checking upload eligibility…";
     case "delayed": return ko ? reason || "응답이 늦어지고 있습니다. 자동으로 다시 확인합니다." : "The broker is slow to respond. Rechecking automatically…";
+    case "auth_required": return ko ? reason || "브로커 인증을 확인한 뒤 업로드 창을 다시 여세요." : "Check broker sign-in and reopen Upload.";
     case "offline": return ko ? reason || "브로커에 연결할 수 없습니다. 자동으로 다시 확인합니다." : "Cannot reach the broker. Rechecking automatically…";
     default: return "";
   }
@@ -357,6 +358,8 @@ export function hmbRenderColorLUTWidget(input = {}) {
     <small data-text="soundNote">${t.soundNote}</small>
   </div>`;
   return `<style>
+/* Keep corners clickable even while the host animates the handle size. */
+.react-flow__node[data-hmb-color-lut-native-layout=active]:has(.hmb-color-lut) .react-flow__resize-control.handle{min-width:16px;min-height:16px}
 .hmb-color-lut :is(button:disabled,[role="button"][aria-disabled="true"],button[inert]){filter:grayscale(1)!important;cursor:not-allowed}
 .hmb-color-lut{--cl-accent:${accent};--cl-rgb:${accent.slice(1).match(/../g).map((x) => parseInt(x, 16)).join(",")};--cl-bg:#090c16;--cl-panel:#0f1726;--cl-line:#283347;--cl-muted:#a7b3c6;color:#e8eef7;font-family:"Pretendard Variable",Pretendard,Inter,"Noto Sans KR",system-ui,-apple-system,"Segoe UI",sans-serif;font-size:12px;line-height:1.45;background:var(--cl-bg);border:1px solid rgba(var(--cl-rgb),.5);border-radius:11px;overflow:auto;width:100%;height:100%;min-height:640px;container:cl-frame / size;color-scheme:dark;box-shadow:0 8px 24px #0004}
 .hmb-color-lut *{box-sizing:border-box}.hmb-color-lut [hidden]{display:none!important}.hmb-color-lut :is(button,input,select):not([data-hmb-native-identity] *,[data-hmb-native-actions] *){font:inherit}.hmb-color-lut :is(button,select,input[type=text]):not([data-hmb-native-identity] *,[data-hmb-native-actions] *){min-height:32px;border:1px solid #344057;border-radius:6px;background:#0b111d;color:#edf2fa;padding:5px 9px}.hmb-color-lut button:not([data-hmb-native-identity] *,[data-hmb-native-actions] *){cursor:pointer}.hmb-color-lut :disabled:not([data-hmb-native-identity] *,[data-hmb-native-actions] *){opacity:.5;cursor:default}.hmb-color-lut :focus-visible:not([data-hmb-native-identity] *,[data-hmb-native-actions] *){outline:2px solid var(--cl-accent);outline-offset:2px}.hmb-color-lut button:not([data-hmb-native-identity] *,[data-hmb-native-actions] *)[aria-pressed=true]{border-color:var(--cl-accent);background:rgba(var(--cl-rgb),.19)}.hmb-color-lut label{min-width:0}
@@ -461,7 +464,7 @@ export function hmbRenderColorLUTWidget(input = {}) {
 .hmb-color-lut .cl-side [data-upload-reason]:empty{display:none}
 .hmb-color-lut [data-upload-reason][data-probe=checking]{color:#93c5fd}
 .hmb-color-lut [data-upload-reason][data-probe=delayed]{color:#fcd34d}
-.hmb-color-lut [data-upload-reason][data-probe=offline]{color:#fda4af}
+.hmb-color-lut [data-upload-reason]:is([data-probe=offline],[data-probe=auth_required]){color:#fda4af}
 .hmb-color-lut .cl-output [data-export-local]{width:100%}
 .hmb-color-lut .cl-output [data-export-local]:enabled{color:#ffe4f2;background:#692f51;border-color:#d681b0;font-weight:700}
 .hmb-color-lut .cl-side .cl-file-actions button.cl-export:disabled{background:#24252b;border-color:#424550;color:#90929c;box-shadow:none}
@@ -931,6 +934,15 @@ function hmbNativeUiImplementation(container, props = {}) {
     hostPaintKey = nextKey;
     pickerDispose?.updateState(state, !!latestProps.disabled || busy);
   };
+  let lastSubmission = null;
+  const advanceRevision = (timelineEdit = false) => {
+    // Python acknowledges revision N at N+1. A grade, toggle or command
+    // following a trim must outrun that echo even if it arrives mid-debounce.
+    const key = cacheKey();
+    const awaitingAck = lastSubmission?.key === key && lastSubmission.revision === state.revision;
+    state.revision += timelineEdit || awaitingAck ? 2 : 1;
+    lastSubmission = { key, revision:state.revision };
+  };
   const publish = (shotSelection = false, timelineEdit = false) => {
     const settledInteraction = interactiveUntil > 0 || previewSettleTimer;
     cancelPreviewSettle(); interactiveUntil = 0;
@@ -938,9 +950,7 @@ function hmbNativeUiImplementation(container, props = {}) {
     if (commitTimer) { win.clearTimeout(commitTimer); commitTimer = 0; }
     if (disposed) return false;
     pendingEdit = false; if (!shotSelection) invalidateUpload();
-    // The host acknowledges a submitted edit at revision + 1. A second
-    // timeline edit must already be newer if that acknowledgement is delayed.
-    state.revision += timelineEdit ? 2 : 1;
+    advanceRevision(timelineEdit);
     settingsCache.set(cacheKey(), copy(state.settings));
     const token = ++responseRevision, current = () => !disposed && token === responseRevision;
     if (typeof latestProps.onChange !== "function") { if (shotSelection) pendingShot = null; say(TEXT.ko.transportError, textFor(state).transportError); return false; }
@@ -992,7 +1002,12 @@ function hmbNativeUiImplementation(container, props = {}) {
       pendingEdit = false;
       state.output.path = clean(q("[data-output-path]").value);
     }
-    if (!quiet) state.revision++;
+    // A command that follows a known host revision must still accept the
+    // next host lock/status. Only skip the pending echo if the host is behind.
+    if (!quiet) {
+      if (state.revision > lastHostRevision) advanceRevision();
+      else state.revision++;
+    }
     settingsCache.set(cacheKey(), copy(state.settings));
     const captured = copy(state), request = { ...hmbColorLUTCommand(action, captured), ...extra };
     const token = ++responseRevision, current = () => !disposed && token === responseRevision;
@@ -1021,7 +1036,7 @@ function hmbNativeUiImplementation(container, props = {}) {
     const close = pickerDispose;
     pickerDispose = null;
     close();
-    command("dismiss_upload_picker");
+    command("dismiss_upload_picker", {picker_id:close.pickerId});
   };
   const submitEdit = () => {
     if (q('[data-action="export"]')?.disabled) return;
@@ -1043,19 +1058,23 @@ function hmbNativeUiImplementation(container, props = {}) {
       state.sound,state.shot_catalog.generation,q("[data-cut-scope]").value,editor.getIndex()]);
     const stamp = signature();
     const restoreFocus = () => q('[data-action="export"]')?.focus?.({preventScroll:true});
-    pickerDispose=hmbOpenLutShotPicker({container,state,shots,onCancel:()=>{dismissPicker();restoreFocus();},onDestination:command,
+    // A delayed selection or close must only affect the dialog that issued it.
+    const pickerId = win.crypto?.randomUUID?.() || `lut-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const sendPicker = (action, extra) => command(action, {...extra, picker_id:pickerId});
+    pickerDispose=hmbOpenLutShotPicker({container,state,shots,onCancel:()=>{dismissPicker();restoreFocus();},onDestination:sendPicker,
       onUpload:selection=>{
         // The explicit confirmation hands the prepared context to export_upload.
         pickerDispose=null;
         restoreFocus();
         if (disposed || latestProps.disabled || signature()!==stamp || q('[data-action="export"]').disabled
             || needsUploadRecovery(state) || exportAction(state).reason) {
-          if (!disposed) command("dismiss_upload_picker");
+          if (!disposed) sendPicker("dismiss_upload_picker");
           say("편집 내용이나 대상이 변경되었습니다. 다시 확인하세요.");return;
         }
-        command("export_upload",{cut_name:selection.name,...selection.destination});
+        sendPicker("export_upload",{cut_name:selection.name,...selection.destination});
       }});
-    command("refresh_upload_projects");
+    pickerDispose.pickerId = pickerId;
+    sendPicker("refresh_upload_projects", {picker_open:true});
     pickerDispose?.loadJobs();
   };
   const switchContext = (mutate) => {
@@ -3469,6 +3488,13 @@ function hmbMountCutEditor(root, options) {
       undo(e.shiftKey);
     }
     else if(!inEditor||e.target.closest("input,select,textarea,[contenteditable=true]"))return;
+    // Tab focus on a gallery button does not activate a source. Keep
+    // timeline shortcuts and Flow deletion away from that button.
+    else if(!audition && bar.contains(e.target)){
+      if(key==="delete"||key==="backspace")e.preventDefault();
+      e.stopPropagation();
+      return;
+    }
     else if(key==="escape"&&(trimSide||review)){
       stop();clearTrim();
       rail.querySelector(".ct-selected .ct-clip")?.focus({preventScroll:true});

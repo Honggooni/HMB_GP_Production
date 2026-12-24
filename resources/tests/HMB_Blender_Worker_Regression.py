@@ -299,6 +299,47 @@ class BlenderWorkerRegression(unittest.TestCase):
     def test_motion_only_capture_writes_only_motion_artifacts(self):
         self._assert_auxiliary_only_capture("motion_guide")
 
+    def test_motion_guide_tracks_active_children_of_a_stationary_group(self):
+        with tempfile.TemporaryDirectory(prefix="hmb-blender-group-motion-") as temporary:
+            directory = Path(temporary)
+            scene = self._make_scene(directory, grouped=True)
+            # The camera and Group are fixed. Cube moves and PatternSky stays still.
+            for moving in (True, False):
+                with self.subTest(moving=moving):
+                    case = directory / ("moving" if moving else "static")
+                    case.mkdir()
+                    hidden = ["|Group|PatternFloor", "|Group|PatternPosition"]
+                    if not moving:
+                        hidden.append("|Group|Cube")
+                    _, result, process = self._run_job(
+                        case, scene, "render", capture_pass="motion_guide",
+                        start_frame=1, end_frame=3, width=240, height=160,
+                        apply_marker_shaders=True, hidden_paths=hidden,
+                        bindings=[{"full_dag_path": "|Group", "color": "Red"}],
+                        motion_guide_frames_folder=str(case / "render" / "motion"),
+                        motion_guide_sidecar_path=str(case / "render" / "motion.json"),
+                    )
+                    self.assertEqual(process.returncode, 0, process.stdout + process.stderr)
+                    report = result["motion_guide_report"]
+                    self.assertEqual(report["armature_bone_count"], 0)
+                    self.assertEqual(report["motion_detected"], moving)
+                    files = sorted(Path(result["frames_folder"]).glob("*.png"))
+                    self.assertEqual(len(files), 3)
+                    anchors = []
+                    for frame in files:
+                        with Image.open(frame) as image:
+                            luma = image.convert("L").tobytes()
+                            lit = {i for i, value in enumerate(luma) if value > 60}
+                            self.assertTrue(lit, "The guide must contain visible anchors.")
+                            anchors.append(lit)
+                    if moving:
+                        self.assertTrue(anchors[0] - anchors[-1], "The moving anchor left its first position.")
+                        self.assertTrue(anchors[-1] - anchors[0], "The moving anchor reached a new position.")
+                        self.assertTrue(set.intersection(*anchors), "The static sibling must also be tracked.")
+                    else:
+                        self.assertEqual(anchors[0], anchors[1])
+                        self.assertEqual(anchors[0], anchors[-1])
+
     def test_explicit_color_capture_overrides_enabled_auxiliary_flags(self):
         with tempfile.TemporaryDirectory(prefix="hmb-blender-color-only-") as temporary:
             directory = Path(temporary)

@@ -738,10 +738,11 @@ def _render_sequence(job, scene, frames, folder, name, stage):
     return mapping
 
 
-def _motion_points(scene, camera, objects, active):
+def _motion_points(scene, camera, objects, members):
+    depsgraph = bpy.context.evaluated_depsgraph_get()
     points = []
     segments = []
-    for root_path in sorted(set(row["full_dag_path"] for row in active.values())):
+    for root_path in sorted(members):
         root = objects.get(root_path)
         if root is None:
             continue
@@ -756,6 +757,18 @@ def _motion_points(scene, camera, objects, active):
                 end = armature.matrix_world @ bone.tail
                 local_points.extend((start, end))
                 segments.append((start, end, len(points) % 7))
+        if not local_points:
+            # A stationary group can have independently animated parts. One
+            # center per visible member also preserves opposing movements.
+            for obj in members[root_path]:
+                evaluated = obj.evaluated_get(depsgraph)
+                bounds = evaluated.bound_box
+                if not bounds or all(v == -1.0 for corner in bounds for v in corner):
+                    continue  # Blender's unavailable-bounds sentinel
+                center = sum((Vector(corner) for corner in bounds), Vector()) / len(bounds)
+                world = evaluated.matrix_world @ center
+                if all(math.isfinite(v) for v in world):
+                    local_points.append(world)
         if not local_points:
             local_points.append(root.matrix_world.translation.copy())
         points.extend(local_points)
@@ -800,9 +813,14 @@ def _render_motion(job, scene, camera, objects, active, frames, width, height):
     rendered_bones = 0
     last_point_positions = None
     motion_detected = False
+    # Keep the resolved binding and visibility scope from Mask. Sorting once
+    # gives each rigid anchor a stable position in the guide's palette.
+    members = {}
+    for path, row in sorted(active.items()):
+        members.setdefault(row["full_dag_path"], []).append(objects[path])
     for index, frame in enumerate(frames):
         _set_frame(scene, frame)
-        points, segments, bone_count = _motion_points(scene, camera, objects, active)
+        points, segments, bone_count = _motion_points(scene, camera, objects, members)
         rendered_bones = max(rendered_bones, bone_count)
         if not points and not segments:
             raise RuntimeError("Blender Motion Guide has no projected rig or object anchors in the camera frame.")

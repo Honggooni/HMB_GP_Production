@@ -194,13 +194,16 @@ try{
  assert.equal(await page.evaluate(()=>window.resizeProps['LUT A'].isVisible&&window.resizeProps['LUT B'].isVisible),true,'Both active Color LUT frames expose native resize controls without selection');checks++;
  const resizeStyles=await node('LUT A').locator('.react-flow__resize-control').evaluateAll(elements=>elements.map(element=>{
   const style=getComputedStyle(element);return {position:element.dataset.resizePosition,opacity:style.opacity,pointerEvents:style.pointerEvents,
-   cursor:style.cursor,display:style.display,visibility:style.visibility};
+   cursor:style.cursor,display:style.display,visibility:style.visibility,minWidth:style.minWidth,minHeight:style.minHeight};
  }));
  assert.equal(resizeStyles.length,8);
  const expectedCursors={'top left':'nwse-resize','top right':'nesw-resize','bottom left':'nesw-resize','bottom right':'nwse-resize',top:'ns-resize',right:'ew-resize',bottom:'ns-resize',left:'ew-resize'};
  for(const style of resizeStyles){
   assert.equal(style.opacity,'0','Unified resize chrome stays transparent at '+style.position);
   assert.equal(style.pointerEvents,'auto','Transparent resize controls remain hit-testable at '+style.position);
+  if(style.position.includes(' ')){
+   assert.ok(parseFloat(style.minWidth)>=16&&parseFloat(style.minHeight)>=16,'Keep native corners usable from the first transition frame');checks++;
+  }
   assert.equal(style.cursor,expectedCursors[style.position],'Installed native edge/corner cursor remains unchanged');
   assert.notEqual(style.display,'none');assert.equal(style.visibility,'visible');checks+=5;
  }
