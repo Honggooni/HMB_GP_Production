@@ -255,7 +255,7 @@ function hmbNativeStockSafetyImplementation(element, props) {
     if (generate.hidden !== hidden) generate.hidden = hidden;
     const disabled = hidden || Boolean(original?.disabled) || controller?.disabled === true || awaitingGallery(controller);
     if (generate.disabled !== disabled) generate.disabled = disabled;
-    const title = controller?.full ? `동시 생성은 최대 ${controller.limit}개입니다.` : controller?.billingNotice || "이미지 생성";
+    const title = controller?.generationNotice || "이미지 생성";
     if (generate.title !== title) generate.title = title;
   }
   generate.addEventListener("click", event => {
@@ -394,8 +394,8 @@ function imageBillingControls(header, current) {
     const episodes = Array.isArray(selected?.episodes) ? selected.episodes : [];
     options(project, [["", "프로젝트 선택"], ...choices], data.project_id || "");
     options(episode, [["", "에피소드 선택"], ...episodes.map(code => [code, code])], data.episode || "");
-    project.disabled = controller.billingBusy || data.project_locked === true || !choices.length;
-    episode.disabled = controller.billingBusy || !episodes.length;
+    project.disabled = controller.billingBusy || data.loading === true || data.project_locked === true || !choices.length;
+    episode.disabled = controller.billingBusy || data.loading === true || !episodes.length;
   };
 }
 
@@ -645,10 +645,12 @@ function mountImageGenerationGallery(element, props) {
   let runtimeId = "";
   const retiredRuntimes = new Set();
   const localJobs = new Map();
+  let jobStream = "", jobSequence = 0;
   let ownerNode = null;
   let lastCapacity = "";
   const win = doc.defaultView;
   let billingPending = null;
+  let billingLoadTimer = null;
   let billingFailed = "";
   let billingChecked = false;
 
@@ -656,14 +658,14 @@ function mountImageGenerationGallery(element, props) {
     get billing() { return snapshot?.billing; },
     get billingFailed() { return Boolean(billingFailed); },
     get billingBusy() {
-      return Boolean(billingPending || this.billing?.loading || staleReadOnly || currentProps?.disabled || currentProps?.locked
+      return Boolean(billingPending || (this.billing?.loading && !billingFailed) || staleReadOnly || currentProps?.disabled || currentProps?.locked
         || typeof currentProps?.onChange !== "function");
     },
     get billingNotice() {
       const data = this.billing;
       if (!data) return "";
-      if (billingPending || data.loading) return "정산 정보를 확인하고 있습니다.";
       if (billingFailed) return billingFailed;
+      if (billingPending || data.loading) return "정산 정보를 확인하고 있습니다.";
       if (data.ready === true && data.project_id && data.episode && runtimeId) return "";
       return data.message || "정산할 프로젝트와 에피소드를 선택하세요.";
     },
@@ -673,21 +675,15 @@ function mountImageGenerationGallery(element, props) {
       requestBilling("billing", {project_id, episode});
     },
     refreshBilling() { requestBilling("billing_refresh"); },
-    get limit() {
-      const limit = snapshot?.generation_limit;
-      return Number.isInteger(limit) && limit > 0 ? Math.min(limit, 5) : 0;
+    get managed() {
+      // A positive legacy limit identifies a gallery command channel only.
+      return snapshot?.generation_managed === true || Number.isInteger(snapshot?.generation_limit) && snapshot.generation_limit > 0;
     },
-    get managed() { return this.limit !== 0; },
-    get full() {
-      if (!this.managed) return false;
-      const jobs = Array.isArray(snapshot.jobs) ? snapshot.jobs : [];
-      const confirmed = Number.isInteger(snapshot.active_job_count) ? Math.max(0, snapshot.active_job_count)
-        : jobs.filter(job => job?.state === "generating" || job?.state === "queued").length;
-      const pending = [...localJobs.values()].filter(job => job.state === "generating").length;
-      return confirmed + pending >= this.limit;
+    get generationNotice() {
+      return snapshot?.recovery_invalid ? "저장된 이미지 작업 복구 정보를 확인하세요." : this.billingNotice;
     },
     get disabled() {
-      return staleReadOnly || !snapshot || Boolean(this.billingNotice) || this.managed && (this.full || currentProps?.disabled === true
+      return staleReadOnly || !snapshot || Boolean(this.generationNotice) || this.managed && (currentProps?.disabled === true
         || currentProps?.locked === true || typeof currentProps?.onChange !== "function");
     },
     start: startGeneration,
@@ -713,7 +709,7 @@ function mountImageGenerationGallery(element, props) {
       ownerNode = node;
       if (node) node[imageGenerationControl] = generation;
     }
-    const capacity = JSON.stringify([generation.limit, generation.full, generation.disabled,
+    const capacity = JSON.stringify([generation.managed, generation.disabled, generation.generationNotice,
       generation.billing, generation.billingBusy, generation.billingNotice]);
     if (capacity !== lastCapacity) {
       lastCapacity = capacity;
@@ -730,8 +726,22 @@ function mountImageGenerationGallery(element, props) {
     billingPending = null;
   }
 
+  // The engine can acknowledge a request with loading=true before the CGT
+  // read finishes. Keep a separate watchdog for a lost completion update.
+  function watchBillingLoad() {
+    win.clearTimeout(billingLoadTimer);
+    billingLoadTimer = null;
+    if (!snapshot?.billing?.loading || billingPending) return;
+    billingLoadTimer = win.setTimeout(() => {
+      if (!active || !snapshot?.billing?.loading || billingPending) return;
+      billingFailed = "정산 조회가 지연됐습니다. 새로고침하세요.";
+      syncGeneration();
+    }, imageGenerationAcknowledgementMs);
+  }
+
   function requestBilling(action, fields = {}) {
     if (!active || !generation.billing || generation.billingBusy) return;
+    win.clearTimeout(billingLoadTimer);
     const request = {action};
     const fail = () => {
       if (!active || billingPending !== request) return;
@@ -763,6 +773,30 @@ function mountImageGenerationGallery(element, props) {
     localJobs.delete(id);
   }
 
+  function reconcileSettledJobs(receipts) {
+    if (!runtimeId || !receipts) return;
+    // Jobs are inserted in click order. Walk sorted inclusive spans once,
+    // without expanding ranges or assuming every earlier request arrived.
+    let previousStream, index;
+    for (const id of localJobs.keys()) {
+      const stream = id.slice(0, 24);
+      const spans = receipts[stream];
+      if (!Array.isArray(spans)) continue;
+      if (stream !== previousStream) { previousStream = stream; index = 0; }
+      const sequence = parseInt(id.slice(24), 16);
+      while (index < spans.length) {
+        const span = spans[index];
+        if (!Array.isArray(span) || !Number.isInteger(span[0]) || !Number.isInteger(span[1])
+            || span[0] < 1 || span[1] > 0xffffffff || span[0] > span[1] || span[1] < sequence) {
+          index++;
+          continue;
+        }
+        if (span[0] <= sequence) clearLocalJob(id);
+        break;
+      }
+    }
+  }
+
   function failLocalJob(id, state, message) {
     const job = localJobs.get(id);
     if (!active || job?.state !== "generating") return;
@@ -775,7 +809,13 @@ function mountImageGenerationGallery(element, props) {
 
   function startGeneration() {
     if (!active || !generation.managed || generation.disabled) return;
-    const id = Array.from(win.crypto.getRandomValues(new Uint8Array(16)), value => value.toString(16).padStart(2, "0")).join("");
+    // Independent mounts and runtime changes get distinct streams. Consecutive
+    // IDs let the host acknowledge arbitrarily long bursts in one small span.
+    if (!jobStream || jobSequence === 0xffffffff) {
+      jobStream = Array.from(win.crypto.getRandomValues(new Uint8Array(12)), value => value.toString(16).padStart(2, "0")).join("");
+      jobSequence = 0;
+    }
+    const id = jobStream + (++jobSequence).toString(16).padStart(8, "0");
     const timer = win.setTimeout(() => failLocalJob(id, "interrupted", "생성 요청 확인이 지연됐습니다."), imageGenerationAcknowledgementMs);
     localJobs.set(id, {id, state: "generating", timer});
     paintLocalJobs();
@@ -1156,6 +1196,7 @@ function mountImageGenerationGallery(element, props) {
         billingChecked = false;
       }
       runtimeId = nextRuntime;
+      jobStream = "";
     }
     const previous = snapshot?.billing;
     const billingChanged = previous && data.billing && (previous.mode !== data.billing.mode
@@ -1164,17 +1205,24 @@ function mountImageGenerationGallery(element, props) {
     if (billingChanged) billingChecked = false;
     // An unrelated gallery update (for example a previous image finishing)
     // must not re-enable Generate against a still-unconfirmed selection.
-    if (billingChanged || data.billing?.revision !== previous?.revision
+    const loadChanged = Boolean(data.billing?.loading) !== Boolean(previous?.loading);
+    const billingUpdated = billingChanged || loadChanged || data.billing?.revision !== previous?.revision
         || nextRuntime !== snapshot?.gallery_runtime_id
-        || (billingPending?.action === "billing_refresh" && data.gallery_revision > snapshot?.gallery_revision)) {
+        || (billingPending?.action === "billing_refresh" && !data.billing?.loading
+          && data.gallery_revision > snapshot?.gallery_revision
+          && (data.billing?.mode === "auto"
+            || JSON.stringify(data.billing?.projects) !== JSON.stringify(previous?.projects)));
+    if (billingUpdated) {
       clearBillingPending();
       billingFailed = "";
     }
     currentProps = nextProps;
     lastValue = nextProps.value;
     snapshot = data;
+    if (billingUpdated) watchBillingLoad();
     for (const job of Array.isArray(data.jobs) ? data.jobs : []) clearLocalJob(job?.id);
     for (const id of Array.isArray(data.completed_job_ids) ? data.completed_job_ids : []) clearLocalJob(id);
+    reconcileSettledJobs(data.settled_job_ranges);
     selectedImageId = typeof data.selected_image_id === "string" ? data.selected_image_id : "";
     selectionExplicit = data.selection_explicit === true;
     const oldPreviewOrder = orderedImageIds;
@@ -1226,6 +1274,7 @@ function mountImageGenerationGallery(element, props) {
       active = false;
       detachGeneration();
       clearBillingPending();
+      win.clearTimeout(billingLoadTimer);
       for (const id of localJobs.keys()) clearLocalJob(id);
       drag.cleanup();
       if (viewer.open) viewer.close();

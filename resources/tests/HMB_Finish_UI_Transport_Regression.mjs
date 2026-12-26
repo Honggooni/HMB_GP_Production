@@ -38,8 +38,8 @@ try{
  await page.evaluate(async source=>{
   window.widget=await import('data:text/javascript;base64,'+btoa(unescape(encodeURIComponent(source))));window.mount=document.querySelector('#mount');
   window.sent=[];window.replies=[];window.completed=[];window.pending=[];window.hold='';
-  window.install=async()=>{
-   window.controller?.cleanup();const initial=await finishBackend({kind:'reset'});window.initial=initial.value;sent=[];replies=[];completed=[];pending=[];hold='';
+  window.install=async(kind='reset')=>{
+   window.controller?.cleanup();const initial=await finishBackend({kind});window.initial=initial.value;sent=[];replies=[];completed=[];pending=[];hold='';
    window.props={value:structuredClone(initial.value),onChange:payload=>{
     sent.push(structuredClone(payload));
     const send=async()=>{const result=await finishBackend({kind:'request',payload});completed.push({request_id:payload.ui_transport.request_id,sequence:payload.ui_transport.sequence});replies.push(result.value);controller.update({...props,value:result.value});return result;};
@@ -143,6 +143,49 @@ try{
  assert.equal((await backend({kind:'read'})).snapshots['uuid-2'].finish_look_state.beauty.brightness,1.5);
  receipt.cases.push('300 identical clocked echoes mutate nothing, and Beauty authoring persists with Korean chrome');
  await page.screenshot({path:path.join(report,'finish-clocked-selected.png')});
+ await page.evaluate(()=>install('legacy'));
+ const selector=page.locator('[data-shot-selector]');
+ assert.equal(await selector.isVisible(),true);
+ await selector.selectOption({value:'channel\x1fuuid-2'});await settle();
+ const legacyRead=await backend({kind:'read'});
+ assert.deepEqual(await page.evaluate(()=>sent.map(item=>item.ui_transport.operation)),['refresh','select']);
+ assert.equal(legacyRead.value.shot.shot_uuid,'uuid-2');
+ assert.equal(await selector.inputValue(),'channel\x1fuuid-2');
+ assert.equal(legacyRead.snapshots['uuid-2'].finish_look_state.beauty.brightness,1.2);
+ await page.locator('[data-finish-step="beauty.brightness"]').press('End');await settle();
+ const editedLegacy=await backend({kind:'read'});
+ assert.equal(editedLegacy.value.finish_look.beauty.brightness,1.5);
+ assert.equal(editedLegacy.snapshots['uuid-2'].finish_look_state.beauty.brightness,1.5);
+ assert.equal(await page.evaluate(()=>brightness()),1.5);
+ receipt.cases.push('legacy dropdown sends selection and edits only the selected UUID with the visible Beauty document');
+ await page.evaluate(()=>{hold='select';});
+ await selector.selectOption({value:'channel\x1fuuid-3'});
+ await page.waitForFunction(()=>pending.length===1);
+ await page.locator('[data-finish-step="beauty.brightness"]').press('Home');
+ await page.evaluate(()=>release());await settle();
+ const rapidLegacy=await backend({kind:'read'});
+ assert.equal(rapidLegacy.value.shot.shot_uuid,'uuid-3');
+ assert.equal(rapidLegacy.value.finish_look.beauty.brightness,.5);
+ assert.equal(rapidLegacy.snapshots['uuid-3'].finish_look_state.beauty.brightness,.5);
+ receipt.cases.push('rapid legacy rebind and edit keep the edit on the newly selected UUID');
+ await page.evaluate(()=>install('legacy'));
+ await page.evaluate(()=>{hold='select';});
+ await selector.selectOption({value:'channel\x1fuuid-2'});
+ await page.waitForFunction(()=>pending.length===1);
+ const brightnessInput=page.locator('[data-finish-step="beauty.brightness"]');
+ const rect=await brightnessInput.boundingBox();
+ await page.mouse.move(rect.x+.76*rect.width,rect.y+rect.height*.5);
+ await page.mouse.down();
+ await page.mouse.move(rect.x+.10*rect.width,rect.y+rect.height*.5,{steps:4});
+ assert.equal(await brightnessInput.inputValue(),'0');
+ await page.evaluate(()=>release());await settle();
+ assert.equal(await brightnessInput.inputValue(),'0');
+ await page.mouse.move(rect.x+.01*rect.width,rect.y+rect.height*.5,{steps:3});
+ await page.mouse.up(); await settle();
+ const dragValue=(await backend({kind:'read'})).value;
+ assert.equal(dragValue.shot.shot_uuid,'uuid-2');
+ assert.equal(dragValue.finish_look.beauty.brightness,.5);
+ receipt.cases.push('same legacy UUID acknowledgement during a real slider drag preserves its preview and commits on release');
  await reset();const retired=await page.evaluate(async()=>{mount.querySelector('[data-finish-shot="uuid-4"]').click();controller.cleanup();await new Promise(resolve=>setTimeout(resolve,150));return sent.length;});
  assert.equal(retired,0);assert.deepEqual(errors,[]);assert.equal(receipt.external_requests,0);
  receipt.cases.push('cleanup cancels deferred commands and removes all callback, timer and frame ownership');

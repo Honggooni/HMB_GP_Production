@@ -6159,7 +6159,7 @@ function hmbInstallFrameRangeInteractions(container, state, props, listeners) {
 
     event.preventDefault();
     event.stopPropagation();
-    container.__hmbFrameRangeDragCleanup?.();
+    container.__hmbPromptRangeDragCleanup?.();
     const metadata = status.metadata;
     const minimum = metadata.start_frame;
     const maximum = metadata.end_frame;
@@ -6237,8 +6237,8 @@ function hmbInstallFrameRangeInteractions(container, state, props, listeners) {
       window.removeEventListener?.("blur", cancelHandler, true);
       document.removeEventListener?.("visibilitychange", visibilityHandler);
       try { track.releasePointerCapture?.(pointerId); } catch (_error) {}
-      if (container.__hmbFrameRangeDragCleanup === cancelHandler) {
-        delete container.__hmbFrameRangeDragCleanup;
+      if (container.__hmbPromptRangeDragCleanup === cancelHandler) {
+        delete container.__hmbPromptRangeDragCleanup;
       }
       return true;
     };
@@ -6272,7 +6272,7 @@ function hmbInstallFrameRangeInteractions(container, state, props, listeners) {
       commitFrameState(row, item);
     };
 
-    container.__hmbFrameRangeDragCleanup = cancelHandler;
+    container.__hmbPromptRangeDragCleanup = cancelHandler;
     try { track.setPointerCapture?.(event.pointerId); } catch (_error) {}
     document.addEventListener("pointermove", moveHandler, true);
     document.addEventListener("pointerup", upHandler, true);
@@ -7406,6 +7406,7 @@ export function hmbApplyPromptShotFeedback(container, state) {
 
 function hmbApplyPromptDisabledFeedback(container, disabled) {
   const locked = Boolean(disabled);
+  if (locked) container.__hmbPromptRangeDragCleanup?.();
   container.querySelector?.(".hmb-dashboard")?.classList?.toggle("disabled", locked);
   for (const tab of container.querySelectorAll?.("[data-prompt-shot]") || []) {
     if (tab.disabled !== locked) tab.disabled = locked;
@@ -7674,8 +7675,12 @@ export function hmbApplyPromptShotRunState(container, channel, options = {}, pre
       const wasLocked = (previousStatus.shot_edit_locks || []).some(item => item.channel_uuid === channel && item.shot_uuid === shot);
       if (wasLocked === locked && editor.hasAttribute("data-render-locked") === locked) continue;
     }
+    // Pointer capture survives an inert control. Discard the pending range
+    // before locking the active editor, including a short lock between moves.
+    if (locked) container.__hmbPromptRangeDragCleanup?.();
     editor.toggleAttribute("data-render-locked", locked);
-    for (const el of editor.querySelectorAll(locked ? "input,select,textarea,button,[contenteditable=true]" : "[data-hmb-shot-inert]")) {
+    const controls = "input,select,textarea,button,[contenteditable=true],[data-frame-track],[data-image-drag-handle],.ruler";
+    for (const el of editor.querySelectorAll(locked ? controls : "[data-hmb-shot-inert]")) {
       if (locked && !el.inert) {
         el.setAttribute("data-hmb-shot-inert", "");
         el.inert = true;
@@ -10450,6 +10455,7 @@ function hmbNativeUiImplementation(container, props) {
     }
   };
   const retainCurrentView = () => {
+    container.__hmbPromptRangeDragCleanup?.();
     const editor = container.querySelector?.('.prompt-shot-content');
     if (!editor) return;
     const key = editor.getAttribute('data-shot-editor');
@@ -10682,7 +10688,7 @@ function hmbNativeUiImplementation(container, props) {
     const measuredHosts = hmbPromptUsesFluidLayout(container, state)
       ? hmbMeasurePromptHostHeights(container) : null;
     hmbClearActivePromptResize(container);
-    try { container.__hmbFrameRangeDragCleanup?.(); } catch (_e) {}
+    try { container.__hmbPromptRangeDragCleanup?.(); } catch (_e) {}
     const preserveActiveText = Boolean(
       container.__hmbPromptLibraryCommitPending
       || container.__hmbPromptLibraryCompositionActive
@@ -11069,7 +11075,8 @@ function hmbNativeUiImplementation(container, props) {
       const orderInteraction = event => {
         const row = event.target.closest?.(".source-row.image:not(.image-add-row)");
         const ownerShot = row?.closest(".prompt-shot-content")?.getAttribute("data-shot-editor");
-        if (!row || state.disabled || (ownerShot && ownerShot !== state.shot?.shot_uuid)) return;
+        if (!row || state.disabled || row.closest("[data-render-locked]")
+            || (ownerShot && ownerShot !== state.shot?.shot_uuid)) return;
         const projected = row.hasAttribute("data-hmb-image-selection-pending");
         const managed = managedImageOrder() || projected;
         if (managed && (!promptImageOrderOwner(state) || !row.dataset.hmbImageSelectionUid)) return;
@@ -11448,6 +11455,7 @@ function hmbNativeUiImplementation(container, props) {
             overlapMarkup = nextMarkup;
           }
         };
+        container.__hmbPromptRangeDragCleanup?.();
         dragged = false;
         event.stopPropagation();
         capture.setPointerCapture(event.pointerId);
@@ -11491,14 +11499,17 @@ function hmbNativeUiImplementation(container, props) {
           proposed[index] = nextClip;
           paint(proposed);
         };
+        const cancelDrag = () => finish();
         const finish = next => {
-          if (next.pointerId !== event.pointerId) return;
+          if (next && next.pointerId !== event.pointerId) return;
+          if (container.__hmbPromptRangeDragCleanup === cancelDrag) delete container.__hmbPromptRangeDragCleanup;
           capture.removeEventListener("pointermove", move);
           capture.removeEventListener("pointerup", finish);
           capture.removeEventListener("lostpointercapture", finish);
           capture.removeEventListener("pointercancel", finish);
+          if (!next && capture.hasPointerCapture(event.pointerId)) capture.releasePointerCapture(event.pointerId);
           preview?.remove();
-          if (next.type === "pointerup" && dragged && nextClip) {
+          if (next?.type === "pointerup" && dragged && nextClip) {
             const updated = clips.slice();
             const first = creating && !clips.length;
             const draft = first ? hmbNormalizeSoundSpeakerBindings(row.pending_range_speaker_bindings) : [];
@@ -11506,6 +11517,7 @@ function hmbNativeUiImplementation(container, props) {
             save(updated, first);
           } else if (dragged) paint(clips);
         };
+        container.__hmbPromptRangeDragCleanup = cancelDrag;
         capture.addEventListener("pointermove", move);
         capture.addEventListener("pointerup", finish);
         capture.addEventListener("pointercancel", finish);
@@ -12059,7 +12071,7 @@ function hmbNativeUiImplementation(container, props) {
       }
       container.__hmbPromptHostResizeTimer = null;
     } catch (_e) {}
-    try { container.__hmbFrameRangeDragCleanup?.(); } catch (_e) {}
+    try { container.__hmbPromptRangeDragCleanup?.(); } catch (_e) {}
     try { hmbClearScheduledFrameTrackPreview(container); } catch (_e) {}
     try { stopFluidSync && stopFluidSync(); } catch (_e) {}
     releaseListeners(listeners);

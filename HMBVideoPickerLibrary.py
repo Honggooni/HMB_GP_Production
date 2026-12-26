@@ -12137,6 +12137,19 @@ def _find_blender() -> Optional[Path]:
     return sorted(found_paths.values(), key=lambda item: str(item).casefold(), reverse=True)[0]
 
 
+def _blender_long_path(path: Path) -> bool:
+    # Win32 counts UTF-16 code units, including the trailing NUL.
+    return os.name == "nt" and len(str(path).encode("utf-16-le")) >= 260 * 2
+
+
+def _blender_scene_argument(path: Path) -> str:
+    """Open the original .blend in place so relative dependencies keep their base."""
+    value = str(path)
+    if _blender_long_path(path) and path.is_absolute() and not value.startswith(("\\\\?\\", "\\\\.\\")):
+        return "\\\\?\\UNC\\" + value[2:] if value.startswith("\\\\") else "\\\\?\\" + value
+    return value
+
+
 def _blender_display_version(blender: Path) -> str:
     matched = re.search(r"(?i)blender[ /\\]+(?:blender[ _-]*)?(\d+(?:\.\d+){0,2})", str(blender))
     return matched.group(1) if matched else "Detected"
@@ -14722,25 +14735,34 @@ def _picker_tools_reference_path(reference: Any) -> Optional[Path]:
                 return literal
         except OSError:
             pass
-    macro = re.search(r"\{[^{}]+\}", text)
-    if macro:
-        # Recover only the observed engine tmp-prefix corruption. A legitimate
-        # relative prefix remains part of the project expression, and literal
-        # absolute paths containing braces retain their filesystem meaning.
-        if absolute and macro.start() > 0:
+    if re.search(r"\{[^{}]+\}", text):
+        if absolute:
+            # A profile directory may itself contain braces. Only recover a
+            # macro immediately following the engine's known tmp directory.
             appdata = _clean(os.environ.get("APPDATA"))
-            known_tmp = Path(appdata) / "Griptape Nodes" / "tmp" if appdata else None
-            prefix = text[:macro.start()].rstrip("/\\")
-            if known_tmp is None or _scene_path_key(prefix) != _scene_path_key(known_tmp):
+            if not appdata:
                 return None
-            text = text[macro.start():]
-        text = text.replace("\\", "/")
+            known_tmp = _scene_path_key(Path(appdata) / "Griptape Nodes" / "tmp")
+            for macro in re.finditer(r"(?<=[\\/])\{[^{}]+\}", text):
+                if _scene_path_key(text[:macro.start()].rstrip("/\\")) == known_tmp:
+                    text = text[macro.start():]
+                    break
+            else:
+                return None
+        expression = text.replace("\\", "/")
         try:
             from griptape_nodes.files.file import File  # type: ignore
-            text = str(File(text).resolve())
+            text = str(File(expression).resolve())
+            if "{" in text or "}" in text:
+                # Expansion can introduce literal braces in a project folder.
+                # Never reinterpret a leftover macro or retry a relative path.
+                if not Path(text).is_absolute() or any(
+                    token in text for token in re.findall(r"\{[^{}]+\}", expression)
+                ):
+                    return None
+                literal = _norm_path(text)
+                return literal if literal.is_file() else None
         except Exception:
-            return None
-        if "{" in text or "}" in text:
             return None
     try:
         if not (Path(text).is_absolute() or re.match(r"^[A-Za-z]:[\\/]", text) or text.lower().startswith("file:")):
@@ -14920,7 +14942,15 @@ def _copy_video_to_griptape_project(
 
         # Register the exact base-write result before macro, metadata, or
         # artifact post-processing can raise.
-        actual_target = Path(saved_file.resolve()).resolve()
+        # FileDestination wraps the absolute write result in a new SDK File.
+        # In a folder named e.g. "show {A}", File.resolve() would expand the
+        # literal braces again. Accept its location only in the planned folder.
+        location = getattr(saved_file, "location", None)
+        if (isinstance(location, str) and "{" in str(planned_target.parent)
+                and Path(location).is_absolute() and Path(location).parent == planned_target.parent):
+            actual_target = Path(location).resolve()
+        else:
+            actual_target = Path(saved_file.resolve()).resolve()
         if _scene_path_key(actual_target) != _scene_path_key(planned_target):
             if (
                 destination_policy != ExistingFilePolicy.CREATE_NEW
@@ -27018,6 +27048,48 @@ class HMBVideoPickerLibrary(DataNode):
             ),
         }
 
+    def _blender_job_folders(self, output: Path, name: str) -> tuple[Path, Path]:
+        """Reserve an exclusive publication folder and, if needed, short worker scratch."""
+        if Path(name).name != name or name in {"", ".", ".."}:
+            raise ValueError("Invalid Blender private job name.")
+        private = _ensure_private_job_folder(output / ".hmb_video_picker", output)
+        publication = private / name
+        publication.mkdir()  # Never adopt or clean an existing job.
+        self._register_cleanup_dir(_assert_safe_private_path(publication))
+        # The longest generated frame also covers the atomic JSON temp suffix.
+        longest = Path("motion_guide_frames") / "blender_motion_guide_000000000000.0000000.png"
+        if not _blender_long_path(publication / longest):
+            return publication, publication
+        temp = Path(tempfile.gettempdir()).resolve(strict=True)
+        scratch = _ensure_private_job_folder(temp / ".hmb_video_picker", temp)
+        work = Path(tempfile.mkdtemp(prefix="b-", dir=scratch))
+        self._register_cleanup_dir(_assert_safe_private_path(work))
+        if _blender_long_path(work / longest):
+            raise RuntimeError("Blender needs a shorter Windows TEMP folder for private render files.")
+        return work, publication
+
+    def _blender_stage_video(
+        self, source: Path, folder: Path, context: Optional[_OperationContext],
+    ) -> Path:
+        """Keep the final atomic rename on the scene volume, even if TEMP is elsewhere."""
+        if source.parent == folder:
+            return source
+        self._assert_operation_current(context, "Blender video staging")
+        if source.parent not in self._hmb_cleanup_dirs or folder not in self._hmb_cleanup_dirs:
+            raise RuntimeError("Unowned Blender staging folder.")
+        target = _assert_safe_private_path(folder / source.name)
+        digest = hashlib.sha256()
+        with _assert_safe_private_path(source).open("rb") as reader, target.open("xb") as writer:
+            for chunk in iter(lambda: reader.read(1024 * 1024), b""):
+                if self._hmb_cancel_requested.is_set():
+                    raise _StaleOperationError("Blender video staging cancelled.")
+                digest.update(chunk)
+                writer.write(chunk)
+        if _sha256_file(target) != digest.hexdigest():
+            raise RuntimeError("Blender video changed during staging.")
+        self._assert_operation_current(context, "Blender video staging completion")
+        return target
+
     def _blender_execute_job(
         self,
         scene_path: Path,
@@ -27025,7 +27097,7 @@ class HMBVideoPickerLibrary(DataNode):
         options: Dict[str, Any],
         context: Optional[_OperationContext],
     ) -> tuple[Dict[str, Any], Dict[str, Any], Path, Path]:
-        """Run Blender behind the existing Picker command/Shot lifecycle."""
+        """Return result, worker job, scene-volume publication folder and diagnostic log."""
         self._assert_operation_current(context, f"Blender {operation} preflight")
         if _picker_scene_engine(scene_path) != "blender" or not scene_path.is_file():
             raise FileNotFoundError(f"Select an existing Blender .blend file: {scene_path}")
@@ -27038,9 +27110,7 @@ class HMBVideoPickerLibrary(DataNode):
         token = hashlib.sha1(
             f"blender|{operation}|{context.picker_shot_uuid if context else ''}|{context.operation_id if context else ''}|{scene_path}|{time.time_ns()}".encode("utf-8")
         ).hexdigest()[:12]
-        job_folder = output_folder / ".hmb_video_picker" / f"blender_{operation}_{token}"
-        _ensure_private_job_folder(job_folder, output_folder)
-        self._register_cleanup_dir(job_folder)
+        job_folder, publication = self._blender_job_folders(output_folder, f"blender_{operation}_{token}")
         job_path = job_folder / "job.json"
         result_path = job_folder / "result.json"
         progress_path = job_folder / "progress.json"
@@ -27086,7 +27156,7 @@ class HMBVideoPickerLibrary(DataNode):
         _write_json(job_path, job)
         command = [
             str(blender), "--background", "--factory-startup", "--disable-autoexec",
-            "--python-exit-code", "5", str(scene_path), "--python", str(BLENDER_RUNNER),
+            "--python-exit-code", "5", _blender_scene_argument(scene_path), "--python", str(BLENDER_RUNNER),
             "--", str(job_path),
         ]
         state = self._picker_state()
@@ -27130,14 +27200,14 @@ class HMBVideoPickerLibrary(DataNode):
         result = _read_json(result_path)
         if not result.get("ok") or return_code not in (0, None):
             if operation == "snapshot_batch" and result.get("error_code") == "snapshot_isolation_unavailable":
-                return result, job, job_folder, log_path
+                return result, job, publication, log_path
             raise RuntimeError(
                 f"{_clean(result.get('error')) or f'Blender exited with code {return_code}.'} See {log_path}"
             )
         returned_scene = _clean(result.get("scene_path"))
         if returned_scene and _scene_path_key(returned_scene) != _scene_path_key(scene_path):
             raise RuntimeError("Blender result belongs to a different scene.")
-        return result, job, job_folder, log_path
+        return result, job, publication, log_path
 
     def _blender_read_scene_mode(
         self, scene_text: str, context: Optional[_OperationContext] = None,
@@ -27483,18 +27553,21 @@ class HMBVideoPickerLibrary(DataNode):
             result, job, scene_path, prefix="", expected_frames=frame_count,
             expected_fps=fps, width=width, height=height, camera=camera, marker_mode=False,
         )
-        staged_video = folder / "original.partial.mp4"
+        staged_video = Path(job["result_path"]).parent / "original.partial.mp4"
         staged_sidecar = folder / "original.partial.hmb.json"
         self._encode_playblast_sequence(
             ffmpeg=ffmpeg, frame_pattern=pattern, staged_video_path=staged_video,
             source_fps=fps, frame_count=frame_count, width=width, height=height,
-            log_path=log_path, output_folder=output_folder, label="Blender Original",
+            log_path=log_path, output_folder=staged_video.parent, label="Blender Original",
         )
         _validate_encoded_playblast(
             staged_video, ffmpeg=ffmpeg, expected_fps=fps,
             expected_frame_count=frame_count, expected_width=width,
             expected_height=height, label="Blender Original",
         )
+        if staged_video.parent != folder:
+            sidecar.pop("frame_pattern", None)  # Worker scratch is transient.
+        staged_video = self._blender_stage_video(staged_video, folder, context)
         sidecar.update({
             "schema": "hmb-blender-original-cache-v1", "scene_engine": "blender",
             "cache_identity_sha256": identity_hash,
@@ -27603,18 +27676,21 @@ class HMBVideoPickerLibrary(DataNode):
             )
             target_video = output_folder / f"{_safe_scene_name(scene_path.stem)}_blender_{role}_{token}.mp4"
             target_sidecar = target_video.with_suffix(".hmb.json")
-            staged_video = folder / f"{role}.partial.mp4"
+            staged_video = Path(job["result_path"]).parent / f"{role}.partial.mp4"
             staged_sidecar = folder / f"{role}.partial.hmb.json"
             self._encode_playblast_sequence(
                 ffmpeg=ffmpeg, frame_pattern=pattern, staged_video_path=staged_video,
                 source_fps=fps, frame_count=frame_count, width=width, height=height,
-                log_path=log_path, output_folder=output_folder, label=f"Blender {role}",
+                log_path=log_path, output_folder=staged_video.parent, label=f"Blender {role}",
             )
             validation = _validate_encoded_playblast(
                 staged_video, ffmpeg=ffmpeg, expected_fps=fps,
                 expected_frame_count=frame_count, expected_width=width,
                 expected_height=height, label=f"Blender {role}",
             )
+            if staged_video.parent != folder:
+                sidecar.pop("frame_pattern", None)  # Worker scratch is transient.
+            staged_video = self._blender_stage_video(staged_video, folder, context)
             media_kind, video_role, source_hint, control_hint = role_meta[role]
             sidecar.update({
                 "scene_engine": "blender", "mode": "blender", "media_kind": media_kind,

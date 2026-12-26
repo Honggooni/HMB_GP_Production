@@ -8,6 +8,33 @@ const source = fs.readFileSync(process.env.HMB_TEST_LIBRARY
   ? path.join(process.env.HMB_TEST_LIBRARY, 'widgets', 'HMBImageBashWidget.js')
   : new URL('../../widgets/HMBImageBashWidget.js', import.meta.url), 'utf8');
 
+async function assertCanvasHistory(page, dialog) {
+  const canvas = dialog.locator('canvas');
+  const undo = dialog.locator('[data-undo]'), redo = dialog.locator('[data-redo]');
+  const x = dialog.locator('[data-field=x]');
+  await canvas.click({position:{x:1,y:1}});
+  assert.equal(await x.inputValue(), '1');
+  assert.equal(await undo.isDisabled(), true, 'Selecting a layer on the canvas is not an edit');
+
+  const bounds = await canvas.boundingBox();
+  await page.mouse.move(bounds.x+1, bounds.y+1);
+  await page.mouse.down();
+  await page.mouse.move(bounds.x+3, bounds.y+1, {steps:4});
+  await page.mouse.up();
+  const moved = await x.inputValue();
+  assert.notEqual(moved, '1');
+  await undo.click();
+  assert.equal(await x.inputValue(), '1');
+  assert.equal(await undo.isDisabled(), true, 'One drag creates one undo step');
+  await canvas.click({position:{x:3,y:1}});
+  assert.equal(await dialog.locator('[data-layer=brush]').getAttribute('aria-pressed'), 'true');
+  assert.equal(await redo.isEnabled(), true, 'Selecting a different layer keeps the undone move');
+  await redo.click();
+  await dialog.locator('[data-layer=asset]').click();
+  assert.equal(await x.inputValue(), moved);
+  await undo.click();
+}
+
 async function assertLayerSelection(dialog) {
   const metrics = await dialog.evaluate(root => {
     const group = root.querySelector('[data-layers]');
@@ -87,6 +114,7 @@ try {
   await page.evaluate(() => widget.update(props({...input,HMB_IMAGE_BASH_UI:authority('ready','snapshot-original')})));
   await open.click();
   const dialog = page.getByRole('dialog');
+  await assertCanvasHistory(page, dialog);
   await assertLayerSelection(dialog);
   await dialog.getByRole('button', {name:'brush',exact:true}).click();
   await dialog.getByText('불투명도 %').locator('input').fill('50');

@@ -131,10 +131,19 @@ def _validate_job_paths(job, root, role=""):
 
 
 def _validate_scene(job):
-    requested = Path(_clean(job.get("scene_path"))).resolve(strict=True)
+    requested = Path(_clean(job.get("scene_path")))
     opened = Path(bpy.data.filepath).resolve(strict=True) if bpy.data.filepath else None
     if requested.suffix.lower() != ".blend":
         raise ValueError("Blender worker accepts only .blend scene files.")
+    # Blender's embedded Python cannot stat a normal 260+ character path.
+    # Compare the resolved file Blender actually opened to the exact job path.
+    if os.name == "nt" and str(opened).startswith("\\\\?\\"):
+        plain = str(opened)[4:]
+        if plain.upper().startswith("UNC\\"):
+            plain = "\\\\" + plain[4:]
+        if Path(plain) == requested:
+            return requested
+    requested = requested.resolve(strict=True)
     if opened != requested:
         raise RuntimeError("The scene loaded by Blender differs from the Picker job scene.")
     return requested
@@ -714,7 +723,14 @@ def _configure_depth(scene, near, far):
 
 
 def _render_png(scene, path):
-    scene.render.filepath = str(path)
+    # Blender interprets braces in template-enabled render paths, including
+    # parent folders. Keep job paths literal and escape only the RNA setting.
+    filepath = str(path)
+    if getattr(scene.render.bl_rna.properties["filepath"], "is_path_supports_templates", False):
+        filepath = filepath.replace("{", "{{").replace("}", "}}")
+    scene.render.filepath = filepath
+    if scene.render.filepath != filepath:
+        raise RuntimeError("Blender truncated or changed the PNG destination.")
     scene.render.image_settings.file_format = "PNG"
     scene.render.image_settings.color_mode = "RGB"
     bpy.ops.render.render(write_still=True)

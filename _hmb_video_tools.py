@@ -379,6 +379,7 @@ def probe_video(path: str | Path, *, allowed_formats: str = "") -> dict[str, Any
             text=True,
             encoding="utf-8",
             errors="replace",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             timeout=30,
             check=True,
         )
@@ -424,6 +425,7 @@ def probe_video(path: str | Path, *, allowed_formats: str = "") -> dict[str, Any
         text=True,
         encoding="utf-8",
         errors="replace",
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         timeout=30,
         check=False,
     )

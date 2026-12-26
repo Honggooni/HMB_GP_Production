@@ -968,6 +968,31 @@ try{
  await page.keyboard.press('Escape');
  await returnBasket.waitFor();
  assert.equal(await page.locator('dialog[open]').count(),1);
+ // The expanded subtree is detached while compact. Retained updates may
+ // replace summary controls without reinstalling the widget's event handlers.
+ const compactBasket=async enabled=>page.evaluate(enabled=>{
+  const owner=document.getElementById('widget');
+  if(!window.w.hmbSetImageAssetLibraryCompact(owner,enabled,{geometry:false}))throw Error('Failed to toggle ImageAsset');
+  if(enabled)window.w.hmbPatchCompactImageAssetState(owner,owner.__hmbImageAssetLatestState);
+  const triggers=owner.querySelectorAll('[data-shot-add]');
+  return [triggers.length,triggers[0]?.hasAttribute('data-compact-shot-add')];
+ },enabled);
+ assert.deepEqual(await compactBasket(true),[1,true]);
+ await pickerRead(100,true);
+ await chooseCgt.click();
+ assert.equal(await dialog.count(),0,'The basket cannot bypass a Picker read lock');
+ await pickerRead(101,false);
+ assert.equal(await page.locator('[data-compact-shot-add]').evaluate(button=>button.dispatchEvent(new CustomEvent(
+  'hmb-basket-open-shot-hierarchy',{cancelable:true,detail:{projectId:'other-project'}}))),true);
+ assert.equal(await dialog.count(),0,'A different project cannot claim this compact Shot');
+ await chooseCgt.click();
+ await dialog.waitFor();
+ assert.equal(await page.locator('dialog[open]').count(),1);
+ assert.equal(await returnBasket.isVisible(),false);
+ await page.keyboard.press('Escape');
+ await returnBasket.waitFor();
+ assert.deepEqual(await compactBasket(false),[1,false]);
+ checks+=7;
  await chooseCgt.click();
  await dialog.waitFor();
  assert.equal(await returnBasket.isVisible(),false);
@@ -1023,7 +1048,7 @@ try{
  assert.deepEqual(basketCommit.hierarchy_request.binding.members.map(m=>m.origin),['cgt','cgt','cgt','cgt','manual']);
  await page.evaluate(()=>window.finish());await dialog.waitFor({state:'detached'});
  assert.equal(await page.evaluate(()=>window.host.shot_hierarchy.members.at(-1).origin),'manual');
- assert.deepEqual(await page.evaluate(()=>window.basketRequests),['status','status','status']);
+ assert.deepEqual(await page.evaluate(()=>window.basketRequests),['status','status','status','status']);
  assert.equal(await page.locator('dialog[open]').count(),0);
  // A late picker callback belongs to the original workflow only.
  await page.evaluate(value=>{window.openGraph(value);window.basket.open();},initial);
@@ -1033,7 +1058,7 @@ try{
  await dialog.waitFor({state:'detached'});
  assert.equal(await page.locator('dialog[open]').count(),0);
  assert.equal(await page.locator('.hmb-shot-basket-launcher:visible').count(),1);
- assert.deepEqual(await page.evaluate(()=>window.basketRequests),['status','status','status','status']);
+ assert.deepEqual(await page.evaluate(()=>window.basketRequests),['status','status','status','status','status']);
  await page.evaluate(()=>window.basket.destroy());
  checks+=16;
  const authorityReplies=await page.evaluate(()=>window.authorityReplies);

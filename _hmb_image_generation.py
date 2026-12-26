@@ -248,9 +248,7 @@ def _with_native_google_contract(model: ImageModelCapability, raw: dict[str, Any
     _identifier(marker, "provider request contract")
     if marker != GOOGLE_NATIVE_CONTRACT:
         return replace(model, provider_request_contract=marker)
-    if model.provider != "google" or model.model_id not in {
-        "gemini-3-pro-image", "gemini-3.1-flash-image", NANO_BANANA_21_ID, NANO_BANANA_3_ID,
-    }:
+    if model.provider != "google":
         _fail("The native Google contract belongs to a different model.", "IMAGE_OPTION_SCHEMA_INVALID")
     native = raw.get("native_contract")
     if not isinstance(native, dict):
@@ -283,6 +281,8 @@ def _with_native_google_contract(model: ImageModelCapability, raw: dict[str, Any
         if type(limit) is int and MAX_IMAGE_BYTES < limit <= MAX_NB3_8K_RESULT_BYTES:
             image_sizes += ("8K",)
             checked["large_output_sizes"] = {"8K": {"max_result_bytes": limit}}
+    if not image_sizes:
+        _fail("No supported image size was advertised for this model.", "IMAGE_OPTION_SCHEMA_INVALID")
     legacy = {name: deepcopy(raw[name]) for name in ("provider", "model_id", "display_name", "enabled", "credential_ready",
         "tasks", "aspect_ratios", "image_sizes", "output_formats", "max_reference_images", "max_reference_bytes")}
     for name in ("defaults", "option_schema"):
@@ -293,6 +293,29 @@ def _with_native_google_contract(model: ImageModelCapability, raw: dict[str, Any
         max_reference_bytes=combined, max_reference_image_bytes=per_image, max_result_images=results,
         _native_contract_json=json.dumps(checked, ensure_ascii=False, allow_nan=False),
         _legacy_profile_json=json.dumps(legacy, ensure_ascii=False, allow_nan=False))
+
+
+def _parse_model_capability(item: Any) -> ImageModelCapability:
+    if not isinstance(item, dict) or any(type(item.get(name)) is not bool for name in ("enabled", "credential_ready")):
+        _fail("Image generation model readiness is invalid.")
+    count, byte_limit = item.get("max_reference_images"), item.get("max_reference_bytes")
+    if (type(count) is not int or not 0 <= count <= 64 or type(byte_limit) is not int
+            or not 0 <= byte_limit <= MAX_IMAGE_BYTES or (count > 0 and byte_limit == 0)):
+        _fail("Image generation reference limits are invalid.")
+    revision, options = parse_option_schema(item["option_schema"]) if "option_schema" in item else ("", ())
+    defaults = item.get("defaults", {})
+    if (not isinstance(defaults, dict) or set(defaults) - set(_DEFAULT_FIELDS)
+            or any(not isinstance(value, str) or not isinstance(item.get(_DEFAULT_FIELDS[key]), list)
+                   or value not in item[_DEFAULT_FIELDS[key]] for key, value in defaults.items())):
+        _fail("Image generation model defaults are invalid.")
+    model = ImageModelCapability(
+        _identifier(item.get("provider"), "provider"), _identifier(item.get("model_id"), "model"),
+        _text(item.get("display_name"), "model name"), item["enabled"], item["credential_ready"],
+        _strings(item.get("tasks"), "tasks", allowed=_TASKS),
+        _strings(item.get("aspect_ratios"), "aspect ratios"), _strings(item.get("image_sizes"), "image sizes"),
+        _strings(item.get("output_formats"), "output formats", allowed=frozenset(_MIME_FORMATS.values())),
+        count, byte_limit, revision, options, tuple(defaults.items()))
+    return _with_native_google_contract(model, item)
 
 
 def parse_capabilities(raw: Any) -> ImageCapabilities:
@@ -307,28 +330,26 @@ def parse_capabilities(raw: Any) -> ImageCapabilities:
     # Older clients read only "models", so the Broker can advertise a new
     # native model here without invalidating their original catalogue.
     models = [*models, *additional]
+    # One unrecognised adapter must not disable unrelated providers. Quarantine
+    # every entry for a duplicated identity rather than choosing one by order.
     parsed_models: list[ImageModelCapability] = []
+    seen, duplicates = set(), set()
+    invalid = None
     for item in models:
-        if not isinstance(item, dict) or any(type(item.get(name)) is not bool for name in ("enabled", "credential_ready")):
-            _fail("Image generation model readiness is invalid.")
-        count, byte_limit = item.get("max_reference_images"), item.get("max_reference_bytes")
-        if (type(count) is not int or not 0 <= count <= 64 or type(byte_limit) is not int
-                or not 0 <= byte_limit <= MAX_IMAGE_BYTES or (count > 0 and byte_limit == 0)):
-            _fail("Image generation reference limits are invalid.")
-        revision, options = parse_option_schema(item["option_schema"]) if "option_schema" in item else ("", ())
-        defaults = item.get("defaults", {})
-        if (not isinstance(defaults, dict) or set(defaults) - set(_DEFAULT_FIELDS)
-                or any(not isinstance(value, str) or value not in item.get(_DEFAULT_FIELDS[key], []) for key, value in defaults.items())):
-            _fail("Image generation model defaults are invalid.")
-        model = ImageModelCapability(
-            _identifier(item.get("provider"), "provider"), _identifier(item.get("model_id"), "model"),
-            _text(item.get("display_name"), "model name"), item["enabled"], item["credential_ready"],
-            _strings(item.get("tasks"), "tasks", allowed=_TASKS),
-            _strings(item.get("aspect_ratios"), "aspect ratios"), _strings(item.get("image_sizes"), "image sizes"),
-            _strings(item.get("output_formats"), "output formats", allowed=frozenset(_MIME_FORMATS.values())),
-            count, byte_limit, revision, options, tuple(defaults.items()))
-        parsed_models.append(_with_native_google_contract(model, item))
-    if len({(item.provider, item.model_id) for item in parsed_models}) != len(parsed_models):
+        if isinstance(item, dict) and isinstance(item.get("provider"), str) and isinstance(item.get("model_id"), str):
+            key = item["provider"], item["model_id"]
+            if key in seen:
+                duplicates.add(key)
+            seen.add(key)
+        try:
+            parsed_models.append(_parse_model_capability(item))
+        except ImageGenerationError as exc:
+            invalid = exc
+    if duplicates:
+        parsed_models = [item for item in parsed_models if (item.provider, item.model_id) not in duplicates]
+    if models and not parsed_models:
+        if invalid is not None:
+            raise invalid
         _fail("Image generation models are duplicated.")
     lookup = raw.get("client_request_lookup", False)
     if type(lookup) is not bool:
@@ -434,7 +455,13 @@ def _verify_checksum(digest: str, advertised_sha256: str) -> None:
 
 def validate_image_bytes(data: bytes, *, advertised_mime: str = "", advertised_sha256: str = "",
                          max_bytes: int = MAX_IMAGE_BYTES) -> ValidatedImage:
-    if not isinstance(data, bytes) or not data or len(data) > min(max_bytes, MAX_IMAGE_BYTES):
+    return _validate_image_payload(data, max_bytes=min(max_bytes, MAX_IMAGE_BYTES),
+                                   advertised_mime=advertised_mime, advertised_sha256=advertised_sha256)
+
+
+def _validate_image_payload(data: bytes, *, max_bytes: int, advertised_mime: str = "",
+                            advertised_sha256: str = "") -> ValidatedImage:
+    if not isinstance(data, bytes) or not data or len(data) > max_bytes:
         _fail("Image is empty or exceeds the byte limit.", "IMAGE_LIMIT")
     mime, width, height = _decode_image(io.BytesIO(data), advertised_mime)
     digest = hashlib.sha256(data).hexdigest()
@@ -451,7 +478,7 @@ def _reference_data(value: Any, *, max_bytes: int) -> ValidatedImage:
             _fail("Reference image needs one local file or data URI.", "INVALID_REFERENCE")
         value = candidates[0]
     if isinstance(value, bytes):
-        return validate_image_bytes(value, max_bytes=max_bytes)
+        return _validate_image_payload(value, max_bytes=max_bytes)
     if isinstance(value, Path):
         value = str(value)
     if not isinstance(value, str) or not value:
@@ -466,7 +493,7 @@ def _reference_data(value: Any, *, max_bytes: int) -> ValidatedImage:
             raw = base64.b64decode(match[2], validate=True)
         except ValueError as exc:
             raise ImageGenerationError("Reference image encoding is invalid.", code="INVALID_REFERENCE") from exc
-        return validate_image_bytes(raw, advertised_mime=match[1], max_bytes=max_bytes)
+        return _validate_image_payload(raw, advertised_mime=match[1], max_bytes=max_bytes)
     if re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", value) or value.startswith("file:"):
         _fail("Remote reference URLs must be resolved by the local loader first.", "INVALID_REFERENCE")
     try:
@@ -474,7 +501,7 @@ def _reference_data(value: Any, *, max_bytes: int) -> ValidatedImage:
             data = stream.read(max_bytes + 1)
     except (OSError, ValueError) as exc:
         raise ImageGenerationError("Reference image file could not be read.", code="INVALID_REFERENCE") from exc
-    return validate_image_bytes(data, max_bytes=max_bytes)
+    return _validate_image_payload(data, max_bytes=max_bytes)
 
 
 def _shrink_reference(image: ValidatedImage, byte_limit: int) -> ValidatedImage:
@@ -534,8 +561,7 @@ def _shrink_native_reference(image: ValidatedImage, byte_limit: int) -> Validate
                 resized.save(buffer, format="WEBP", quality=quality, method=6)
                 if len(buffer.getvalue()) <= byte_limit:
                     return validate_image_bytes(buffer.getvalue(), advertised_mime="image/webp")
-    _fail("Input images could not fit the native image or Broker request byte budget. "
-        "Use smaller references; no image was submitted.", "IMAGE_LIMIT")
+    return _shrink_reference(image, byte_limit)
 
 
 def _validated_model_options(model: ImageModelCapability, supplied: Any) -> dict[str, Any]:
@@ -621,26 +647,38 @@ def prepare_invocation(capabilities: ImageCapabilities, *, model_id: str, provid
         payload["model_options_schema_revision"] = model.option_schema_revision
     request_limit = min(MAX_REQUEST_BYTES, capabilities.max_request_bytes)
     base_size = len(json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8"))
-    # Account for data-URI framing and Base64 padding as well as raw bytes.
-    reference_budget = min(model.max_reference_bytes, max(0, (request_limit - base_size - len(refs) * 30) // 4 * 3))
+    # Count raw input separately from the model's post-resize allowance.
+    # The empty JSON array is already part of base_size.
+    encoded_size = base_size + max(0, len(refs) - 1)
     decoded: list[ValidatedImage] = []
     used_bytes = 0
+    remaining = MAX_RESIZE_INPUT_BYTES if auto_image_resize else model.max_reference_bytes
     for value in refs:
-        image = _reference_data(value, max_bytes=MAX_IMAGE_BYTES if auto_image_resize else model.max_reference_bytes)
+        image = _reference_data(value, max_bytes=remaining)
+        remaining -= len(image.data)
         if provider_request_contract and len(image.data) > model.max_reference_image_bytes:
             if not auto_image_resize:
                 _fail("An input image exceeds the native per-image limit. Turn on Auto Image Resize or use a smaller image.",
                     "IMAGE_LIMIT")
             image = _shrink_native_reference(image, model.max_reference_image_bytes)
         used_bytes += len(image.data)
-        if used_bytes > (MAX_RESIZE_INPUT_BYTES if auto_image_resize else model.max_reference_bytes):
-            _fail("Combined reference images exceed the model byte limit.", "IMAGE_LIMIT")
+        encoded_size += len(f'"data:{image.mime_type};base64,"') + 4 * ((len(image.data) + 2) // 3)
         decoded.append(image)
-    if used_bytes > reference_budget:
-        if not auto_image_resize or reference_budget <= 0:
+    if used_bytes > model.max_reference_bytes or encoded_size > request_limit:
+        if not auto_image_resize or not decoded:
             _fail("Reference images exceed the model or Broker request byte budget.", "IMAGE_LIMIT")
+        # Only resize over-budget inputs. Reserve the maximum URI length and
+        # padding for conversions to WebP, leaving small references unmodified.
+        uri_overhead = len('"data:image/webp;base64,",')
+        available = request_limit - base_size - (uri_overhead * len(decoded) - 1)
+        remaining = min(model.max_reference_bytes, (available // 4) * 3 - 2 * len(decoded))
         shrink = _shrink_native_reference if provider_request_contract else _shrink_reference
-        decoded = [shrink(image, max(1, reference_budget * len(image.data) // used_bytes)) for image in decoded]
+        for count, index in enumerate(sorted(range(len(decoded)), key=lambda i: len(decoded[i].data))):
+            share = remaining // (len(decoded) - count)
+            if share < 1:
+                _fail("References cannot fit this Broker request.", "IMAGE_LIMIT")
+            decoded[index] = shrink(decoded[index], share)
+            remaining -= len(decoded[index].data)
     payload["reference_images"] = ["data:" + image.mime_type + ";base64," + base64.b64encode(image.data).decode("ascii") for image in decoded]
     serialized = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
     if len(serialized.encode("utf-8")) > request_limit:
@@ -918,14 +956,33 @@ class ImageGenerationBroker:
             if isinstance(exc, ImageGenerationError):
                 exc.submission_outcome_unknown = True
                 raise
-            unknown = bool(getattr(exc, "submission_outcome_unknown", not isinstance(getattr(exc, "status_code", None), int)))
-            if not unknown and getattr(exc, "status_code", None) == 429:
+            status = getattr(exc, "status_code", None)
+            unknown = bool(getattr(exc, "submission_outcome_unknown", type(status) is not int))
+            # A proxy response can arrive after the Broker has reserved the
+            # operation. A conflict can also identify an earlier reservation.
+            if (status == 409 and caps._queue_admission is not None
+                    and getattr(exc, "image_queue_not_captured", False) is True):
                 raise ImageGenerationError(
-                    "이미지 생성 요청이 거절됐습니다(429). 접수 한도를 확인하세요. 자동으로 다시 요청하지 않습니다.",
+                    "브로커 점검 상태가 변경되어 접수되지 않았습니다. 자동으로 다시 요청하지 않습니다.",
+                    code="IMAGE_SUBMISSION_REJECTED") from exc
+            if status == 503 and getattr(exc, "image_storage_not_captured", False) is True:
+                raise ImageGenerationError(
+                    "브로커 저장 공간이 부족해 이미지 요청이 접수되지 않았습니다. "
+                    "자동으로 다시 요청하지 않습니다. 서버 저장 공간이 확보된 뒤 다시 생성하세요.",
+                    code="IMAGE_SUBMISSION_REJECTED") from exc
+            if type(status) is int and (status in {404, 409} or 500 <= status < 600):
+                unknown = True
+            if not unknown and status == 429:
+                raise ImageGenerationError(
+                    "브로커가 이미지 생성 요청을 거절했습니다(429). 자동으로 다시 요청하지 않습니다.",
                     code="IMAGE_SUBMISSION_REJECTED")
+            if not unknown and _broker_auth_failure(exc):
+                raise ImageGenerationError("브로커 로그인이 필요합니다. 연결 상태를 확인하세요.",
+                                           code="IMAGE_BROKER_LOGIN_REQUIRED") from exc
+            detail = f" ({status})" if type(status) is int and 400 <= status < 600 else ""
             raise ImageGenerationError(
-                "이미지 접수 여부가 불확실합니다. 새로 생성하지 말고 기존 이미지 조회로 확인하세요."
-                if unknown else "서버가 이미지 생성을 거절했습니다. 접수된 새 작업이 없습니다.",
+                f"이미지 접수 여부가 불확실합니다{detail}. 새로 생성하지 말고 기존 이미지 조회로 확인하세요."
+                if unknown else f"브로커가 이미지 생성을 거절했습니다{detail}. 접수된 새 작업이 없습니다.",
                 code="IMAGE_SUBMISSION_UNKNOWN" if unknown else "IMAGE_SUBMISSION_REJECTED",
                 submission_outcome_unknown=unknown) from exc
 

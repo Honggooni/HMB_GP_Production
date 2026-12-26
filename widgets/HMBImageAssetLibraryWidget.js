@@ -7019,7 +7019,10 @@ export function hmbPatchImageAssetThumbnailMedia(container, state, assetLibraryI
   return patched;
 }
 
-function hmbSetImageAssetCompactThumbnailsActive(summary, active) {
+function hmbSetImageAssetCompactSummaryActive(summary, active) {
+  // Existing Rodong Mart editors dispatch directly to [data-shot-add].
+  // Expose exactly one trigger even after refreshing the compact summary.
+  summary?.querySelector?.("[data-compact-shot-add]")?.toggleAttribute?.("data-shot-add", active);
   summary?.querySelectorAll?.("img[data-hmb-compact-src]").forEach((image) => {
     const source = image.getAttribute?.("data-hmb-compact-src") || "";
     const current = image.getAttribute?.("src") || "";
@@ -7141,7 +7144,7 @@ export function hmbPatchCompactImageAssetState(container, state) {
   if (root.style?.getPropertyValue?.("--active-shot-accent") !== palette.accent) root.style?.setProperty?.("--active-shot-accent", palette.accent);
   if (root.style?.getPropertyValue?.("--active-shot-rgb") !== palette.rgb) root.style?.setProperty?.("--active-shot-rgb", palette.rgb);
   hmbInstallImageAssetNativeHeader(container)?.sync();
-  hmbSetImageAssetCompactThumbnailsActive(summary, !summary.hidden);
+  hmbSetImageAssetCompactSummaryActive(summary, !summary.hidden);
   container.__hmbImageAssetLatestState = state;
   if (state.picker_read_busy) patchImageShotReadLock(container, state);
   hmbApplyCgtWorkStartNotice(container,state);
@@ -8108,7 +8111,7 @@ export function hmbSetImageAssetLibraryCompact(container, compactMode, options =
       expanded.hidden = true;
     }
     summary.hidden = false;
-    hmbSetImageAssetCompactThumbnailsActive(summary, true);
+    hmbSetImageAssetCompactSummaryActive(summary, true);
     container.__hmbImageAssetCompact = true;
     if (ownsGeometry) {
       hmbSetImageAssetCompactShellGeometry(container, true);
@@ -8120,7 +8123,7 @@ export function hmbSetImageAssetLibraryCompact(container, compactMode, options =
     }
     expanded.hidden = false;
     summary.hidden = true;
-    hmbSetImageAssetCompactThumbnailsActive(summary, false);
+    hmbSetImageAssetCompactSummaryActive(summary, false);
     container.__hmbImageAssetCompact = false;
     if (container.__hmbImageAssetExpandedGeometry) {
       hmbSetImageAssetCompactShellGeometry(container, false);
@@ -9644,14 +9647,16 @@ function installEvents(container, state, props, remount, listeners) {
     hmbOpenShotHierarchyDialog(container, state, state.shot_routing.active_shot_uuid, commitHierarchyRequest,
       () => commitImageBashMutation(candidate => hmbCreateImageBashWorkspace(candidate), true));
   });
-  on(container.querySelector("[data-shot-add]"), "hmb-basket-open-shot-hierarchy", (event) => {
-    if (container.__hmbNativeUiContract?.props?.disabled) return;
+  // Capture the non-bubbling basket event on the stable widget owner. Its
+  // active Shot button can be replaced when a compact state is patched.
+  on(container, "hmb-basket-open-shot-hierarchy", (event) => {
+    if (!event.target?.matches?.("[data-shot-add]") || event.target.disabled || container.__hmbNativeUiContract?.props?.disabled) return;
     if (event.detail?.projectId && (container.__hmbImageAssetLatestState || state).project_id !== event.detail.projectId) return;
     hmbFlushImageAssetSelectionCommit(container);
     state = container.__hmbImageAssetLatestState || state;
     if (hmbOpenShotHierarchyDialog(container, state, state.shot_routing.active_shot_uuid, commitHierarchyRequest, null,
       { bindOnly: true, beforeOpen: event.detail?.beforeOpen, onClose: event.detail?.onClose })) event.preventDefault();
-  });
+  }, true);
   container.querySelectorAll("[data-shot-delete]").forEach((button) => {
     const shotUuid = clean(button.getAttribute("data-shot-delete"));
     on(button, "click", (event) => {

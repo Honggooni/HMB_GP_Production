@@ -6,15 +6,30 @@ Desktop 호환성은 실제 SDK·Engine·Editor 및 Standard Library 조합으�
 
 1. 공식 Windows Stable 업데이트 목록과 Standard의 정식 릴리스 목록을 내려받아 검토할 때만 `python tools/hmb_review_upstream.py --desktop-feed <Windows Stable JSON> --standard-releases <GitHub Releases JSON>`을 실행한다. 이 도구는 두 파일에서 새 버전·공식 설명과 같은 번호의 Windows 패키지 변경 여부를 출력한다. 실행 중인 라이브러리는 이 목록을 조회하지 않는다. [Windows Stable](https://downloads.griptapenodes.com/stable/releases.win-x64-stable.json) · [Standard 릴리스 API](https://api.github.com/repos/griptape-ai/griptape-nodes-library-standard/releases?per_page=100)
 2. 후보마다 사용할 기능, 영향받는 HMB 노드·저장본과 검증 방법을 기록한다. 예를 들어 새 Seedance 해상도는 Draft 다음 선택, 중복 접수, 기존 샷 복원을 함께 검사한다. 브로커의 모델 식별자, 권한, 접수 또는 영수증 계약이 달라져야 하면 서버 작업으로 분리해 먼저 보고한다.
-3. 채택한 기능만 HMB 소스에 반영해 HMB 버전으로 배포한다. 실제 SDK에서 등록·실행·저장·재열기를, 실제 편집기 코드에서 11개 노드의 위젯·헤더와 로동마트 진입을 확인한다. 필수 검사가 건너뛰어지거나 새 번들·엔진의 식별값이 바뀌면 해당 조합은 추가 검토 대상으로 남긴다. [공식 버전 이력 및 HMB 영향](HMB_GRIPTAPE_RELEASE_HISTORY_KO.md)
+3. 채택한 기능만 HMB 소스에 반영해 HMB 버전으로 배포한다. 실제 SDK에서 등록·실행·저장·재열기를, 실제 편집기 코드에서 12개 노드의 위젯·헤더와 로동마트 진입을 확인한다. 필수 검사가 건너뛰어지거나 새 번들·엔진의 식별값이 바뀌면 해당 조합은 추가 검토 대상으로 남긴다. [공식 버전 이력 및 HMB 영향](HMB_GRIPTAPE_RELEASE_HISTORY_KO.md)
+
+### Team 전용 바로가기
+
+팀원은 기존 Git Update로 승인된 커밋을 받은 뒤, 관리자가 다음 명령으로 해당 PC의 전용 바로가기를 등록할 수 있다. PowerShell에서 각 변수에는 이 커밋의 승인 자료와 Windows Stable 원본 패키지 경로를 지정한다. `$approvalSha256`에는 별도로 전달받은 승인 파일의 SHA-256을 지정한다.
+
+```powershell
+python -B tools/hmb_team_managed_update.py --approval $approval --approval-sha256 $approvalSha256 --team-manifest $teamManifest --library $teamLibrary --standard $standard --protect-packages $previousPackage $candidatePackage
+```
+
+이 명령은 Team 커밋, GitHub 검사, Standard 라이브러리, 두 Desktop의 패키지와 편집기를 승인 자료에 대조한다. 기존 Desktop과 Local 설치본을 유지하며 시작 메뉴에 **HMB Griptape Team**을 만든다. 같은 링크는 `%LOCALAPPDATA%\HMB_GP_Production\Start-HMB-Team.lnk`에도 있다. 팀원 PC마다 이 등록 과정이 필요하다. 일반 Griptape 아이콘으로 시작하면 해당 PC의 기본 Desktop이 열린다.
+
+전용 실행기는 시작할 때 검증된 Team 파일을 다시 대조한다. 다음 실행에서 승인된 후보로 전환하고 실패하면 직전 검증본으로 복귀한다. 현재 사용 중인 창은 유지한다. 이후 Git Update로 런타임 파일이 달라지면 새 승인 자료로 등록을 갱신한다. 등록이 완료된 뒤 전용 실행기 자체는 시작할 때마다 GitHub를 조회하지 않는다.
 
 ### Local 독립 실행본
 
 새 Desktop에서 HMB 노드와 위젯을 먼저 검증할 때는 검증된 Local 패키지를 풀고 Desktop을 종료한 뒤 `./Install_HMB_GP_Production.ps1 -EditorIntegration LibraryOnly`로 설치할 수 있다. 설치기는 SDK와 패키지 파일을 확인하고 현재 편집기 파일을 보존한다. 이후 같은 설치기로 라이브러리만 갱신해도 이 선택을 유지한다. 로동마트 시작 화면과 통합 헤더까지 적용하려면 해당 Desktop용 확장 검증 후 `-EditorIntegration Managed`로 설치한다.
 
-Windows 시작 메뉴의 **HMB Griptape Local**은 `%LOCALAPPDATA%\HMB_GP_Production\Start-HMB.cmd`를 연다. `all`은 이 바로가기로 실행할 수 있는 승인된 HMB 라이브러리 버전을 가리킨다. 런처는 현재 라이브러리를 설치 영수증과 대조하고, 공식 Desktop의 셸·엔진·편집기·HMB 편집기 확장의 지문을 승인된 호스트와 비교한다. 지문이 일치하면 공식 설치의 `current` 폴더에서 Desktop을 실행한다. Desktop은 이 위치를 기준으로 상위 폴더의 업데이트 관리자를 찾는다. Local 검증용 실행기는 공식 업데이트 설정을 유지한다.
+Windows에서 **HMB Griptape Local** 또는 `%LOCALAPPDATA%\HMB_GP_Production\Start-HMB.lnk`로 실행한다. 바로가기는 검증된 호스트의 `pythonw.exe`로 실행기를 직접 호출한다. `Start-HMB.cmd`는 명령줄 검사와 구버전 도구 호환용으로 유지한다. 빈 작업 화면에서는 로동마트에 먼저 초점이 간다. 기존 작업을 복원하거나 직접 열면 해당 작업이 유지된다.
 
-Local 선행 검증 PC는 `--private-editor --all-versions --local-updates`로 런처를 등록한다. 검증 대상은 Desktop 0.34.0과 0.35.0이다. 실행기가 Desktop, HMB 편집기, 라이브러리를 함께 확인한다. 시작 중 자동 전환될 업데이트가 있거나 새 Desktop에서 HMB 화면을 검증할 수 없으면 작업을 열기 전에 알린다. 복구를 선택하면 현재 설치와 대기 패키지를 백업하고 검증된 조합으로 연다. 기본 선택인 아니오를 누르면 변경 없이 종료한다. 일반 Griptape 바로가기는 이 실행기의 보호 범위 밖이다. 새 SDK와 편집기는 12개 노드의 생성 및 저장·재열기, 위젯 렌더링, 로동마트와 헤더를 검사하고 검증된 실행기에 등록한다.
+1. 승인된 Local 라이브러리를 설치한 뒤, Desktop을 종료한 상태에서 `tools/set_hmb_local_launcher.py --gold <검증된 호스트> --library <설치한 라이브러리> --archive <승인 ZIP> --archive-sha256 <승인 SHA256> --private-editor --all-versions --local-updates --start-menu`로 등록한다. Windows 시작 메뉴에서 사용자 소유의 다른 바로가기가 발견되면 기존 파일을 유지한다.
+2. 전용 실행기는 공식 설치와 패키지 폴더를 분리한 `isolated` 아래에 Desktop과 엔진을 보관한다. 승인된 HMB 편집기, 실행기, 설치 영수증과 라이브러리 파일을 확인한다. 일반 Griptape 업데이트가 진행돼도 전용 실행기의 호스트는 그대로 유지된다. 업데이트 차단 환경 설정은 전용 프로세스에만 적용된다.
+3. 신규 호스트를 검증할 때는 분리한 사용자 프로필과 임시 작업 폴더에서 테스트 세이브만 사용한다. 로동마트·위젯·12개 노드·복원·삭제 보호를 확인한다. 등록 명령에 `--next-gold <새 호스트> --next-package <공식 nupkg> --next-preflight <upgrade-check.json> --next-desktop-evidence <실동작 증빙> --standard <검사한 Standard 라이브러리>`를 함께 전달한다. 동일한 Local 매니페스트, 런타임, 편집기, SDK와 공식 패키지에 대해 전체 필수 검사 및 Desktop 실동작 검사를 통과한 후보만 등록한다.
+4. 다음 HMB 실행에서 승인된 새 조합을 선택한다. 후보 검증이나 등록에 실패하면 기존 환경으로 돌아간다. 새 창이 이미 떠 있으면 사용자가 종료한 다음 실행에서 기존 환경을 연다. 실패한 후보는 같은 증빙으로 반복 실행하지 않는다. 원래 Desktop, 대기 업데이트, 세이브를 복구 대상으로 덮어쓰지 않는다. 검증 대상은 Desktop 0.34.0과 0.35.0이다.
 
 대기 다운로드를 다시 받으려면 작업을 저장하고 Desktop을 Quit한 뒤 Local 실행기 폴더의 `Reset-Desktop-Download.cmd`를 실행한다. 이 명령은 현재 버전보다 새 Stable 업데이트 다운로드를 보관 폴더로 옮긴다. 이후 Desktop의 공식 업데이트에서 다시 다운로드할 수 있다.
 

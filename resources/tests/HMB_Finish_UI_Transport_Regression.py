@@ -36,11 +36,47 @@ def request(n, operation="edit", *, sequence=1, client="client-a", clock=None, n
     return value
 
 
+def legacy_node():
+    """Replay a pre-manager file with a live five-shot catalog."""
+    n=m.HMBFinishLookLibrary(name="Legacy single Finish")
+    n._reconcile_shared_shot_routing=lambda **kwargs: {"ok":True}
+    raw=m.default_widget_state()
+    raw.pop("shot_manager")
+    raw["shot_catalog"]=catalog()
+    raw["shot"]={"channel_uuid":"channel",**catalog()["shots"][0]}
+    raw["finish_look"]["beauty"].update(enabled=True,brightness=1.2)
+    n._hmb_capture_saved_parameter_value(m.WIDGET_PARAMETER_NAME,raw)
+    n.set_parameter_value(m.WIDGET_PARAMETER_NAME,raw,initial_setup=True)
+    n.after_deserialize()
+    n._hmb_reconcile_shot_routing(catalog())
+    return n
+
+
 class FinishTransport(unittest.TestCase):
     def setUp(self):
         self.guard=patch.object(socket, "create_connection", side_effect=AssertionError("External networking forbidden"))
         self.guard.start()
     def tearDown(self):self.guard.stop()
+
+    def test_legacy_selector_rebinds_only_its_own_document(self):
+        n=legacy_node()
+        before=copy.deepcopy(n._last_valid_state)
+        first=n._hmb_finish_key("channel","uuid-1")
+        second=n._hmb_finish_key("channel","uuid-2")
+        self.assertFalse(wire(n)["shot_manager"])
+        # A selection must ignore the submitted Beauty payload.
+        n._apply_widget_value(request(n,"select",number=2,brightness=.5))
+        self.assertEqual(n._hmb_finish_active_key,second)
+        self.assertEqual(n._last_valid_state,before)
+        self.assertEqual(n._hmb_finish_look_shot_snapshot_for(channel_uuid="channel",shot_uuid="uuid-2")["finish_look_state"],before)
+        self.assertEqual(set(n._hmb_finish_merge_snapshot()["documents"]),{second})
+        n._apply_widget_value(request(n,number=1,sequence=2,brightness=.5))
+        self.assertEqual(wire(n)[m.UI_TRANSPORT_KEY]["status"],"target_unavailable")
+        self.assertEqual(n._hmb_finish_documents[first]["finish_look"],before)
+        n._apply_widget_value(request(n,number=2,sequence=3,brightness=1.5))
+        self.assertEqual(wire(n)["finish_look"]["beauty"]["brightness"],1.5)
+        self.assertEqual(n._hmb_finish_documents[first]["finish_look"],before)
+        self.assertEqual(n._hmb_finish_merge_snapshot()["documents"][second]["finish_look"]["beauty"]["brightness"],1.5)
 
     def test_optional_transport_is_not_creative_state_or_prompt(self):
         n=node();value=wire(n)
@@ -165,7 +201,8 @@ def run_browser_bridge():
     for line in sys.stdin:
         try:
             message=json.loads(line);kind=message.get("kind")
-            if kind=="reset":
+            if kind=="legacy":n=legacy_node()
+            elif kind=="reset":
                 n=node()
                 for number in range(1,6):select(n,number);edit(n,number/2)
                 select(n,1)
@@ -184,7 +221,7 @@ def run_browser_bridge():
                 value["metadata_sha256"]=m._canonical_sha256({key:value[key] for key in ("channel_uuid","generation","shots")})
                 n._hmb_reconcile_shot_routing(value)
             elif kind!="read":raise AssertionError("Unknown fixture message")
-            output={"ok":True,"value":wire(n),"snapshots":{row["shot_uuid"]:n._hmb_finish_look_shot_snapshot_for(channel_uuid="channel",shot_uuid=row["shot_uuid"]) for row in n._widget_state["shot_catalog"].get("shots",[])}}
+            output={"ok":True,"value":wire(n),"snapshots":{row["shot_uuid"]:n._hmb_finish_look_shot_snapshot_for(channel_uuid="channel",shot_uuid=row["shot_uuid"]) for row in n._hmb_shot_manager_subscriptions()}}
         except Exception as error:output={"ok":False,"error":str(error)}
         print(json.dumps(output,ensure_ascii=True),flush=True)
 

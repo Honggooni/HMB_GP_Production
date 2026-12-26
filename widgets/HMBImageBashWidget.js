@@ -781,9 +781,11 @@ function mountEditor(container, props = {}) {
       const [x, y] = point(event), tool = $("[data-tool]").value;
       const layer = tool === "move" ? hit(x, y) : null;
       if (tool === "move" && !layer) return;
-      checkpoint();
-      if (layer) { selection = layer.id; gesture = {x, y, layer, startX: finite(layer.x), startY: finite(layer.y)}; }
-      else {
+      if (layer) {
+        selection = layer.id;
+        gesture = {x, y, layer, startX: finite(layer.x), startY: finite(layer.y), moved: false};
+      } else {
+        checkpoint();
         const line = {points:[x, y], stroke:$("[data-color]").value, strokeWidth:Math.max(1, Math.min(300, finite($("[data-brush-size]").value, 18))),
           globalCompositeOperation: tool === "erase" ? "destination-out" : "source-over"};
         inkScene = null;
@@ -794,8 +796,16 @@ function mountEditor(container, props = {}) {
     canvas.addEventListener("pointermove", event => {
       if (!gesture || readOnly() || !canvas.hasPointerCapture(event.pointerId)) return;
       const [x, y] = point(event);
-      if (gesture.layer) { gesture.layer.x = gesture.startX + x - gesture.x; gesture.layer.y = gesture.startY + y - gesture.y; }
-      else gesture.line.points.push(x, y);
+      if (gesture.layer) {
+        // A selection alone must preserve the redo stack. Record only the first drag delta.
+        if (!gesture.moved) {
+          if (x === gesture.x && y === gesture.y) return;
+          checkpoint();
+          gesture.moved = true;
+        }
+        gesture.layer.x = gesture.startX + (x - gesture.x);
+        gesture.layer.y = gesture.startY + (y - gesture.y);
+      } else gesture.line.points.push(x, y);
       redraw();
     });
     canvas.addEventListener("lostpointercapture", () => { gesture = null; syncControls(); redraw(); });

@@ -1900,6 +1900,11 @@ def _artifact_field(value: Any, field: str) -> Any:
         return None
 
 
+# A literal braced folder such as {batch-042} or a Windows GUID is not a
+# Griptape macro. Use the same token syntax for identity and file resolution.
+_IMPORT_FILE_MACRO = re.compile(r"\{[A-Za-z_][A-Za-z0-9_]*\}")
+
+
 def _decode_file_uri(value: str) -> str:
     parsed = urlparse(value)
     if parsed.scheme.casefold() != "file":
@@ -2047,7 +2052,7 @@ def _import_record(
             resolved = path
         # File identity must not depend on a transient SMB/mapped-drive outage.
         # Keep the same canonical path/UID even while thumbnail I/O is unavailable.
-        if ("{" not in reference and resolved.suffix.casefold() in IMAGE_EXTENSIONS
+        if (not reference.startswith("{") and resolved.suffix.casefold() in IMAGE_EXTENSIONS
                 and _canonical_import_path(reference)):
             media_ref_kind = "path"
             display_reference = str(resolved).replace("\\", "/")
@@ -2112,13 +2117,13 @@ def _canonical_import_path(value: Any) -> str:
     text = _clean(value)
     if not text:
         return ""
-    if "{" in text:
+    if "{" in text and (not os.path.isabs(_decode_file_uri(text)) or _IMPORT_FILE_MACRO.search(text)):
         if not re.match(r"^\{[A-Za-z_][A-Za-z0-9_]*\}[/\\]", text):
             return ""
         try:
             from griptape_nodes.files.file import File
             resolved = File(text).resolve()
-            if not resolved or "{" in str(resolved) or not os.path.isabs(resolved):
+            if not resolved or _IMPORT_FILE_MACRO.search(str(resolved)) or not os.path.isabs(resolved):
                 return ""
             text = str(resolved)
         except (ImportError, ValueError, RuntimeError, OSError, KeyError):
@@ -7616,7 +7621,7 @@ def _registration_folder_path(project_root: Path, folder_value: Any) -> Path:
 def _resolve_import_file_reference(value: str, *, workflow=None) -> Path | None:
     """Resolve a server-local path, including Griptape project macros."""
     text = _decode_file_uri(value)
-    if re.search(r"\{[A-Za-z_][A-Za-z0-9_]*\}", text):
+    if _IMPORT_FILE_MACRO.search(text):
         try:
             from griptape_nodes.files.file import File  # type: ignore
 

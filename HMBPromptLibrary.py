@@ -565,13 +565,20 @@ def _verbatim_text(value: Any) -> str:
     return value if isinstance(value, str) else str(value)
 
 
+def _media_basename(text: str) -> str:
+    # Keep literal '#' in local folders and file names. A drive letter is
+    # not a URL scheme, even when the picker uses forward slashes.
+    if re.match(r"^[A-Za-z][A-Za-z0-9+.-]+:/", text):
+        text = text.split("?", 1)[0].split("#", 1)[0]
+    return text.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+
+
 def _video_file_stem(value: Any) -> str:
     """Return only a video's file name without its path or final extension."""
     text = _clean_string(value)
     if not text:
         return ""
-    clean_path = text.split("?", 1)[0].split("#", 1)[0].replace("\\", "/").rstrip("/")
-    filename = clean_path.rsplit("/", 1)[-1]
+    filename = _media_basename(text)
     if not filename:
         return text
     stem = Path(filename).stem
@@ -597,8 +604,7 @@ def _public_path_basename(value: Any, fallback: str, *, strip_extension: bool) -
     text = _public_single_line(value, MAX_PUBLIC_PROMPT_FIELD_CHARS)
     if not text:
         text = _public_single_line(fallback, MAX_PUBLIC_PROMPT_FIELD_CHARS)
-    clean_path = text.split("?", 1)[0].split("#", 1)[0].replace("\\", "/").rstrip("/")
-    filename = clean_path.rsplit("/", 1)[-1] or _public_single_line(
+    filename = _media_basename(text) or _public_single_line(
         fallback,
         MAX_PUBLIC_PROMPT_FIELD_CHARS,
     )
@@ -4592,7 +4598,9 @@ def _restore_external_macro_row_authoring(
         try:
             file = File(reference, workflow=workflow) if workflow is not None else File(reference)
             path = Path(file.resolve())
-            if path.is_absolute() and "{" not in str(path):
+            # A verified file may live in a folder with literal braces. For
+            # unavailable media, keep rejecting unresolved macro spellings.
+            if path.is_absolute() and (not unavailable or "{" not in str(path)):
                 canonical = path.resolve(strict=not unavailable)
                 if unavailable or canonical.is_file():
                     return canonical
@@ -5061,7 +5069,10 @@ def _sound_speaker_sources(state: Dict[str, Any]) -> List[Dict[str, Any]]:
         if uid not in video_uids or video["source_type"] == "Lighting / Look Reference":
             continue
         token = video["token"]
-        label = _public_path_basename(video["label"], token, strip_extension=True)
+        # Picker labels are already stems. A second pass loses version suffixes.
+        label = _public_path_basename(
+            video["label"], token, strip_extension=video["label"] != video.get("picker_auto_label")
+        )
         is_mask = (video.get("picker_speaker_mask") is True
                    or video.get("picker_auto_video_sub_type") == "Mask"
                    or video["video_sub_type"] == "Mask")
@@ -10856,7 +10867,7 @@ def _build_user_readable_prompt_package(state: Dict[str, Any]) -> str:
             label = _public_path_basename(
                 item.get("label"),
                 f"video source {seq}",
-                strip_extension=bool(_clean_string(item.get("picker_auto_label"))),
+                strip_extension=False,  # Picker stems and authored labels are both ready to display.
             )
             summary = [f"@video{seq} = {label}"]
             for title, key in (("Main Type", "video_main_type"), ("Sub Type", "video_sub_type")):

@@ -6,6 +6,7 @@ network discovery happens while constructing, opening or editing this node.
 from __future__ import annotations
 
 import asyncio
+from bisect import bisect_left
 from collections import deque
 from contextlib import suppress
 from copy import deepcopy
@@ -81,7 +82,7 @@ _NANO_BANANA_3_KEY = "google/" + NANO_BANANA_3_ID
 _NANO_BANANA_3_LABEL = "nano banana3"
 _SEEDREAM_55_KEY = "volcengine_ark/doubao-seedream-5-5-261028"
 _SEEDREAM_55_LABEL = "Seedream 5.5"
-_IMAGE_MODEL_KEYS = (_NANO_BANANA_3_KEY, _SEEDREAM_55_KEY)
+_OFFLINE_IMAGE_MODEL_KEYS = (_NANO_BANANA_3_KEY, _SEEDREAM_55_KEY)
 # Verified production choices for authoring when no live catalogue is loaded.
 # Saved catalogues can predate 8K. Run still validates against the live Broker.
 _OFFLINE_IMAGE_SETTINGS = {
@@ -106,7 +107,7 @@ _IMAGE_HISTORY = "HMB_IMAGE_GENERATION_HISTORY"
 _IMAGE_RECOVERY_TASKS = "image_recovery_tasks"
 _GALLERY_ACTION_SCHEMA = "hmb-image-gallery-action-v1"
 _GALLERY_JOB_ID = re.compile(r"[a-f0-9]{32}\Z")
-_IMAGE_CONCURRENCY_LIMIT = 5
+_BILLING_READ_TIMEOUT = 25
 _IMAGE_BILLING = "hmb_image_billing_v1"
 
 
@@ -217,7 +218,10 @@ class HMBImageGeneration(SuccessFailureNode):
         self._gallery_image_ids: dict[str, str] = {}
         self._generation_cards: dict[str, dict[str, str]] = {}
         self._completed_gallery_jobs: deque[str] = deque(maxlen=64)
-        self._acknowledged_gallery_jobs: deque[str] = deque(maxlen=128)
+        self._inflight_gallery_jobs: set[str] = set()
+        # Exact terminal receipts by widget stream, independent of the bounded
+        # completion tail and visible error cards. Never serialized in a save.
+        self._settled_gallery_jobs: dict[str, list[tuple[int, int]]] = {}
         self._recovery_gallery_cards: dict[str, str] = {}
         self._gallery_runtime_id = uuid4().hex
         self._gallery_revision = 0
@@ -239,9 +243,9 @@ class HMBImageGeneration(SuccessFailureNode):
         # Native Options has no separate value/label mapping. Keep the original
         # serializable model_id for saved workflows, input edges and transport;
         # this property-only view displays names without changing that identity.
-        self._add_choice("image_model", _NANO_BANANA_3_LABEL, [_FIXED_MODEL_LABELS[key] for key in _IMAGE_MODEL_KEYS], "Image Model",
+        self._add_choice("image_model", _NANO_BANANA_3_LABEL, [_FIXED_MODEL_LABELS[key] for key in _OFFLINE_IMAGE_MODEL_KEYS], "Image Model",
             allowed_modes={ParameterMode.PROPERTY}, serializable=False)
-        self._add_choice("model_id", _NANO_BANANA_3_KEY, list(_IMAGE_MODEL_KEYS), "Model ID",
+        self._add_choice("model_id", _NANO_BANANA_3_KEY, list(_OFFLINE_IMAGE_MODEL_KEYS), "Model ID",
             hide=True, hide_property=True)
         self._add_choice("task", "text-to-image", ["text-to-image", "image-to-image"], "Task",
             hide=True, hide_property=True)
@@ -427,7 +431,7 @@ class HMBImageGeneration(SuccessFailureNode):
         if not refresh:
             expected.update(("project_id", "episode"))
         first_read = refresh and action.get("gallery_runtime_id") == "" and action.get("billing_revision") == 0
-        if (set(action) != expected or view["mode"] == "auto" or self._billing_loading
+        if (set(action) != expected or view["mode"] == "auto" or (self._billing_loading and not refresh)
                 or not first_read and not self._billing_current(action)):
             self._publish_gallery()
             return
@@ -448,13 +452,21 @@ class HMBImageGeneration(SuccessFailureNode):
             return
         self._billing_loading = True
         self._publish_gallery()
-        loop = self.engine.event_manager.event_loop
+        loop = getattr(getattr(self.engine, "event_manager", None), "event_loop", None)
         if not loop or not loop.is_running():
             self._billing_loading = False
             self._billing_notice = "작업을 연 뒤 정산 정보를 새로고침하세요."
             self._publish_gallery()
             return
-        future = asyncio.run_coroutine_threadsafe(self._read_billing_catalog(project, self._billing_revision), loop)
+        read = self._read_billing_catalog(project, self._billing_revision)
+        try:
+            future = asyncio.run_coroutine_threadsafe(read, loop)
+        except RuntimeError:
+            read.close()
+            self._billing_loading = False
+            self._billing_notice = "작업을 연 뒤 정산 정보를 새로고침하세요."
+            self._publish_gallery()
+            return
         self._button_futures.add(future)
         future.add_done_callback(self._button_futures.discard)
 
@@ -464,19 +476,24 @@ class HMBImageGeneration(SuccessFailureNode):
                 and action["billing_revision"] == self._billing_revision)
 
     async def _read_billing_catalog(self, project: str, revision: int) -> None:
-        from _hmb_shot_basket import read_only_shot_catalog
         def ensure_current():
             if self._deleted or self._billing_revision != revision:
                 raise asyncio.CancelledError
 
         try:
-            response = await read_only_shot_catalog(self.engine, project, refresh=True, ensure_current=ensure_current)
+            from _hmb_shot_basket import read_only_shot_catalog
+            response = await asyncio.wait_for(
+                read_only_shot_catalog(self.engine, project, refresh=True, ensure_current=ensure_current),
+                timeout=_BILLING_READ_TIMEOUT)
             ensure_current()
             projects = {r["id"].casefold(): [] for r in response["projects"] if r["id"].casefold() in PROJECTS}
             if project in projects and response["project_id"].casefold() == project and response["available"]:
                 projects[project] = sorted({row["episode"] for row in response["tasks"]
                                             if re.fullmatch(r"e(?!000)[0-9]{3}", row.get("episode") or "")})
             notice = "CGT 배정 에피소드를 확인하고 새로고침하세요." if project and not projects.get(project) else ""
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            projects = {}
+            notice = "정산 조회가 지연되거나 중단됐습니다. 새로고침하세요."
         except Exception:
             projects = {}
             notice = "정산 목록을 불러오지 못했습니다. 새로고침하세요."
@@ -674,7 +691,8 @@ class HMBImageGeneration(SuccessFailureNode):
             self._store_gallery_history(merged, self._gallery_selection(), removed)
         return merged
 
-    def _gallery_value(self, *, active_job_count: int, explicit_selection: str = "", include_runtime: bool = True) -> str:
+    def _gallery_value(self, *, active_job_count: int, explicit_selection: str = "", include_runtime: bool = True,
+                       recovery_invalid: bool = False) -> str:
         selected = explicit_selection
         if selected not in {entry["id"] for entry in self._gallery_images}:
             output = self.parameter_output_values.get("IMAGE_OUT") if include_runtime else None
@@ -686,7 +704,8 @@ class HMBImageGeneration(SuccessFailureNode):
             "billing": self._billing_view(restore_choice=include_runtime),
             "selected_image_id": selected, "selection_explicit": selected == explicit_selection and bool(selected),
             "jobs": list(self._generation_cards.values()), "completed_job_ids": list(self._completed_gallery_jobs),
-            "busy": self._generation_ui_busy, "generation_limit": _IMAGE_CONCURRENCY_LIMIT,
+            "settled_job_ranges": self._settled_gallery_jobs if include_runtime else {},
+            "busy": self._generation_ui_busy, "generation_managed": True, "recovery_invalid": recovery_invalid,
             "active_job_count": active_job_count, "gallery_runtime_id": self._gallery_runtime_id if include_runtime else "",
             "gallery_revision": self._gallery_revision}, ensure_ascii=False)
 
@@ -712,14 +731,17 @@ class HMBImageGeneration(SuccessFailureNode):
                 self._gallery_image_urls = urls
                 self._gallery_image_ids = ids
                 self._gallery_images = images
+            recovery_invalid = False
             try:
                 records, _ = self._recovery_records()
                 active_job_count = len(self._occupied_image_slots(records))
             except ImageGenerationError:
                 # A malformed recovery never permits a new paid request.
-                active_job_count = _IMAGE_CONCURRENCY_LIMIT
+                active_job_count = 0
+                recovery_invalid = True
             self._gallery_revision += 1
-            value = self._gallery_value(active_job_count=active_job_count, explicit_selection=self._gallery_selection())
+            value = self._gallery_value(active_job_count=active_job_count, explicit_selection=self._gallery_selection(),
+                                        recovery_invalid=recovery_invalid)
             self.parameter_values[_IMAGE_GALLERY] = value
             self._publish(_IMAGE_GALLERY, value)
 
@@ -740,6 +762,11 @@ class HMBImageGeneration(SuccessFailureNode):
             if (set(action) != {"schema", "action", "job_id", "billing_revision", "gallery_runtime_id"}
                     or not isinstance(job_id, str) or not _GALLERY_JOB_ID.fullmatch(job_id)):
                 raise ValueError("이미지 생성 요청 ID를 확인하세요.")
+            if action.get("gallery_runtime_id") != self._gallery_runtime_id:
+                # A delayed command from a retired node cannot reserve a new ID
+                # or put a failure card into the replacement gallery.
+                self._publish_gallery()
+                return
             self._schedule("run", None, gallery_job_id=job_id, billing_action=action)
             return
         if self.lock:
@@ -815,7 +842,8 @@ class HMBImageGeneration(SuccessFailureNode):
         for name in ("client_request_id", "task_id", "provider", "model_id"):
             if not isinstance(raw.get(name), str) or _IDENTIFIER.fullmatch(raw[name]) is None:
                 raise ImageGenerationError("The saved image task identity is invalid.")
-        if raw.get("status") not in _UNFINISHED | JOB_FAILURE_STATUSES | {"succeeded", "rejected"}:
+        if (not isinstance(raw.get("status"), str)
+                or raw["status"] not in _UNFINISHED | JOB_FAILURE_STATUSES | {"succeeded", "rejected"}):
             raise ImageGenerationError("The saved image task status is invalid.")
         broker_config.normalize_broker_base_url(raw.get("broker_url"))
         path = raw.get("output_path")
@@ -892,25 +920,35 @@ class HMBImageGeneration(SuccessFailureNode):
     def _publish_selected_model_status(self, key: str) -> None:
         capabilities = self._capabilities
         queueing = capabilities is not None and capabilities._queue_admission is not None
-        if key not in _IMAGE_MODEL_KEYS:
+        if key not in self._catalogue_model_keys():
             self._publish("broker_status",
-                f"기존 결과를 조회할 수 있습니다. 새 생성에는 {_NANO_BANANA_3_LABEL} 또는 {_SEEDREAM_55_LABEL}를 선택하세요.")
+                "기존 결과는 조회할 수 있습니다. 새 생성은 서버 연결 후 지원 모델을 선택하세요.")
             return
         active = self._advertised_model(capabilities, key)
         if (active is None or self._broker_output_format(key, active) is None
                 or not queueing and (not capabilities.enabled or not active.enabled or not active.credential_ready)):
-            self._publish("broker_status", f"{_FIXED_MODEL_LABELS[key]} · 서버 연결 · 모델 새로고침에서 모델 사용 가능 여부를 확인하세요.")
+            self._publish("broker_status", f"{self._model_label(key)} · 서버 연결 · 모델 새로고침에서 모델 사용 가능 여부를 확인하세요.")
             return
         ready = {key for model in capabilities.models if model.enabled and model.credential_ready
                  if self._broker_output_format(key := f"{model.provider}/{model.model_id}", model) is not None}
-        names = ", ".join(_FIXED_MODEL_LABELS[model_key] for model_key in _IMAGE_MODEL_KEYS if model_key in ready)
+        names = ", ".join(self._model_label(model_key) for model_key in self._catalogue_model_keys() if model_key in ready)
         self._publish("broker_status", f"사용 가능 · {names}" if capabilities.enabled and names else
             "점검 중에는 접수만 가능합니다. 점검 종료 후 생성 가능 여부를 다시 확인합니다."
             if queueing else
             "이미지 생성 준비 중입니다. 서버의 모델 설정과 API 키 등록 상태를 확인하세요.")
 
     def _catalogue_model_keys(self) -> list[str]:
-        return list(_IMAGE_MODEL_KEYS)
+        keys = list(_OFFLINE_IMAGE_MODEL_KEYS)
+        if self._capabilities is not None:
+            for model in self._capabilities.models:
+                key = f"{model.provider}/{model.model_id}"
+                if key not in keys and self._broker_output_format(key, model) is not None:
+                    keys.append(key)
+        return keys
+
+    def _model_label(self, key: str) -> str:
+        model = self._advertised_model(self._capabilities, key)
+        return _FIXED_MODEL_LABELS.get(key, model.display_name if model else key)
 
     @staticmethod
     def _advertised_model(capabilities: Any, key: str) -> Any:
@@ -919,11 +957,11 @@ class HMBImageGeneration(SuccessFailureNode):
 
     @staticmethod
     def _broker_output_format(key: str, model: Any) -> str | None:
-        if key == _SEEDREAM_55_KEY and "png" in model.output_formats:
-            return "png"
-        if key == _NANO_BANANA_3_KEY and model.provider_request_contract == GOOGLE_NATIVE_CONTRACT:
+        if model.provider_request_contract == GOOGLE_NATIVE_CONTRACT:
             return "native"
-        return None
+        if key == _NANO_BANANA_3_KEY or model.provider_request_contract:
+            return None
+        return model_defaults(model).get("output_format", model.output_formats[0])
 
     def _update_model_choices(self) -> None:
         self._set_choices("model_id", self._catalogue_model_keys())
@@ -937,12 +975,19 @@ class HMBImageGeneration(SuccessFailureNode):
             # ID dropdown. Keep those input edges and values, show one selector.
             canonical.update_ui_options({"hide": True, "hide_property": True})
         selected = str(self.get_parameter_value("model_id"))
-        labels = {_FIXED_MODEL_LABELS[key]: key for key in _IMAGE_MODEL_KEYS}
+        labels = {}
+        label = f"{self._model_label(selected)} (기존 결과 조회)"
+        for key in self._catalogue_model_keys():
+            name = self._model_label(key)
+            if name in labels:
+                name = f"{name} ({key})"
+                while name in labels:
+                    name += " ·"
+            labels[name] = key
+            if selected == key:
+                label = name
         self._model_label_keys = labels
         self._set_choices("image_model", labels)
-        label = _FIXED_MODEL_LABELS.get(selected, selected)
-        if selected not in _IMAGE_MODEL_KEYS:
-            label = f"{label} (기존 결과 조회)"
         self._syncing_model_label = True
         try:
             self._write_ui_value("image_model", label)
@@ -984,7 +1029,8 @@ class HMBImageGeneration(SuccessFailureNode):
         return result
 
     def _ui_option_specs(self, key: str, profile: Any) -> tuple[Any, ...]:
-        if profile is not None and profile.option_schema_revision:
+        if profile is not None and (profile.option_schema_revision
+                                    or self._advertised_model(self._capabilities, key) is not None):
             return profile.options
         builtin = _BUILTIN_PROFILES.get(key)
         return builtin.options if builtin is not None else ()
@@ -1144,7 +1190,7 @@ class HMBImageGeneration(SuccessFailureNode):
                     choices = available.get(name, ())
                     current = self.get_parameter_value(name)
                     core[name] = defaults.get(name, current if not choices or current in choices else choices[0])
-                if profile is None and key in _IMAGE_MODEL_KEYS:
+                if profile is None and key in _OFFLINE_IMAGE_MODEL_KEYS:
                     core["output_format"] = "png"
             if profile is not None:
                 self._set_choices("task", profile.tasks)
@@ -1152,10 +1198,13 @@ class HMBImageGeneration(SuccessFailureNode):
             for name in ("ratio", "image_size"):
                 choices = available.get(name, ())
                 self._set_choices(name, choices)
-                if choices and key in _IMAGE_MODEL_KEYS and core.get(name) not in choices:
+                if choices and key in self._catalogue_model_keys() and core.get(name) not in choices:
                     core[name] = defaults.get(name, choices[0])
-            if key == _SEEDREAM_55_KEY:
+            if key == _SEEDREAM_55_KEY and profile is None:
                 self._set_choices("output_format", ["png"])
+                core["output_format"] = "png"
+            elif profile is not None and core.get("output_format") not in profile.output_formats:
+                core["output_format"] = defaults.get("output_format", profile.output_formats[0])
             for name, value in view.get("core", {}).items():
                 self._write_ui_value(name, value)
             self._write_ui_value("auto_image_resize", view.get("auto_image_resize", True))
@@ -1174,8 +1223,8 @@ class HMBImageGeneration(SuccessFailureNode):
             self._sync_model_label()
             self._publish_selected_model_status(key)
             self.hide_parameter_by_name("task")
-            (self.hide_parameter_by_name if key in _IMAGE_MODEL_KEYS or key in _BUILTIN_PROFILES
-             else self.show_parameter_by_name)("output_format")
+            fixed_format = profile is None or len(profile.output_formats) <= 1
+            (self.hide_parameter_by_name if fixed_format else self.show_parameter_by_name)("output_format")
             # Reuse other models' controls, but discard superseded descriptors
             # of this model after hiding them. Schema refreshes stay bounded.
             for name, binding in tuple(self._option_bindings.items()):
@@ -1329,18 +1378,42 @@ class HMBImageGeneration(SuccessFailureNode):
             self._remember_model()
             self._store_model_settings()
 
+    def _gallery_job_settled(self, job_id: str) -> bool:
+        ranges = self._settled_gallery_jobs.get(job_id[:24], ())
+        sequence = int(job_id[24:], 16)
+        index = bisect_left(ranges, sequence, key=lambda span: span[1])
+        return index < len(ranges) and ranges[index][0] <= sequence
+
+    def _settle_gallery_job(self, job_id: str | None) -> None:
+        if job_id is None:  # Native button or workflow execution
+            return
+        self._inflight_gallery_jobs.discard(job_id)
+        # A 96-bit random mount ID and an unsigned 32-bit sequence still fit
+        # the existing 32-hex command and broker idempotency key. Merge only
+        # adjacent receipts, never a missing or still-running request.
+        ranges = self._settled_gallery_jobs.setdefault(job_id[:24], [])
+        sequence = int(job_id[24:], 16)
+        index = bisect_left(ranges, sequence, key=lambda span: span[1])
+        if index < len(ranges) and ranges[index][0] <= sequence:
+            return
+        left = index - 1 if index and ranges[index - 1][1] == sequence - 1 else index
+        right = index + 1 if index < len(ranges) and ranges[index][0] == sequence + 1 else index
+        start = ranges[left][0] if left < index else sequence
+        end = ranges[index][1] if right > index else sequence
+        ranges[left:right] = [(start, end)]
+
     def _schedule(self, action: str, details: Any, *, gallery_job_id: str | None = None,
                   billing_action: dict[str, Any] | None = None) -> NodeMessageResult:
         with self._operation_lock:
             operation = None
             try:
                 if gallery_job_id is not None and (gallery_job_id in self._generation_cards
-                        or gallery_job_id in self._acknowledged_gallery_jobs):
+                        or gallery_job_id in self._inflight_gallery_jobs or self._gallery_job_settled(gallery_job_id)):
                     self._publish_gallery()
                     return NodeMessageResult(success=True, details="Image request already acknowledged.",
                         response=details, altered_workflow_state=False)
                 if gallery_job_id is not None:
-                    self._acknowledged_gallery_jobs.append(gallery_job_id)
+                    self._inflight_gallery_jobs.add(gallery_job_id)
                 if billing_action is not None and not self._billing_current(billing_action):
                     raise ImageGenerationError("정산 대상이 변경되었습니다. 다시 확인하세요.", code="IMAGE_ACCOUNTING_CHANGED")
                 loop = self.engine.event_manager.event_loop
@@ -1356,6 +1429,7 @@ class HMBImageGeneration(SuccessFailureNode):
             except Exception as exc:
                 message = str(exc) if isinstance(exc, ImageGenerationError) else "Engine is not ready. Retry after the workflow opens."
                 if action == "run" and operation is None:
+                    self._settle_gallery_job(gallery_job_id)
                     self._update_generation_card(gallery_job_id or "img-" + uuid4().hex, "failed", message)
                     self._publish_gallery()
                 return NodeMessageResult(success=False, details=message,
@@ -1439,7 +1513,6 @@ class HMBImageGeneration(SuccessFailureNode):
         if action != "connect":
             records, primary = self._recovery_records()
             checkpoint = self._checkpoint_for_action(action, records, primary, other_images_running=other_images_running)
-            occupied = self._occupied_image_slots(records)
             if checkpoint is not None:
                 action = "retrieve"
                 request_id = checkpoint["client_request_id"]
@@ -1449,10 +1522,6 @@ class HMBImageGeneration(SuccessFailureNode):
                 request_id = gallery_job_id or "img-" + uuid4().hex
                 if request_id in records or request_id in self._active_operations:
                     return None
-            # A stopped/ambiguous request still owns one slot. Retrieving it
-            # reuses that slot and never issues a second provider submission.
-            if request_id not in occupied and len(occupied) >= _IMAGE_CONCURRENCY_LIMIT:
-                raise ImageGenerationError("동시에 최대 5개의 이미지를 생성할 수 있습니다. 진행 중인 작업이 끝나거나 기존 작업 결과를 확인한 뒤 다시 시도하세요.")
         inputs = self._capture_inputs() if action == "run" else None
         if inputs is not None:
             # Only a new job needs a billing selection. Recovery keeps the
@@ -1489,6 +1558,7 @@ class HMBImageGeneration(SuccessFailureNode):
             self._native_operation = None
         if operation.action == "connect" or self._deleted:
             return
+        self._settle_gallery_job(operation.gallery_job_id)
         if state == "succeeded":
             self._generation_cards.pop(operation.card_id, None)
             self._completed_gallery_jobs.append(operation.card_id)
@@ -1703,10 +1773,8 @@ class HMBImageGeneration(SuccessFailureNode):
         selected = inputs["model_id"]
         if not isinstance(selected, str) or selected.count("/") != 1:
             raise ImageGenerationError("Select an image model from the Broker catalogue.")
-        if selected not in _IMAGE_MODEL_KEYS:
-            raise ImageGenerationError(
-                f"새 이미지 생성에는 {_NANO_BANANA_3_LABEL} 또는 {_SEEDREAM_55_LABEL}를 선택하세요. 기존 결과는 조회할 수 있습니다.",
-                code="IMAGE_MODEL_REQUIRED")
+        # Saved model IDs may predate or outlive locally cached profiles.
+        # Only this invocation's fresh Broker catalogue authorizes a submission.
         inputs["model_options"] = deepcopy(self._model_views.get(selected, {}).get("options", {}))
         inputs["auto_image_resize"] = self.get_parameter_value("auto_image_resize")
         inputs["provider"], inputs["model_id"] = selected.split("/", 1)
@@ -1745,7 +1813,7 @@ class HMBImageGeneration(SuccessFailureNode):
         """Prepare using the exact live Broker profile, before reading references."""
         inputs = deepcopy(inputs)
         key = f"{inputs['provider']}/{inputs['model_id']}"
-        label = _FIXED_MODEL_LABELS[key]
+        label = _FIXED_MODEL_LABELS.get(key, key)
         model = HMBImageGeneration._advertised_model(capabilities, key)
         if model is None:
             raise ImageGenerationError(f"{label} 모델이 현재 Broker에 등록되지 않았습니다.", code="IMAGE_MODEL_REQUIRED")
@@ -1758,6 +1826,10 @@ class HMBImageGeneration(SuccessFailureNode):
         if output is None:
             raise ImageGenerationError(f"{label} 모델의 이미지 출력 계약이 준비되지 않았습니다.",
                 code="IMAGE_NATIVE_CONTRACT_REQUIRED" if key == _NANO_BANANA_3_KEY else "IMAGE_OPTION_UNSUPPORTED")
+        if output != "native":
+            output = inputs["output_format"] or output
+            if output not in model.output_formats:
+                raise ImageGenerationError(f"{label}에서 선택한 출력 형식을 지원하지 않습니다.", code="IMAGE_OPTION_UNSUPPORTED")
         if inputs["task"] not in model.tasks:
             raise ImageGenerationError(f"{label}에서 선택한 Task를 지원하지 않습니다.", code="IMAGE_OPTION_UNSUPPORTED")
         defaults = model_defaults(model)
@@ -1954,9 +2026,9 @@ class HMBImageGeneration(SuccessFailureNode):
                     "provider": invocation.provider, "model_id": invocation.model_id,
                     "client_request_id": invocation.client_request_id, "task_id": invocation.client_request_id,
                     "status": "submitting", "output_path": output, "billing": dict(inputs["billing"])}
-                if invocation.payload().get("provider_request_contract"):
-                    checkpoint["provider_request_contract"] = invocation.payload()["provider_request_contract"]
-                if frozen_inputs["image_size"] == "8K":
+                if frozen_inputs.get("provider_request_contract"):
+                    checkpoint["provider_request_contract"] = frozen_inputs["provider_request_contract"]
+                if invocation.provider == "google" and invocation.model_id == NANO_BANANA_3_ID and frozen_inputs["image_size"] == "8K":
                     checkpoint["image_size"] = "8K"
                 if getattr(caps, "_queue_admission", None) is not None:
                     checkpoint["queue_only_headers"] = json.loads(invocation._queue_headers_json)

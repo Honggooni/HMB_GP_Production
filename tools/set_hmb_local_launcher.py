@@ -24,6 +24,7 @@ PRODUCT = "HMB_GP_Production"
 REVIEWED_LOCAL_DESKTOPS = ("0.34.0", "0.35.0")
 RECEIPT = ".hmb-install-receipt.json"
 STABLE = "Start-HMB.cmd"
+SILENT = "Start-HMB.lnk"
 RESET_UPDATE = "Reset-Desktop-Download.cmd"
 MARKER = b"@rem HMB approved Local release launcher\r\n"
 RUNNER = "verify_and_start.py"
@@ -41,6 +42,7 @@ DESKTOP_EXE = "griptape-nodes-desktop.exe"
 ENGINE = "resources/engine-bundle"
 EDITOR = f"{ENGINE}/python/Lib/site-packages/griptape_nodes_editor_dist/editor"
 PYTHON = f"{ENGINE}/python/python.exe"
+GUI_PYTHON = f"{ENGINE}/python/pythonw.exe"
 VELOPACK_ADDON = "resources/app.asar.unpacked/.webpack/main/native_modules/lib/native/velopack_nodeffi_win_x64_msvc.node"
 CANONICAL_FILES = (
     DESKTOP_EXE, "resources/app.asar", PYTHON, f"{EDITOR}/index-editor.html",
@@ -322,13 +324,22 @@ def private_editor_binding(gold, record):
     return binding
 
 
-def verify_private_editor(binding, receipt, gold):
+def verify_private_editor(binding, receipt, gold, *, vendor_required=True):
     vendor = Path(os.environ["LOCALAPPDATA"]).absolute() / "ai.griptape.nodes.desktop"
     patch_sha = (receipt.get("native_editor_patch") or {}).get("candidate_sha256")
     if patch_sha and patch_sha != binding["overlay_sha256"]:
-        raise ValueError("The installed Local library requires a different editor overlay.")
+        # Only a candidate separately approved against this exact Local receipt
+        # may use a different editor. The installed vendor patch is untouched.
+        approved = binding.get("transition_approval", {})
+        if (approved.get("installed_overlay") != patch_sha or approved.get("tested_overlay") != binding["overlay_sha256"]
+                or approved.get("manifest") != receipt["source_manifest_sha256"]
+                or not SHA256.fullmatch(approved.get("preflight", ""))
+                or not SHA256.fullmatch(approved.get("desktop_evidence", ""))):
+            raise ValueError("The installed Local library requires a different editor overlay.")
     verified_gold = {**binding["editor_files"], **binding.get("recovery_files", {})}
     for root, records in ((gold, verified_gold), (vendor, binding["vendor_files"])):
+        if root == vendor and not vendor_required:
+            continue
         if root.resolve() != root:
             raise ValueError(f"The approved HMB Desktop path is redirected: {root}")
         for name, expected in records.items():
@@ -338,6 +349,172 @@ def verify_private_editor(binding, receipt, gold):
                     raise DesktopUpgradeRequired(f"Griptape Desktop was updated. Verify the new engine and editor before starting HMB: {name}")
                 raise ValueError(f"The approved HMB Desktop file is missing or changed: {name}")
     return vendor / "current", (gold / EDITOR).parent
+
+
+def _isolated_files(gold, binding, receipt):
+    """Read only the approved recovery source. Never copy a running Desktop's user data."""
+    _, editor = verify_private_editor(binding, receipt, gold, vendor_required=False)
+    recovery = binding["recovery_files"]
+    helper = gold / "hmb_desktop_recovery.py"
+    if digest(helper) != recovery[helper.name]:
+        raise ValueError("The HMB recovery helper changed.")
+    tools = runpy.run_path(str(helper))
+    expected = {**binding["vendor_files"], **recovery, "hmb_start_desktop.py": binding["helper_sha256"]}
+    files, entry, version, _ = tools["_approved_source"](gold, expected)
+    if (version != binding["desktop_version"] or version not in REVIEWED_LOCAL_DESKTOPS
+            or files.get(GUI_PYTHON) != binding["gui_python_sha256"]):
+        raise ValueError("The retained Desktop version or GUI interpreter differs from the reviewed host.")
+    return files, entry, editor, tools
+
+
+def isolated_runtime(gold, binding, receipt, *, prepare=False):
+    """Separate current/ and packages/ from Velopack's mutable vendor installation."""
+    files, entry, editor, tools = _isolated_files(gold, binding, receipt)
+    home = gold.parent.parent
+    # Short paths are important for the embedded Python distribution on Windows.
+    root = home / "isolated" / binding["recovery_files"]["hmb-recovery-inventory.json"][:16] / "ai.griptape.nodes.desktop"
+    if root.resolve() != root:
+        raise ValueError("The HMB runtime directory is redirected.")
+    installed = {"Update.exe": "Squirrel.exe", DESKTOP_EXE: "griptape-nodes-desktop_ExecutionStub.exe"}
+    if prepare and not root.exists():
+        import shutil
+
+        root.parent.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=root.parent, prefix=".stage-") as scratch:
+            pending = Path(scratch) / "host"
+            pending.mkdir()
+            tools["_stage"](gold, entry, files, pending / "current")
+            for name, source in installed.items():
+                tools["_path_info"](gold / source)
+                shutil.copyfile(gold / source, pending / name)
+                if digest(pending / name) != binding["files"][name]:
+                    raise ValueError(f"Desktop installer changed: {name}")
+            try:
+                pending.rename(root)
+            except FileExistsError:
+                pass
+    tools["_path_info"](root, directory=True)
+    current = root / "current"
+    tools["_path_info"](current, directory=True)
+    for name in installed:
+        tools["_path_info"](root / name)
+        if digest(root / name) != binding["files"][name]:
+            raise ValueError(f"The retained Desktop installer changed: {name}")
+    # Check the entire package, including Python, SDK, editor and native modules.
+    _verify_runtime_tree(current, files)
+    return current, editor
+
+
+def _verify_runtime_tree(current, files):
+    # Resolve the root once. Check each directory entry before descending;
+    # resolving 20,000 deep paths separately dominates cold startup on Windows.
+    import stat
+
+    pending = [(current, "")]
+    unseen = set(files)
+    while pending:
+        parent, prefix = pending.pop()
+        with os.scandir(parent) as entries:
+            for row in entries:
+                name = prefix + row.name
+                info = row.stat(follow_symlinks=False)
+                if (getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                        or stat.S_ISLNK(info.st_mode)):
+                    raise ValueError(f"The retained Desktop path is redirected: {name}")
+                if stat.S_ISDIR(info.st_mode):
+                    pending.append((row.path, name + "/"))
+                    continue
+                if not stat.S_ISREG(info.st_mode) or name not in unseen or digest(Path(row.path)) != files[name]:
+                    raise ValueError(f"The retained Desktop file changed: {name}")
+                unseen.remove(name)
+    if unseen:
+        raise ValueError(f"The retained Desktop file is missing: {min(unseen)}")
+
+
+def _verify_baseline(gold, binding, receipt):
+    """A first selection still requires the original vendor comparison."""
+    try:
+        verify_private_editor(binding, receipt, gold)
+        return
+    except DesktopUpgradeRequired:
+        # After a vendor update, allow the exact previously enrolled private
+        # host to remain the fallback, never an arbitrary replacement.
+        home = gold.parent.parent
+        stable = home / STABLE
+        if not stable.is_file() or stable.resolve() != stable:
+            raise
+        identities = re.findall(rb'%~dp0launchers\\(all-[a-f0-9]{16})\\verify_and_start\.py"', stable.read_bytes())
+        if len(identities) != 1:
+            raise
+        selected = home / "launchers" / identities[0].decode("ascii")
+        if any(path.resolve() != path for path in (selected, selected / RUNNER, selected / SPEC)):
+            raise
+        baseline = (selected / SPEC).read_bytes()
+        previous = json.loads(baseline)
+        if (previous.get("mode") != "all" or not previous.get("private_editor")
+                or previous.get("gold") != gold.name
+                or launcher_identity(previous, (selected / RUNNER).read_bytes(), baseline) != selected.name
+                or any(previous["canonical_host"].get(key) != value for key, value in binding.items())):
+            raise
+
+
+def _bind_isolated(gold, binding, receipt):
+    from hmb_desktop_recovery import INVENTORY
+    from prepare_hmb_local_host import verified_host
+
+    verified_host(gold, json.loads((gold / "hmb-host.json").read_bytes()))
+    recovery = binding.get("recovery_files", {})
+    if recovery.get("hmb_desktop_recovery.py") != digest(Path(__file__).with_name("hmb_desktop_recovery.py")):
+        raise ValueError("A reviewed Desktop with the approved recovery helper is required.")
+    if (gold / INVENTORY).resolve() != gold / INVENTORY or digest(gold / INVENTORY) != recovery[INVENTORY]:
+        raise ValueError("The Desktop recovery inventory changed.")
+    gui = gold / GUI_PYTHON
+    binding["gui_python_sha256"] = json.loads((gold / INVENTORY).read_bytes())["files"][GUI_PYTHON]
+    if gui.resolve() != gui or digest(gui) != binding["gui_python_sha256"]:
+        raise ValueError("The reviewed GUI interpreter is missing or changed.")
+    isolated_runtime(gold, binding, receipt, prepare=True)
+
+
+def _approved_transition(gold, library, receipt, candidate, package, preflight, evidence, standard):
+    """Admit only an exact package, editor, Local manifest and completed Desktop/SDK checks."""
+    from hmb_griptape_update_preflight import (desktop_evidence_scope, inspect_candidate, product_digest,
+                                                runtime_source_digest, standard_identity)
+    from hmb_review_upstream import REVIEWED_DESKTOP_SHA256
+    from hmb_team_desktop_compatibility import verified_profile
+
+    candidate = candidate.absolute()
+    if (candidate.parent != gold.parent or candidate.resolve() != candidate
+            or not re.fullmatch(r"desktop-\d+\.\d+\.\d+-[0-9a-f]{8}-[0-9a-f]{8}", candidate.name)):
+        raise ValueError("The next Desktop must be a prepared host under the same HMB installation.")
+    version = desktop_version(candidate)
+    if (version not in REVIEWED_DESKTOP_SHA256 or not candidate.name.startswith(f"desktop-{version}-")
+            or tuple(map(int, version.split("."))) <= tuple(map(int, desktop_version(gold).split(".")))):
+        raise ValueError("Only a newer reviewed Desktop can be queued for the next start.")
+    manifest_sha = receipt["source_manifest_sha256"]
+    runtime = runtime_source_digest(library)
+    if runtime != runtime_source_digest():
+        raise ValueError("The checked HMB source differs from the installed library.")
+    source, standard_id = product_digest(), standard_identity(standard)
+    profile = verified_profile(preflight, evidence, package, (version, REVIEWED_DESKTOP_SHA256[version]),
+                               standard_id, source, runtime, manifest_sha)
+    inspected = inspect_candidate(candidate)
+    if (not inspected["editor_overlay"] or desktop_evidence_scope(inspected, standard_id, source, runtime)
+            != json.loads(preflight.read_bytes())["desktop_evidence_scope"] or digest(preflight) != profile["preflight_sha256"]):
+        raise ValueError("The staged Desktop differs from the tested HMB host.")
+    record = json.loads((candidate / "hmb-host.json").read_bytes())
+    binding = private_editor_binding(candidate, record)
+    if (record["package_sha256"] != profile["desktop_package_sha256"]
+            or binding["overlay_sha256"] != profile["overlay_sha256"]):
+        raise ValueError("The candidate host differs from its package or editor approval.")
+    binding["transition_approval"] = {
+        "installed_overlay": (receipt.get("native_editor_patch") or {}).get("candidate_sha256"),
+        "tested_overlay": profile["overlay_sha256"], "manifest": manifest_sha,
+        "preflight": profile["preflight_sha256"], "desktop_evidence": profile["desktop_evidence_sha256"],
+    }
+    _bind_isolated(candidate, binding, receipt)
+    return {"gold": candidate.name, "binding": binding, "manifest_sha256": manifest_sha,
+            "desktop_evidence_sha256": profile["desktop_evidence_sha256"],
+            "preflight_sha256": profile["preflight_sha256"]}
 
 
 def verify_updated_local_stock(binding: dict) -> Path:
@@ -718,15 +895,127 @@ def verify_running_hmb_library(library, env, *, wait_seconds=90, started_at=None
     raise LibraryRegistrationError("Griptape 로컬 엔진에서 HMB 등록을 아직 확인하지 못했습니다. Engine 상태와 Libraries 목록을 확인하세요.")
 
 
-def launch_current(current, helper, editor_dist=None, *, local_updates=False, registration=None):
+def _pending_transition(selection, receipt, directory):
+    candidate = selection.get("next_host")
+    if not candidate or candidate["manifest_sha256"] != receipt["source_manifest_sha256"]:
+        return None
+    # A terminated or failed first launch cannot loop. Re-enrolment after
+    # review creates a new launcher identity when the tested pair changes.
+    marker = directory / "next-host-failed"
+    if marker.resolve() != marker or marker.exists():
+        return None
+    return candidate
+
+
+def _checked_runtime(gold, binding, receipt):
+    helper = approved_helper(binding, gold, gold / PYTHON)
+    current, editor = isolated_runtime(gold, binding, receipt)
+    return current, helper, editor
+
+
+def _run_protected(selection, gold, receipt, registration, *, verify_only):
+    if registration is None:
+        raise LibraryRegistrationError("The protected HMB launcher requires verified registration.")
+    directory = Path(__file__).resolve().parent
+    next_host = _pending_transition(selection, receipt, directory)
+    if next_host:
+        candidate = gold.parent / next_host["gold"]
+        marker = directory / "next-host-failed"
+        if not verify_only:
+            with marker.open("xb") as output:
+                output.write(next_host["preflight_sha256"].encode("ascii"))
+        try:
+            if candidate.parent != gold.parent or candidate.resolve() != candidate:
+                raise ValueError("The selected candidate is redirected.")
+            runtime = _checked_runtime(candidate, next_host["binding"], receipt)
+            if verify_only:
+                return
+            result = launch_current(*runtime, registration=registration, isolated=True)
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError) as error:
+            if verify_only:
+                raise
+            # Never stop a potentially active Desktop or open a second copy.
+            # If startup reached the UI, the original environment is selected
+            # on the next launch after the user quits.
+            try:
+                _ensure_closed_hidden()
+            except (RuntimeError, OSError, subprocess.SubprocessError):
+                raise LibraryRegistrationError(
+                    "새 HMB 환경 확인에 실패했습니다. 현재 작업을 종료한 뒤 다음 실행에서 이전 환경을 엽니다."
+                ) from error
+        else:
+            if result == 0:
+                marker.unlink()
+            return result
+    runtime = _checked_runtime(gold, selection["canonical_host"], receipt)
+    if not verify_only:
+        return launch_current(*runtime, registration=registration, isolated=True)
+
+
+def _ensure_closed_hidden():
+    # The signed-off helper inside a retained older host may predate
+    # CREATE_NO_WINDOW. Keep its same process-level guard without opening cmd.
+    tasks = subprocess.check_output([str(Path(os.environ["SystemRoot"]) / "System32/tasklist.exe"),
+                                     "/fi", f"IMAGENAME eq {DESKTOP_EXE}", "/fo", "csv", "/nh"],
+                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=10)
+    if f'"{DESKTOP_EXE}"'.encode("ascii") in tasks.lower():
+        raise RuntimeError("Save your work and close the running Griptape Desktop before starting HMB.")
+
+
+def _official_link_command(vendor):
+    """Keep the exact, already verified user association for this launch only."""
+    import winreg
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _LINK_COMMAND, access=winreg.KEY_READ) as key:
+        value, kind = winreg.QueryValueEx(key, "")
+    if kind != winreg.REG_SZ or os.path.normcase(value) != os.path.normcase(f'"{vendor / DESKTOP_EXE}" "%1"'):
+        raise ValueError("The gtn: handler changed before launch.")
+    return value
+
+
+_LINK_COMMAND = r"Software\Classes\gtn\shell\open\command"
+
+
+def _restore_official_link(verify, vendor, retained, original):
+    """Undo only Electron's own substitution of our retained stub for the official one.
+
+    Do not create keys, change UserChoice, write machine settings or replace a
+    third-party handler. The original command is kept only in this process.
+    """
+    import winreg
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _LINK_COMMAND, access=winreg.KEY_READ) as key:
+        observed = winreg.QueryValueEx(key, "")
+    if observed == (original, winreg.REG_SZ):
+        return
+    expected = f'"{retained / DESKTOP_EXE}" "%1"'
+    if observed[1] != winreg.REG_SZ or os.path.normcase(observed[0]) != os.path.normcase(expected):
+        raise ValueError("The gtn: handler changed independently. It has been preserved.")
+    verify(retained)
+    stub = vendor / DESKTOP_EXE
+    if (not stub.is_file() or stub.resolve() != stub or
+            os.path.normcase(original) != os.path.normcase(f'"{stub}" "%1"')):
+        raise ValueError("The original Desktop protocol launcher is unavailable.")
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _LINK_COMMAND,
+                        access=winreg.KEY_READ | winreg.KEY_SET_VALUE) as key:
+        if winreg.QueryValueEx(key, "") != observed:
+            raise ValueError("The gtn: handler changed during startup. It has been preserved.")
+        winreg.SetValueEx(key, "", 0, winreg.REG_SZ, original)
+    verify(vendor)
+
+
+def launch_current(current, helper, editor_dist=None, *, local_updates=False, registration=None, isolated=False):
     # Reuse the reviewed host helper's process and protocol checks. Velopack
     # requires the real executable inside its canonical current directory.
     checks = runpy.run_path(str(helper))
     settings = Path(os.environ["APPDATA"]) / "Griptape Nodes/settings.json"
     if settings.exists() and json.loads(settings.read_bytes()).get("localEnginePath"):
         raise ValueError("Desktop is configured for a custom engine. Use the existing Desktop shortcut.")
-    checks["ensure_desktop_closed"]()
-    checks["verify_protocol"](current.parent)
+    if isolated:
+        _ensure_closed_hidden()
+        vendor = Path(os.environ["LOCALAPPDATA"]).absolute() / "ai.griptape.nodes.desktop"
+        checks["verify_protocol"](vendor)
+    else:
+        checks["ensure_desktop_closed"]()
+        checks["verify_protocol"](current.parent)
     if editor_dist is not None:
         try:
             if local_updates:
@@ -739,8 +1028,12 @@ def launch_current(current, helper, editor_dist=None, *, local_updates=False, re
         except LocalDesktopReviewRequired:
             raise
         except (OSError, ValueError, RuntimeError) as error:
+            if isolated:
+                raise ValueError("The retained HMB host has an unapproved pending update.") from error
             raise DesktopUpgradeRequired(str(error)) from error
     env = dict(os.environ)
+    if isolated:
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
     if local_updates:
         env.pop("GTN_DESKTOP_DISABLE_UPDATES", None)
         env.pop("GRIPTAPE_NODES_EDITOR_DIST", None)
@@ -755,30 +1048,193 @@ def launch_current(current, helper, editor_dist=None, *, local_updates=False, re
         subprocess.Popen([str(current / DESKTOP_EXE)], cwd=working_dir, env=env)
         return 0
     library, manifest_sha, tools = registration
-    auth = {}
+    link_command = None
     try:
-        with tools["ensure_hmb_registration"](library, manifest_sha, confirm=confirm_library_registration) as status:
-            if status["status"] == "cancelled":
-                return 0
-            use_auth = local_updates and desktop_version(current) in REVIEWED_LOCAL_DESKTOPS
-            if use_auth:
-                token = _desktop_mcp_token(env, tools)
-            started_at = datetime.now(timezone.utc)
-            process = subprocess.Popen([str(current / DESKTOP_EXE)], cwd=working_dir, env=env)
-            if use_auth:
-                auth = dict(desktop=process, current=current, token=token)
-    except (OSError, ValueError, RuntimeError) as error:
-        raise LibraryRegistrationError(f"HMB 라이브러리 등록을 복구하지 못했습니다.\n{error}") from error
-    if editor_dist is not None or local_updates:
+        auth = {}
         try:
-            verify_running_hmb_library(library, env, started_at=started_at, **auth)
-        except _DesktopClosedDuringStartup:
-            print("HMB registration check cancelled. Desktop was closed during startup.")
-    return 0
+            with tools["ensure_hmb_registration"](library, manifest_sha, confirm=confirm_library_registration) as status:
+                if status["status"] == "cancelled":
+                    return 0
+                use_auth = (local_updates or isolated) and desktop_version(current) in REVIEWED_LOCAL_DESKTOPS
+                if use_auth:
+                    token = _desktop_mcp_token(env, tools)
+                if isolated:
+                    link_command = _official_link_command(vendor)
+                started_at = datetime.now(timezone.utc)
+                process = subprocess.Popen([str(current / DESKTOP_EXE)], cwd=working_dir, env=env)
+                if use_auth:
+                    auth = dict(desktop=process, current=current, token=token)
+        except (OSError, ValueError, RuntimeError) as error:
+            raise LibraryRegistrationError(f"HMB 라이브러리 등록을 복구하지 못했습니다.\n{error}") from error
+        if editor_dist is not None or local_updates:
+            try:
+                verify_running_hmb_library(library, env, started_at=started_at, **auth)
+            except _DesktopClosedDuringStartup:
+                print("HMB registration check cancelled. Desktop was closed during startup.")
+        return 0
+    finally:
+        if link_command is not None:
+            _restore_official_link(checks["verify_protocol"], vendor, current.parent, link_command)
+
+
+def _shortcut_bytes(destination, home, gold, target, *, team=False):
+    """Create a real GUI shortcut. Retain Start-HMB.cmd for command-line audits only."""
+    if destination.resolve() != destination or not destination.parent.is_dir():
+        raise ValueError("The HMB shortcut location is missing or redirected.")
+    powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    script = r"""
+$ErrorActionPreference='Stop'
+$shell=New-Object -ComObject WScript.Shell
+if (Test-Path -LiteralPath $env:HMB_DEST) {
+    $old=$shell.CreateShortcut($env:HMB_DEST)
+    if (($env:HMB_TEAM -eq '1' -or $old.TargetPath -ne $env:HMB_BATCH) -and
+        !($old.Description -eq $env:HMB_LINK_DESCRIPTION -and
+          $old.TargetPath.StartsWith($env:HMB_HOSTS,[StringComparison]::OrdinalIgnoreCase))) {
+        throw 'The existing Windows shortcut does not belong to HMB.'
+    }
+}
+$link=$shell.CreateShortcut($env:HMB_TEMP)
+$link.TargetPath=$env:HMB_GUI
+$link.Arguments='-I -B "'+$env:HMB_RUNNER+'"'
+$link.Description=$env:HMB_LINK_DESCRIPTION
+$link.WorkingDirectory=$env:HMB_HOME
+$link.IconLocation=$env:HMB_ICON+',0'
+$link.Save()
+$check=$shell.CreateShortcut($env:HMB_TEMP)
+if ($check.TargetPath -ne $env:HMB_GUI -or $check.Arguments -ne $link.Arguments) {
+    throw 'The HMB Desktop shortcut failed validation.'
+}
+"""
+    with TemporaryDirectory(dir=destination.parent, prefix=".hmb-link-") as scratch:
+        pending = Path(scratch) / SILENT
+        env = dict(os.environ, HMB_DEST=str(destination), HMB_TEMP=str(pending), HMB_BATCH=str(home / STABLE),
+                   HMB_TEAM="1" if team else "0", HMB_LINK_DESCRIPTION="HMB verified Team launcher" if team else "HMB verified Local launcher",
+                   HMB_GUI=str(gold / GUI_PYTHON), HMB_RUNNER=str(target / RUNNER), HMB_HOME=str(home),
+                   HMB_HOSTS=str(home / "hosts") + os.sep, HMB_ICON=str(gold / DESKTOP_EXE))
+        subprocess.run([str(powershell), "-NoProfile", "-NonInteractive", "-Command", script], env=env,
+                       check=True, timeout=20, capture_output=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        return pending.read_bytes()
+
+
+def _publish_launchers(contents):
+    """Validate all destinations before publishing. Restore only our own writes on failure."""
+    previous = {}
+    for path in contents:
+        if path.resolve() != path or path.exists() and (not path.is_file() or path.stat().st_size > 1024 * 1024):
+            raise ValueError("An HMB shortcut is not a regular file.")
+        previous[path] = path.read_bytes() if path.exists() else None
+        if path.suffix == ".cmd" and previous[path] is not None and not previous[path].startswith(MARKER):
+            raise ValueError("The existing command is not owned by HMB.")
+
+    def replace(path, data, expected):
+        with NamedTemporaryFile(dir=path.parent, prefix=".select-", delete=False) as output:
+            temporary = Path(output.name)
+            output.write(data)
+        try:
+            if path.resolve() != path or (path.read_bytes() if path.exists() else None) != expected:
+                raise ValueError("A shortcut changed during HMB enrollment.")
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+    published = []
+    try:
+        for path, data in contents.items():
+            replace(path, data, previous[path])
+            published.append(path)
+    except BaseException:
+        for path in reversed(published):
+            if path.resolve() == path and path.is_file() and path.read_bytes() == contents[path]:
+                if previous[path] is None:
+                    path.unlink()
+                else:
+                    replace(path, previous[path], contents[path])
+        raise
+
+
+def _stage_private_launcher(launchers, selection, registration_helper):
+    if launchers.resolve() != launchers:
+        raise ValueError("The launcher directory is redirected.")
+    encoded = (json.dumps(selection, indent=2, ensure_ascii=False) + "\n").encode()
+    implementation = Path(__file__).read_bytes()
+    target = launchers / launcher_identity(selection, implementation, encoded)
+    launchers.mkdir(exist_ok=True)
+    if not target.exists():
+        with TemporaryDirectory(dir=launchers) as temp:
+            candidate = Path(temp) / "selected"
+            candidate.mkdir()
+            (candidate / RUNNER).write_bytes(implementation)
+            (candidate / SPEC).write_bytes(encoded)
+            if registration_helper is not None:
+                (candidate / REGISTRATION_HELPER).write_bytes(registration_helper)
+            try:
+                candidate.rename(target)
+            except FileExistsError:
+                pass
+    if target.resolve() != target or (target / RUNNER).read_bytes() != implementation or (target / SPEC).read_bytes() != encoded:
+        raise ValueError("The selected private launcher differs from its receipt.")
+    if registration_helper is not None:
+        checked_registration_helper(target, selection["library_registration_sha256"])
+    return target
+
+
+def _team_runtime(selection):
+    """Pin the approved checkout bytes without creating a Local installer receipt."""
+    library = Path(selection["library"])
+    team = selection["team"]
+    if (library.resolve() != library or (library / RECEIPT).exists()
+            or not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", team["commit"])
+            or not SHA256.fullmatch(team["source_manifest_sha256"])
+            or not RELEASE_VERSION.fullmatch(team["release_version"])
+            or int(team["release_version"].split(".")[-1]) % 2 != 1):
+        raise ValueError("The approved Team Git installation is required.")
+    files = inventory(team["runtime_files"])
+    for name, (size, expected) in files.items():
+        path = library / name
+        if path.resolve() != path or path.stat().st_size != size or digest(path) != expected:
+            raise ValueError(f"Team library changed. Verify and register the updated release: {name}")
+    manifest = "griptape-nodes-library.json"
+    if manifest not in files or json.loads((library / manifest).read_bytes())["metadata"]["library_version"] != team["release_version"]:
+        raise ValueError("The Team library version differs from the approved profile.")
+    return team
+
+
+def publish_team_launcher(library, team, previous, candidate, approved):
+    """Use the two already verified Team profiles. Never replace Local shortcuts."""
+    home = previous.parent.parent
+    if (previous.parent != candidate.parent or previous == candidate
+            or previous.parent.name != "hosts" or home.name != PRODUCT
+            or home.resolve() != home):
+        raise ValueError("The approved pair must use distinct retained HMB hosts.")
+    helper = Path(__file__).with_name(REGISTRATION_HELPER).read_bytes()
+    selection = {"library": str(library), "team": team, "gold": previous.name, "mode": "all",
+                 "private_editor": True, "isolated": True,
+                 "library_registration_sha256": sha256(helper).hexdigest()}
+    _team_runtime(selection)
+
+    def bind(gold):
+        record = json.loads((gold / "hmb-host.json").read_bytes())
+        binding = private_editor_binding(gold, record)
+        _bind_isolated(gold, binding, team)
+        return binding
+
+    selection["canonical_host"] = bind(previous)
+    selection["next_host"] = {"gold": candidate.name, "binding": bind(candidate),
+                              "manifest_sha256": team["source_manifest_sha256"],
+                              "desktop_evidence_sha256": approved["desktop_evidence_sha256"],
+                              "preflight_sha256": approved["preflight_sha256"]}
+    directory = _stage_private_launcher(home / "launchers", selection, helper)
+    programs = Path(os.environ["APPDATA"]) / "Microsoft/Windows/Start Menu/Programs"
+    paths = (home / "Start-HMB-Team.lnk", programs / "HMB Griptape Team.lnk")
+    contents = {link: _shortcut_bytes(link, home, previous, directory, team=True) for link in paths}
+    _team_runtime(selection)
+    _publish_launchers(contents)
+    return paths[0]
 
 
 def select(gold, library, archive=None, archive_sha256=None, *, all_versions=False, manifest=None,
-           private_editor=False, local_updates=False):
+           private_editor=False, local_updates=False, start_menu=False, next_gold=None, next_package=None,
+           next_preflight=None, next_desktop_evidence=None, standard=None):
     from hmb_review_upstream import REVIEWED_DESKTOP_COMPONENTS, REVIEWED_DESKTOP_SHA256
 
     gold, library = gold.absolute(), library.absolute()
@@ -790,6 +1246,11 @@ def select(gold, library, archive=None, archive_sha256=None, *, all_versions=Fal
         raise ValueError("A private editor requires the all-versions Local launcher.")
     if local_updates and not (private_editor and all_versions):
         raise ValueError("Local updates require the verified private-editor launcher.")
+    transition = (next_gold, next_package, next_preflight, next_desktop_evidence, standard)
+    if any(transition) and (not all(transition) or not local_updates):
+        raise ValueError("A protected next host requires the package, completed checks, Desktop evidence and Standard Library.")
+    if start_menu and (not local_updates or os.name != "nt"):
+        raise ValueError("The Windows Start menu shortcut requires a protected Local launcher.")
     if manifest is None:
         if archive is None or digest(archive) != archive_sha256:
             raise ValueError("Local release ZIP differs from the approved SHA-256.")
@@ -826,7 +1287,11 @@ def select(gold, library, archive=None, archive_sha256=None, *, all_versions=Fal
     if all_versions:
         if private_editor:
             binding = private_editor_binding(gold, record)
-            verify_private_editor(binding, receipt, gold)
+            if local_updates:
+                _verify_baseline(gold, binding, receipt)
+                _bind_isolated(gold, binding, receipt)
+            else:
+                verify_private_editor(binding, receipt, gold)
         else:
             binding = canonical_host_binding(gold, record)
             verify_current_desktop(binding, receipt)
@@ -838,43 +1303,26 @@ def select(gold, library, archive=None, archive_sha256=None, *, all_versions=Fal
             selection["library_registration_sha256"] = sha256(registration_helper).hexdigest()
         if local_updates:
             selection["local_updates"] = True
-    encoded = (json.dumps(selection, indent=2, ensure_ascii=False) + "\n").encode()
-    implementation = Path(__file__).read_bytes()
-    target = launchers / launcher_identity(selection, implementation, encoded)
-    launchers.mkdir(exist_ok=True)
-    if not target.exists():
-        with TemporaryDirectory(dir=launchers) as temp:
-            candidate = Path(temp) / "selected"
-            candidate.mkdir()
-            (candidate / RUNNER).write_bytes(implementation)
-            (candidate / SPEC).write_bytes(encoded)
-            if registration_helper is not None:
-                (candidate / REGISTRATION_HELPER).write_bytes(registration_helper)
-            try:
-                candidate.rename(target)
-            except FileExistsError:
-                pass
-    if target.resolve() != target or (target / RUNNER).read_bytes() != implementation or (target / SPEC).read_bytes() != encoded:
-        raise ValueError("The selected private launcher differs from its receipt.")
-    if registration_helper is not None:
-        checked_registration_helper(target, selection["library_registration_sha256"])
+            selection["isolated"] = True
+            if next_gold:
+                selection["next_host"] = _approved_transition(gold, library, receipt, *transition)
+    target = _stage_private_launcher(launchers, selection, registration_helper)
     command = (
         f'"%~dp0hosts\\{gold.name}\\resources\\engine-bundle\\python\\python.exe" -I -B '
         f'"%~dp0launchers\\{target.name}\\{RUNNER}"'
     )
     batch = MARKER + f"@echo off\r\nsetlocal\r\n{command}\r\nif not errorlevel 1 exit /b 0\r\npause\r\nexit /b 1\r\n".encode("ascii")
-    with NamedTemporaryFile(dir=home, prefix=".select-", delete=False) as output:
-        temporary = Path(output.name)
-        output.write(batch)
-    try:
-        os.replace(temporary, stable)
-    finally:
-        temporary.unlink(missing_ok=True)
+    contents = {stable: batch}
     if local_updates:
-        reset = home / RESET_UPDATE
-        if reset.resolve() != reset or reset.exists() and not reset.read_bytes().startswith(MARKER):
-            raise ValueError("The existing Desktop download reset command is not owned by HMB.")
-        reset.write_bytes(MARKER + f"@echo off\r\nsetlocal\r\n{command} --reset-update-download\r\npause\r\n".encode("ascii"))
+        contents[home / RESET_UPDATE] = MARKER + (
+            f"@echo off\r\nsetlocal\r\n{command} --reset-update-download\r\npause\r\n").encode("ascii")
+        if os.name == "nt":
+            contents[home / SILENT] = _shortcut_bytes(home / SILENT, home, gold, target)
+            if start_menu:
+                programs = Path(os.environ["APPDATA"]) / "Microsoft/Windows/Start Menu/Programs"
+                link = programs / "HMB Griptape Local.lnk"
+                contents[link] = _shortcut_bytes(link, home, gold, target)
+    _publish_launchers(contents)
     return stable
 
 
@@ -892,8 +1340,12 @@ def reviewed_selection():
     if selection.get("mode") == "all":
         library = Path(selection["library"])
         try:
-            receipt = read_receipt(library)
-            version = check_all_library(library, selected.parents[1] / APPROVALS, receipt)
+            if "team" in selection:
+                receipt = _team_runtime(selection)
+                version = receipt["release_version"]
+            else:
+                receipt = read_receipt(library)
+                version = check_all_library(library, selected.parents[1] / APPROVALS, receipt)
         except (OSError, KeyError, TypeError, ValueError) as error:
             raise LibraryRegistrationError(f"승인된 HMB 설치 파일을 확인하지 못했습니다. 검증된 설치본을 확인하세요.\n{error}") from error
     else:
@@ -902,7 +1354,11 @@ def reviewed_selection():
     gold = selected.parents[1] / "hosts" / selection["gold"]
     interpreter = gold / "resources/engine-bundle/python/python.exe"
     if interpreter.resolve() != Path(sys.executable).resolve():
-        raise ValueError("The selected Desktop Python changed.")
+        gui = gold / GUI_PYTHON
+        if (selection.get("isolated") is not True or gui.resolve() != gui
+                or gui != Path(sys.executable).resolve()
+                or digest(gui) != selection["canonical_host"].get("gui_python_sha256")):
+            raise ValueError("The selected Desktop Python changed.")
     return version, selection, gold, interpreter, receipt if selection.get("mode") == "all" else None
 
 
@@ -961,25 +1417,38 @@ def run_selected(*, verify_only=False):
         binding = selection["canonical_host"]
         helper = approved_helper(binding, gold, interpreter)
         local_updates = selection.get("local_updates", False)
-        try:
-            if selection.get("private_editor"):
-                current, editor_dist = verify_private_editor(binding, receipt, gold)
-            else:
-                current, editor_dist = verify_current_desktop(binding, receipt), None
-        except DesktopUpgradeRequired as error:
-            if not local_updates:
-                raise
-            try:
-                current = verify_updated_local_stock(binding)
-            except (BadZipFile, OSError, ValueError, KeyError) as stock_error:
-                raise LocalDesktopReviewRequired(f"{error}\n{stock_error}") from stock_error
-            raise LocalDesktopReviewRequired(
-                f"Desktop {desktop_version(current)}의 공식 편집기만 확인되었습니다. "
-                "해당 버전용 HMB 편집기 등록이 필요합니다."
-            ) from error
         registration = approved_registration(selection, receipt)
-        if not verify_only:
-            return launch_current(current, helper, editor_dist, local_updates=local_updates, registration=registration)
+        if selection.get("isolated"):
+            if not verify_only:
+                _ensure_closed_hidden()
+                # A second invocation must not mistake a live first-launch
+                # marker for a crash and start the previous environment.
+                guard = gold / "hmb_desktop_recovery.py"
+                if guard.resolve() != guard or digest(guard) != binding["recovery_files"][guard.name]:
+                    raise ValueError("The protected launcher lock helper changed.")
+                with runpy.run_path(str(guard))["_exclusive_recovery"](gold.parent.parent):
+                    _ensure_closed_hidden()
+                    return _run_protected(selection, gold, receipt, registration, verify_only=False)
+            _run_protected(selection, gold, receipt, registration, verify_only=True)
+        else:
+            try:
+                if selection.get("private_editor"):
+                    current, editor_dist = verify_private_editor(binding, receipt, gold)
+                else:
+                    current, editor_dist = verify_current_desktop(binding, receipt), None
+            except DesktopUpgradeRequired as error:
+                if not local_updates:
+                    raise
+                try:
+                    current = verify_updated_local_stock(binding)
+                except (BadZipFile, OSError, ValueError, KeyError) as stock_error:
+                    raise LocalDesktopReviewRequired(f"{error}\n{stock_error}") from stock_error
+                raise LocalDesktopReviewRequired(
+                    f"Desktop {desktop_version(current)}의 공식 편집기만 확인되었습니다. "
+                    "해당 버전용 HMB 편집기 등록이 필요합니다."
+                ) from error
+            if not verify_only:
+                return launch_current(current, helper, editor_dist, local_updates=local_updates, registration=registration)
         if registration is not None:
             library, manifest_sha, tools = registration
             try:
@@ -988,7 +1457,8 @@ def run_selected(*, verify_only=False):
                 raise LibraryRegistrationError(str(error)) from error
             print(f"HMB library registration: {status['status']}.")
     if verify_only:
-        print(f"Verified HMB Local {version}, launcher mode {selection.get('mode', 'pinned')}.")
+        channel = "Team" if "team" in selection else "Local"
+        print(f"Verified HMB {channel} {version}, launcher mode {selection.get('mode', 'pinned')}.")
         return 0
     return subprocess.run([str(interpreter), "-I", "-B", str(gold / "hmb_start_desktop.py")], check=False).returncode
 
@@ -1037,7 +1507,9 @@ if __name__ == "__main__":
             if args.restore_approved:
                 recover_selected_desktop()
             sys.exit(run_interactive(verify_only=args.verify_only))
-        except (KeyError, OSError, RuntimeError, TypeError, ValueError) as error:
+        except (KeyError, OSError, RuntimeError, TypeError, ValueError, subprocess.SubprocessError) as error:
+            if Path(sys.executable).name.lower() == "pythonw.exe" and not args.verify_only:
+                notify_library_registration_error(f"HMB 시작 전 설치 및 실행 상태를 확인하세요.\n{error}")
             sys.exit(f"HMB was not started. {error}\nVerify the approved HMB Local installation.")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--gold", type=Path, required=True)
@@ -1048,4 +1520,10 @@ if __name__ == "__main__":
     parser.add_argument("--all-versions", action="store_true")
     parser.add_argument("--private-editor", action="store_true")
     parser.add_argument("--local-updates", action="store_true")
+    parser.add_argument("--start-menu", action="store_true", help="Update the owned HMB Griptape Local GUI shortcut")
+    parser.add_argument("--next-gold", type=Path, help="Reviewed newer HMB host for the next launch")
+    parser.add_argument("--next-package", type=Path)
+    parser.add_argument("--next-preflight", type=Path)
+    parser.add_argument("--next-desktop-evidence", type=Path)
+    parser.add_argument("--standard", type=Path)
     print(select(**vars(parser.parse_args())))

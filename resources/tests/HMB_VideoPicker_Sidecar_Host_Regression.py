@@ -17,20 +17,19 @@ ROOT = Path(os.environ.get("HMB_PICKER_TEST_ROOT", str(Path(__file__).resolve().
 sys.path.insert(0, str(ROOT))
 
 
-def main() -> None:
+def check_workspace(name: str) -> None:
     from griptape_nodes.retained_mode.engine import engine_scope
     from griptape_nodes.retained_mode.events.context_events import EnsureWorkflowAndFlowRequest
 
     with tempfile.TemporaryDirectory(prefix="hmb-picker-sidecar-host-") as directory:
         root = Path(directory)
-        workspace = root / "workspace"
+        workspace = root / name
         workspace.mkdir()
         env = {key: str(root / key) for key in (
             "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "LOCALAPPDATA", "APPDATA",
         )}
         env["GTN_CONFIG_WORKSPACE_DIRECTORY"] = str(workspace)
-        blocked = {"griptape_nodes_library": None, "griptape_nodes_library.utils.macro_path_utils": None}
-        with mock.patch.dict(sys.modules, blocked), mock.patch.dict(os.environ, env), mock.patch.object(
+        with mock.patch.dict(os.environ, env), mock.patch.object(
             socket, "create_connection", side_effect=AssertionError("Network forbidden")
         ):
             logging.disable(logging.CRITICAL)
@@ -82,7 +81,16 @@ def main() -> None:
                     picker.HMBVideoPickerLibrary._restore_playblast_bundle(records)
                     assert not target.exists() and not metadata.exists()
                     assert source.is_file(), "Rollback must not remove the source video."
-    print("HMB_PICKER_SIDECAR_HOST=PASS (real host project copy, macro reopen without duplicate, metadata, rollback; 4 output roles, Standard blocked)")
+
+
+def main() -> None:
+    # Keep native SDK modules loaded between isolated engines. Restoring
+    # sys.modules per case would register OpenImageIO's native types twice.
+    blocked = {"griptape_nodes_library": None, "griptape_nodes_library.utils.macro_path_utils": None}
+    with mock.patch.dict(sys.modules, blocked):
+        for name in ("workspace", "workspace {project}"):
+            check_workspace(name)
+    print("HMB_PICKER_SIDECAR_HOST=PASS (real host project copy, macro reopen without duplicate, metadata, rollback; 4 output roles, plain and braced paths, Standard blocked)")
 
 
 if __name__ == "__main__":

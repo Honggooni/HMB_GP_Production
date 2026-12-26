@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 from unittest.mock import patch
+from urllib.parse import quote
 
 ROOT = Path(os.environ.get("HMB_PICKER_TEST_ROOT", Path(__file__).resolve().parents[2])).resolve(strict=True)
 sys.path.insert(0, str(ROOT))
@@ -34,7 +35,9 @@ def expected(path, index):
 
 
 def url(path):
-    return f"http://127.0.0.1:1234/external/{path.as_posix()}?v={path.stat().st_mtime_ns}"
+    # Mirror _external_media_url so '#' in a folder or filename cannot hide the version query.
+    encoded = quote(path.as_posix().lstrip("/"), safe="/:")
+    return f"http://127.0.0.1:1234/external/{encoded}?v={path.stat().st_mtime_ns}"
 
 
 def verify(projects):
@@ -44,7 +47,7 @@ def verify(projects):
     scene.parent.mkdir(parents=True)
     scene.touch()
     images = shot / "image"
-    movie = scene.parent / "sample.mp4"
+    movie = scene.parent / "sample #1.mp4"
     other = projects / "other.mp4"
     render(movie)
     render(other, True)

@@ -369,6 +369,32 @@ class PersonalImageNodeTests(unittest.TestCase):
         self.assertFalse(node._busy)
         return artifact
 
+    def test_stalled_billing_recovers_without_submission(self):
+        import _hmb_shot_basket as basket
+        node = self.node
+
+        async def stall(*args, **kwargs):
+            await asyncio.Event().wait()
+
+        async def scenario():
+            with mock.patch.object(target, "_BILLING_READ_TIMEOUT", .02), \
+                    mock.patch.object(basket, "read_only_shot_catalog", stall):
+                node._billing_loading = True
+                await asyncio.wait_for(node._read_billing_catalog("", node._billing_revision), 1)
+            self.assertFalse(node._billing_loading)
+            self.assertIn("새로고침", node._billing_notice)
+            self.assertFalse(node._billing_view()["ready"])
+            with mock.patch.object(basket, "read_only_shot_catalog",
+                    return_value=dict(projects=[dict(id="superwings12")], available=True,
+                                      project_id="superwings12", tasks=[dict(episode="e201")])):
+                await node._read_billing_catalog("superwings12", node._billing_revision)
+            self.assertEqual(node._billing_projects, {"superwings12":["e201"]})
+            self.assertFalse(node._billing_notice)
+        with mock.patch.object(target, "_asset_billing", return_value=("", "", "")):
+            node._sync_billing_source()
+            asyncio.run(scenario())
+        self.assertFalse(self.backend.created)
+
     def test_billing_manual_choices_freeze_and_recovery(self):
         import _hmb_shot_basket as basket
         node = self.node
@@ -519,18 +545,53 @@ class PersonalImageNodeTests(unittest.TestCase):
         self.assertEqual(self.backend.capability_calls, 1)
         self.node.set_parameter_value("model_id", "future-provider/future-model")
         self.assertEqual(self.backend.capability_calls, 1, "Selecting a cached model repeated network discovery")
-        self.assertEqual(self.node._choices["model_id"].choices, [NANO_KEY, SEEDREAM_KEY])
+        self.assertEqual(self.node._choices["model_id"].choices, [NANO_KEY, SEEDREAM_KEY, "future-provider/future-model"])
+        self.assertEqual(self.node.get_parameter_value("image_model"), "Independent future model")
         self.run_node()
-        self.assertFalse(self.backend.created, "A retired model cannot create a new task")
+        self.assert_success()
+        self.assertEqual(self.backend.created[-1].payload()["model"], "future-model")
+        self.node.set_parameter_value("model_id", "future-provider/not-advertised")
+        self.run_node()
+        self.assertEqual(len(self.backend.created), 1, "An unadvertised model cannot create a new task")
         self.node.set_parameter_value("image_model", NANO_LABEL)
         self.run_node()
         self.assert_success()
-        payload = self.backend.created[0].payload()
+        payload = self.backend.created[-1].payload()
         self.assertEqual(payload["model"], NANO_ID)
         self.assertEqual(payload["provider"], "google")
         self.assertEqual({k: payload[k] for k in BILLING}, BILLING)
         self.assertIs(payload["publish_to_reviews"], False)
         self.assertEqual(payload["persistence_scope"], "personal_local")
+
+    def test_extra_model_collision_option_and_saved_task_require_current_contract(self):
+        self.authored()
+        raw = native_contract(LEGACY_RAW_CAPABILITIES)
+        extra = raw["models"].pop()
+        extra.update(display_name=NANO_LABEL, output_formats=["png", "jpeg", "webp"],
+                     defaults={"output_format":"jpeg"}, option_schema={"schema":protocol.OPTION_SCHEMA,
+                     "revision":"added-v1", "properties":{"scale":{"type":"integer", "default":0}}})
+        raw["additional_models"] = [{"provider":"broken"}, extra]
+        self.backend.capabilities = protocol.parse_capabilities(raw)
+        self.run_node(action="connect")
+        label = NANO_LABEL + " (future-provider/future-model)"
+        self.assertIn(label, self.node._choices["image_model"].choices)
+        self.node.set_parameter_value("image_model", label)
+        self.assertEqual(self.node.get_parameter_value("model_id"), "future-provider/future-model")
+        self.assertEqual(self.node.get_parameter_value("output_format"), "jpeg")
+        self.node.set_parameter_value("output_format", "png")
+        self.node = self.reopen_options_node(self.node)
+        self.assertEqual(self.node.get_parameter_value("model_id"), "future-provider/future-model")
+        self.run_node()
+        self.assert_success()
+        payload = self.backend.created[0].payload()
+        self.assertEqual((payload["provider"], payload["model"], payload["task"], payload["output_format"]),
+                         ("future-provider", "future-model", "text-to-image", "png"))
+        self.assertEqual(payload["model_options"], {"scale":0})
+        raw["additional_models"] = []
+        self.backend.capabilities = protocol.parse_capabilities(raw)
+        self.run_node()
+        self.assertEqual(len(self.backend.created), 1)
+        self.assertIn("등록되지 않았습니다", self.node.get_parameter_value("result_details"))
 
     def test_compact_native_ui_uses_gallery_and_one_image_socket_with_collapsed_status(self):
         header = self.node.get_parameter_by_name("HMB_IMAGE_GENERATION_UI")
@@ -859,6 +920,15 @@ class PersonalImageNodeTests(unittest.TestCase):
             self.assertEqual(self.node._checkpoint(), checkpoint)
             self.assertFalse(self.node._busy)
             bridge._request_json.assert_called_once()
+
+    def test_conflict_without_response_body_retains_only_original_id(self):
+        bridge, checkpoint = self._submit_gallery_http_error(409)
+        self.assertEqual(checkpoint["status"], "submission_unknown")
+        bridge._request_json.side_effect = _BrokerError("not_found", status_code=404)
+        self.run_node()
+        self.assertEqual(self.node._checkpoint(), checkpoint)
+        self.assertEqual(bridge._request_json.call_args.args, ("POST", f"/api/v1/jobs/{checkpoint['client_request_id']}/refresh"))
+        self.assertEqual(bridge._request_json.call_count, 2)
 
     def test_ambiguous_502_recovers_original_image_after_missing_lookup_without_resubmission(self):
         bridge, checkpoint = self._submit_gallery_http_error(502)
@@ -1196,9 +1266,9 @@ class PersonalImageNodeTests(unittest.TestCase):
         self.assertEqual(gallery()["selected_image_id"], original_card)
         self.assertEqual(Path(self.node.parameter_output_values["IMAGE_OUT"].value).read_bytes(), PNG)
 
-    def test_gallery_admission_keeps_five_slots_across_native_requests_and_recovery(self):
+    def test_gallery_admission_submits_beyond_five_with_native_requests_and_recovery(self):
         gallery_name = "HMB_IMAGE_GENERATION_GALLERY"
-        labels = [f"Overlapping image {index}" for index in range(6)]
+        labels = [f"Overlapping image {index}" for index in range(7)]
         ids = [f"{index + 1:032x}" for index in range(9)]
         for label in labels:
             self.backend.create_barriers[label] = (threading.Event(), threading.Event())
@@ -1230,7 +1300,8 @@ class PersonalImageNodeTests(unittest.TestCase):
             with mock.patch.object(self.engine.event_manager, "_event_loop", asyncio.get_running_loop()):
                 try:
                     initial = gallery()
-                    self.assertEqual(initial["generation_limit"], 5)
+                    self.assertTrue(initial["generation_managed"])
+                    self.assertNotIn("generation_limit", initial)
                     self.assertEqual(initial["active_job_count"], 0)
                     self.assertEqual(initial["gallery_runtime_id"], "")
                     for index, label in enumerate(labels[:5]):
@@ -1245,31 +1316,27 @@ class PersonalImageNodeTests(unittest.TestCase):
                     self.assertRegex(full["gallery_runtime_id"], r"^[a-f0-9]{32}$")
                     self.assertGreater(full["gallery_revision"], initial["gallery_revision"])
                     await until(lambda: all(self.backend.create_barriers[label][0].is_set() for label in labels[:5]))
-                    generate(ids[0])
+                    generate(ids[0])  # duplicate acknowledgement while all five are parked
+                    self.node.set_parameter_value("prompt", labels[5])
                     generate(ids[5])
-                    self.assertEqual(card(ids[5])["state"], "failed")
-                    self.assertIn("최대 5개", card(ids[5])["message"])
-                    denied = self.engine.handle_request(button("generate_image"))
-                    self.assertFalse(denied.succeeded())
-                    await self.node.aprocess()
-                    self.assertEqual(len(self.backend.created), 5)
+                    await until(self.backend.create_barriers[labels[5]][0].is_set)
+                    self.assertEqual(card(ids[5])["state"], "generating")
+                    self.assertEqual(gallery()["active_job_count"], 6)
+                    self.assertEqual(len(self.backend.created), 6)
 
                     self.backend.create_barriers[labels[0]][1].set()
                     await until(lambda: card(ids[0]).get("state") == "failed")
-                    self.assertEqual(gallery()["active_job_count"], 5)
-                    generate(ids[6])
-                    self.assertEqual(card(ids[6])["state"], "failed")
-                    self.assertEqual(len(self.backend.created), 5)
-
+                    self.assertEqual(gallery()["active_job_count"], 6)
+                    self.node.set_parameter_value("prompt", labels[6])
+                    self.send(button("generate_image"))
+                    await until(self.backend.create_barriers[labels[6]][0].is_set)
+                    self.assertEqual(gallery()["active_job_count"], 7)
+                    self.assertEqual(len({job.client_request_id for job in self.backend.created}), 7)
                     self.backend.create_barriers[labels[1]][1].set()
                     await until(lambda: ids[1] in gallery()["completed_job_ids"])
-                    self.assertEqual(gallery()["active_job_count"], 4)
-                    generate(ids[1])
-                    self.node.set_parameter_value("prompt", labels[5])
-                    generate(ids[7])
-                    self.assertEqual(gallery()["active_job_count"], 5)
-                    await until(self.backend.create_barriers[labels[5]][0].is_set)
-                    self.assertEqual(len(self.backend.created), 6)
+                    self.assertEqual(gallery()["active_job_count"], 6)
+                    generate(ids[1])  # duplicate after completion
+                    self.assertEqual(len(self.backend.created), 7)
                 finally:
                     for _, release in self.backend.create_barriers.values():
                         release.set()
@@ -1297,8 +1364,74 @@ class PersonalImageNodeTests(unittest.TestCase):
         asyncio.run(recover())
         self.assertEqual(gallery()["active_job_count"], 0)
         self.assertEqual(self.backend.refreshed[-1], (ids[0], ids[0]))
-        self.assertEqual(len(self.backend.created), 6)
-        self.assertEqual(len(gallery()["images"]), 6)
+        self.assertEqual(len(self.backend.created), 7)
+        self.assertEqual(len(gallery()["images"]), 7)
+
+    def test_gallery_final_snapshot_covers_101_jobs_without_forgetting_holes_or_duplicates(self):
+        node = self.node
+        self.authored()
+        prefix = "c" * 24
+        ids = [prefix + f"{seq:08x}" for seq in range(1, 102)]
+        started = {}
+
+        def gallery():
+            return json.loads(node.get_parameter_value(target._IMAGE_GALLERY))
+
+        def generate(job_id, runtime=node._gallery_runtime_id):
+            self.send(SetParameterValueRequest(node_name=node.name, parameter_name=target._IMAGE_GALLERY,
+                value=json.dumps(dict(schema=target._GALLERY_ACTION_SCHEMA, action="generate", job_id=job_id,
+                    gallery_runtime_id=runtime, billing_revision=node._billing_revision))))
+
+        async def scenario():
+            # Hold only the transport. Exercise real SDK dispatch, admission and terminal publication.
+            with mock.patch.object(self.engine.event_manager, "_event_loop", asyncio.get_running_loop()), \
+                 mock.patch.object(node, "_schedule_action", side_effect=lambda op, loop: started.update({op.id: op})) as submit:
+                for job_id in ids:
+                    generate(job_id)
+                self.assertEqual(len(started), 101)
+                self.assertEqual(len(gallery()["jobs"]), 101)
+                for job_id in ids[::2] + ids[1::2]:
+                    node._finish_operation(started[job_id], "succeeded")
+                final = gallery()
+                self.assertFalse(final["busy"])
+                self.assertFalse(final["jobs"])
+                self.assertEqual(len(final["completed_job_ids"]), 64)
+                self.assertNotIn(ids[0], final["completed_job_ids"])
+                self.assertEqual(final["settled_job_ranges"], {prefix: [[1, 101]]})
+                generate(ids[0])  # aged out of the compatibility list
+                generate(ids[-1])
+                self.assertEqual(submit.call_count, 101)
+
+                # Requests can be delivered and finish out of order across widget instances.
+                next_id = prefix + "00000067"
+                other = "d" * 24 + "00000067"
+                for job_id in (next_id, other):
+                    generate(job_id)
+                    node._finish_operation(started[job_id], "failed", "확인 필요")
+                self.assertEqual(gallery()["settled_job_ranges"],
+                    {prefix: [[1, 101], [103, 103]], other[:24]: [[103, 103]]})
+                missing = prefix + "00000066"
+                generate(missing, runtime="retired")
+                self.assertEqual(submit.call_count, 103)
+                self.assertNotIn(missing, {job["id"] for job in gallery()["jobs"]})
+                generate(missing)
+                generate(missing)
+                self.assertEqual(submit.call_count, 104)
+                node._finish_operation(started[missing], "interrupted")
+                self.assertEqual(gallery()["settled_job_ranges"][prefix], [[1, 103]])
+
+                # Rejections with no operation must also survive the 20-card display limit.
+                with mock.patch.object(node, "_prepare_operation", return_value=None):
+                    for seq in range(104, 129):
+                        generate(prefix + f"{seq:08x}")
+                self.assertEqual(len(gallery()["jobs"]), 20)
+                self.assertEqual(gallery()["settled_job_ranges"][prefix], [[1, 128]])
+                generate(prefix + "00000068")
+                self.assertEqual(submit.call_count, 104)
+                self.assertFalse(node._active_operations)
+                self.assertFalse(self.backend.created)
+
+        asyncio.run(scenario())
 
     def test_completed_request_cannot_return_to_recovery_while_next_click_prepares(self):
         first_prompt = "Finish before the next submission"

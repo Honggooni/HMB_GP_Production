@@ -90,6 +90,55 @@ def _catalog() -> dict:
     }
 
 
+@unittest.skipUnless(os.name == "nt", "Windows long-path regression")
+class BlenderPrivateFolderRegression(unittest.TestCase):
+    def test_short_scratch_verified_transfer_and_cleanup(self):
+        with tempfile.TemporaryDirectory(prefix="hmb-b-") as temp:
+            base = Path(temp).resolve()
+            output = base / "{scene_name}" / ("a" * 100) / ("b" * 100) / ("c" * 60)
+            output.mkdir(parents=True)
+            scene = output / "scene.blend"
+            self.assertEqual(picker._blender_scene_argument(scene), "\\\\?\\" + str(scene))
+            self.assertEqual(picker._blender_scene_argument(base / "short.blend"), str(base / "short.blend"))
+            guard = output / "existing.mp4"
+            guard.write_bytes(b"unchanged")
+            node = picker.HMBVideoPickerLibrary(name="BlenderPrivateFolderRegression")
+            with patch.object(tempfile, "gettempdir", return_value=str(base)):
+                with self.assertRaises(ValueError):
+                    node._blender_job_folders(output, "../escape")
+                work, staging = node._blender_job_folders(output, "blender_render_test")
+                self.assertTrue(work.is_relative_to(base / ".hmb_video_picker"))
+                self.assertEqual(staging, output / ".hmb_video_picker" / "blender_render_test")
+                self.assertFalse(picker._blender_long_path(work / "progress.json.00000000.tmp"))
+                with self.assertRaises(FileExistsError):
+                    node._blender_job_folders(output, staging.name)
+                source = work / "mask.partial.mp4"
+                source.write_bytes(b"sample" * 200000)
+                with self.assertRaisesRegex(RuntimeError, "Unowned"):
+                    node._blender_stage_video(source, output, None)
+                copied = node._blender_stage_video(source, staging, None)
+                self.assertEqual(_sha256(copied), _sha256(source))
+                source.write_bytes(b"collision")
+                with self.assertRaises(FileExistsError):
+                    node._blender_stage_video(source, staging, None)
+                self.assertEqual(copied.read_bytes(), b"sample" * 200000)
+                source = work / "depth.partial.mp4"
+                source.write_bytes(b"corrupted")
+                with patch.object(picker, "_sha256_file", return_value="wrong"):
+                    with self.assertRaisesRegex(RuntimeError, "changed during staging"):
+                        node._blender_stage_video(source, staging, None)
+                source = work / "original.partial.mp4"
+                source.write_bytes(b"cancelled")
+                node._hmb_cancel_requested.set()
+                with self.assertRaises(picker._StaleOperationError):
+                    node._blender_stage_video(source, staging, None)
+                node._cleanup_transient_paths()
+                self.assertFalse(work.exists())
+                self.assertFalse(staging.exists())
+                self.assertEqual(list(output.iterdir()), [guard])
+                self.assertEqual(guard.read_bytes(), b"unchanged")
+
+
 class BlenderScissorsPickerIntegration(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:

@@ -1,6 +1,7 @@
 """Offline per-Shot native Agent manager contracts; no engine/provider work."""
 from __future__ import annotations
 import asyncio
+from collections import deque
 import copy
 import hashlib
 import importlib.util
@@ -40,7 +41,7 @@ def manager():
     node._hmb_shot_manager_mode = True; node._hmb_active_slot_key = "__hmb_only__"
     node._hmb_shot_slots = {f"channel\x1fshot-{number}":{"values":{"model":f"model-{number}", "model_provider":f"provider-{number}","agent":None,"tools":[],"rulesets":[]}, "outputs":{},"result":{}} for number in range(1,6)}
     node._hmb_shot_results = {}; node._hmb_shot_execution_locks = {}; node._hmb_shot_result_lock = threading.RLock()
-    node._hmb_shot_run_status = {}; node._hmb_shot_workers = {}; node._hmb_shot_local_tasks = set(); node._hmb_shot_action_ids = set()
+    node._hmb_shot_run_status = {}; node._hmb_shot_workers = {}; node._hmb_shot_local_tasks = set(); node._hmb_shot_action_ids = deque(maxlen=256)
     node._hmb_shot_catalog_snapshot = {"channel_uuid":"channel", "shots":[{"shot_uuid":f"shot-{n}","number":n,"name":f"Renamed {n}","revision":0} for n in range(1,6)]}
     node.parameter_values = {"prompt":"Only authored text","model":"Only model","agent":None}; node.parameter_output_values = {}
     node._hmb_persist_shot_store = Mock(); node._hmb_publish_shot_status = Mock(); node._refresh_agent_shot_route = Mock()
@@ -125,6 +126,51 @@ class MultishotTests(unittest.TestCase):
         node._hmb_handle_row_action(parameter,row);node._hmb_handle_row_action(parameter,copy.deepcopy(row))
         node.set_parameter_value.assert_called_once();self.assertTrue(node.set_parameter_value.call_args.args[1]["shot_editor_expanded"])
         self.assertEqual(node._hmb_row_action_ack["channel\x1fshot-2"],"f"*32)
+
+    def test_recent_reset_and_cancel_survive_action_history_rollover(self):
+        node, _ = manager()
+        node._hmb_shot_editor_expanded = True
+        node._hmb_layout_shot_editor = Mock()
+        node._hmb_reset_selected_shot = Mock(return_value=True)
+        node.set_parameter_value = Mock()
+
+        def row(number, kind, request):
+            parameter = SimpleNamespace(name=module._AGENT_SHOT_ROW_PREFIX + str(number))
+            shot = dict(node._hmb_shot_catalog_snapshot["shots"][number - 1], channel_uuid="channel")
+            node._hmb_handle_row_action(parameter, {
+                "shot": shot, "action": {"kind": kind, "request_id": f"{request:032x}"}})
+
+        for request in range(1, 255):
+            row(1 + request % 5, "select", request)
+        row(2, "reset", 255)
+        cancel = {"kind": "cancel_selected", "request_id": f"{256:032x}"}
+        key = node._hmb_slot_key("channel", "shot-3")
+        original = node._hmb_shot_workers[key] = SimpleNamespace(_hmb_shot_cancelled=False)
+        node._hmb_handle_shot_action(cancel, selected=subscription(3))
+        self.assertTrue(original._hmb_shot_cancelled)
+
+        row(4, "select", 257)
+        replacement = node._hmb_shot_workers[key] = SimpleNamespace(_hmb_shot_cancelled=False)
+        row(2, "reset", 255)
+        node._hmb_handle_shot_action(cancel, selected=subscription(3))
+        node._hmb_reset_selected_shot.assert_called_once()
+        self.assertFalse(replacement._hmb_shot_cancelled)
+        self.assertEqual(len(node._hmb_shot_action_ids), 256)
+        self.assertNotIn(f"{1:032x}", node._hmb_shot_action_ids)
+
+    def test_duplicate_run_and_cancel_do_not_reselect_an_old_row(self):
+        node, _ = manager()
+        node._hmb_shot_editor_expanded = True
+        node._hmb_layout_shot_editor = Mock()
+        node.set_parameter_value = Mock()
+        parameter = SimpleNamespace(name=module._AGENT_SHOT_ROW_PREFIX + "2")
+        for number, kind in enumerate(("run_selected", "cancel_selected"), 1):
+            request = f"{number:032x}"
+            node._hmb_shot_action_ids.append(request)
+            node._hmb_handle_row_action(parameter, {
+                "shot": {"channel_uuid": "channel", "shot_uuid": "shot-2"},
+                "action": {"kind": kind, "request_id": request}})
+        node.set_parameter_value.assert_not_called()
 
     def test_row_explicit_expand_uses_exact_catalog_and_never_ingests_stale_native_values(self):
         node,_=manager();node._hmb_shot_editor_expanded=True;node._hmb_layout_shot_editor=Mock()

@@ -1057,6 +1057,11 @@ class HMBFinishLookLibrary(DataNode):
                 self._apply_widget_value(selection)
                 self._hmb_finish_ui_reply(command, "accepted");return
             active = key == self._hmb_finish_active_key
+            if not active and not self._hmb_shot_manager_enabled():
+                # A legacy editor has only one target. A delayed edit may no
+                # longer own the binding after a selection has been accepted.
+                self._hmb_finish_ui_reply(command, "target_unavailable")
+                return
             document = self._hmb_finish_current_document() if active else copy.deepcopy(self._hmb_finish_documents.get(key) or {})
             requested_state = copy.deepcopy(normalized["finish_look"])
             changed = requested_state != document.get("finish_look", default_finish_look_state())
@@ -1864,6 +1869,15 @@ class HMBFinishLookLibrary(DataNode):
             if shot_changed:
                 if not self._hmb_shot_manager_enabled():
                     self._hmb_finish_route_ready = False
+                    if not self._hmb_finish_hydrating:
+                        # A legacy selector rebinds one authored document. Its
+                        # subsequent edits, snapshots and migration must agree.
+                        self._hmb_finish_active_key = self._hmb_finish_key(
+                            requested_shot["channel_uuid"], requested_shot["shot_uuid"]
+                        )
+                        legacy = getattr(self, "_hmb_finish_legacy_widget", None)
+                        if isinstance(legacy, dict):
+                            legacy["shot"] = copy.deepcopy(requested_shot)
                 self._hmb_initial_shot_autoclaim_pending = False
                 self._hmb_initial_shot_preferred_uuid = ""
             self._hmb_finish_capture()

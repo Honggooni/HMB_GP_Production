@@ -5,13 +5,14 @@ from __future__ import annotations
 import copy
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 import contextvars
 import json
 import hashlib
 import logging
 import os
 import re
+import io
 import stat
 import subprocess
 import threading
@@ -153,6 +154,22 @@ def _read_upload_receipt(identity: str) -> dict[str, Any]:
         return {}
 
 
+def _rollback_unsent_upload(receipt_id: str, pending: dict[str, Any], previous: dict[str, Any]) -> bool:
+    """Undo only this attempt's local reservation, never a newer receipt."""
+    try:
+        with _UPLOAD_LOCK:
+            if _read_upload_receipt(receipt_id) != pending:
+                return False
+            if previous:
+                _write_upload_receipt(receipt_id, previous)
+            else:
+                _upload_receipt_path(receipt_id).unlink(missing_ok=True)
+            return True
+    except OSError:
+        LOGGER.warning("Could not restore unsent Color LUT upload receipt", exc_info=True)
+        return False
+
+
 def _require_mov_upload(context: dict[str, Any]) -> None:
     """Gate only new master POSTs. Old receipts must retain their exact GET identity."""
     path = Path(context["path"])
@@ -192,6 +209,131 @@ def _confirmed_publication(context: Mapping[str, Any], receipt: Mapping[str, Any
             and bool(response.get("derived_task_id")) and bool(response.get("asset_id"))
             and type(response.get("created")) is bool and response.get("bytes") == context["size"]
             and all(response.get(key) == context[key] for key in fields))
+
+
+class _UploadSocket:
+    """Interruptible HTTP body I/O, preserving the original per-operation timeout."""
+
+    def __init__(self, sock, cancel):
+        self.sock = sock
+        self.cancel = cancel
+        self.timeout = sock.gettimeout()
+        sock.settimeout(min(self.timeout or .15, .15))
+
+    def _poll(self, operation, value, deadline):
+        while True:
+            self.cancel.check()
+            try:
+                return operation(value)
+            except TimeoutError:
+                if self.timeout is not None and time.monotonic() >= deadline:
+                    raise
+
+    def sendall(self, data):
+        # sendall() cannot tell us how many bytes were written on timeout.
+        # Advance by exactly the accepted bytes, never restart a block or POST.
+        deadline = time.monotonic() + (self.timeout or 0)
+        pending = memoryview(data)
+        while pending:
+            count = self._poll(self.sock.send, pending, deadline)
+            if not count:
+                raise ConnectionError("Upload connection closed.")
+            pending = pending[count:]
+
+    def makefile(self, mode):
+        # HTTPConnection releases its socket once headers arrive. Keep its file
+        # reference until the body closes, even on Windows. Read the socket
+        # directly because a timed-out SocketIO cannot be read a second time.
+        source = self.sock.makefile(mode, buffering=0)
+
+        class Reader(io.RawIOBase):
+            def readable(reader):
+                return True
+
+            def readinto(reader, buffer):
+                deadline = time.monotonic() + (self.timeout or 0)
+                return self._poll(self.sock.recv_into, buffer, deadline)
+
+            def close(reader):
+                source.close()
+                super().close()
+
+        return io.BufferedReader(Reader())
+
+    def close(self):
+        self.sock.close()
+
+
+class _UploadCancel(threading.Event):
+    """One transfer's cancellation signal, shared by the encoder and its own sockets."""
+
+    def __init__(self, operation: str):
+        super().__init__()
+        self.operation = operation
+        self.requested = False
+
+    def check(self):
+        if self.is_set():
+            raise InterruptedError("업로드가 취소되었습니다.")
+
+    def bind(self, bridge):
+        """The bridge is private to this command. Keep its proxy and redirect policy."""
+        from http.client import HTTPConnection, HTTPSConnection
+        from urllib.request import HTTPHandler, HTTPSHandler, OpenerDirector, ProxyHandler, build_opener
+
+        if not isinstance(getattr(bridge, "_opener", None), OpenerDirector):
+            return  # Respect injected transports.
+        from _hmb_broker_transport import _BrokerNoRedirectHandler
+        cancel = self
+
+        class Interruptible:
+            def connect(self):
+                # DNS, TCP and TLS may block before there is a socket to poll.
+                # Hand off only a connected socket, never the request or MOV.
+                # A cancelled handshake owns and closes any late connection.
+                cancel.check()
+                done = threading.Event()
+                errors = []
+                establish = super().connect
+
+                def handshake():
+                    try:
+                        cancel.check()
+                        establish()
+                    except Exception as exc:
+                        errors.append(exc)
+                    finally:
+                        if cancel.is_set():
+                            self.close()
+                        done.set()
+
+                threading.Thread(target=handshake, daemon=True, name="HMB-LUT-connect").start()
+                try:
+                    while not done.wait(.05):
+                        cancel.check()
+                    cancel.check()
+                    if errors:
+                        raise errors[0]
+                    self.sock = _UploadSocket(self.sock, cancel)
+                except Exception:
+                    self.close()
+                    raise
+
+        class Plain(Interruptible, HTTPConnection):
+            pass
+
+        class Secure(Interruptible, HTTPSConnection):
+            pass
+
+        class HTTP(HTTPHandler):
+            def http_open(self, req):
+                return self.do_open(Plain, req)
+
+        class HTTPS(HTTPSHandler):
+            def https_open(self, req):
+                return self.do_open(Secure, req, context=self._context)
+
+        bridge._opener = build_opener(ProxyHandler({}), _BrokerNoRedirectHandler(), HTTP(), HTTPS())
 
 
 class _UploadLoginRequired(ValueError):
@@ -957,8 +1099,8 @@ def _cut_guard(clips, cancel=None):
         yield
 
 
-def _cut_verify_sources(clips):
-    with _cut_guard(clips):
+def _cut_verify_sources(clips, cancel=None):
+    with _cut_guard(clips, cancel):
         pass
 
 
@@ -1173,6 +1315,10 @@ class HMBColorLUTLibrary(DataNode):
                 state["web_upload"] = self._upload_projection()
                 # A chained export changes the result stamp before upload eligibility
                 # is refreshed. Progress belongs to this operation, not that receipt.
+                cancel = self._cancel
+                if isinstance(cancel, _UploadCancel) and cancel.operation:
+                    state["upload_operation"] = cancel.operation
+                    state["upload_cancelling"] = cancel.requested
                 activity = self._upload_activity
                 if (activity and activity["source_token"] == self._source_token
                         and activity["route_epoch"] == self._web_upload_epoch
@@ -1991,7 +2137,8 @@ class HMBColorLUTLibrary(DataNode):
         _write_upload_receipt(identity, proof)
         result["web_export_proof"] = identity
 
-    def _export_upload_proof(self, state: dict[str, Any], *, recheck_file: bool = True) -> dict[str, Any]:
+    def _export_upload_proof(self, state: dict[str, Any], *, recheck_file: bool = True,
+                             cancel: threading.Event | None = None) -> dict[str, Any]:
         result = state["result"]
         proof = _read_upload_receipt(str(result.get("web_export_proof") or "")) if result.get("web_export_proof") else {}
         if proof.get("schema") != "hmb-color-lut-local-export-v1" or _digest(proof) != result.get("web_export_proof"):
@@ -2012,7 +2159,7 @@ class HMBColorLUTLibrary(DataNode):
                 or proof.get("source_identity") != list(_source_identity(state["source"]))
                 or proof.get("selection") != _export_selection(state) or not _same_media_path(proof.get("path"), path)
                 or proof.get("size") != info.st_size or proof.get("mtime_ns") != info.st_mtime_ns
-                or (recheck_file and proof.get("sha256") != _file_digest(path))):
+                or (recheck_file and proof.get("sha256") != _file_digest(path, cancel))):
             raise ValueError("현재 설정으로 최종 출력한 보정 영상이 필요합니다.")
         return proof
 
@@ -2084,7 +2231,7 @@ class HMBColorLUTLibrary(DataNode):
                        upload_group_status="confirmed")
 
     def _prepare_upload_context(self, state: dict[str, Any], *, recheck_file: bool = True,
-                                artifact: str = "export", probe_current=None) -> dict[str, Any]:
+                                artifact: str = "export", probe_current=None, cancel: _UploadCancel | None = None) -> dict[str, Any]:
         context = self._delivery_context(state, artifact)
         if artifact == "source":
             path = resolve_project_drive_path(Path(state["source"]["path"]))
@@ -2093,7 +2240,7 @@ class HMBColorLUTLibrary(DataNode):
             with self._lock:
                 facts = copy.deepcopy(self._upload_source_facts.get(cache_key))
             if recheck_file or not facts:
-                facts = _verified_export_hash(path, threading.Event())
+                facts = _verified_export_hash(path, cancel or threading.Event())
                 with self._lock:
                     self._upload_source_facts[cache_key] = copy.deepcopy(facts)
                     while len(self._upload_source_facts) > 4:
@@ -2103,13 +2250,15 @@ class HMBColorLUTLibrary(DataNode):
             # These bytes are the original, regardless of the preview sliders.
             proof = {**facts, "settings": default_settings()}
         elif artifact == "export":
-            proof = self._export_upload_proof(state, recheck_file=recheck_file)
+            proof = self._export_upload_proof(state, recheck_file=recheck_file, cancel=cancel)
             path = resolve_project_drive_path(Path(proof["path"]))
             info = path.stat()
         else:
             raise ValueError("Unknown upload artifact.")
         context["artifact"] = artifact
         def check_selection():
+            if cancel is not None:
+                cancel.check()
             if probe_current is not None and not probe_current():
                 raise ValueError("업로드 확인 요청이 취소되었습니다.")
             if not recheck_file and (self._hmb_node_deleted or context["source_token"] != self._source_token
@@ -2118,6 +2267,8 @@ class HMBColorLUTLibrary(DataNode):
 
         check_selection()
         bridge = _upload_bridge(context["server_url"])
+        if cancel is not None:
+            cancel.bind(bridge)
         check_selection()
         capabilities = bridge.review_capabilities()
         check_selection()
@@ -2623,15 +2774,32 @@ class HMBColorLUTLibrary(DataNode):
                     stream.seek(0)
                     yield prefix
                     digest = hashlib.sha256()
-                    while block := stream.read(1024 * 1024):
-                        with node._lock:
-                            if (cancel.is_set() or node._hmb_node_deleted
-                                    or context["state_stamp"] != node._upload_state_stamp(node._hmb_color_lut_state)
-                                    or context["source_token"] != node._source_token or context["route_epoch"] != node._web_upload_epoch):
-                                raise ValueError("보정 영상 또는 샷이 변경되어 업로드를 중단했습니다.")
-                        digest.update(block)
-                        yield block
-                    if digest.hexdigest() != context["sha256"]:
+                    # Hash each immutable block while sendall writes it. Keep just one
+                    # digest update in flight and withhold the final boundary on failure.
+                    large = stat.st_size > 1024 * 1024
+                    with (ThreadPoolExecutor(1, thread_name_prefix="HMB LUT hash") if large else nullcontext()) as pool:
+                        update = None
+                        remaining = stat.st_size
+                        while remaining:
+                            block = stream.read(min(remaining, 1024 * 1024))
+                            if not block:
+                                raise ValueError("보정 영상 파일이 변경되었습니다.")
+                            remaining -= len(block)
+                            with node._lock:
+                                if (cancel.is_set() or node._hmb_node_deleted
+                                        or context["state_stamp"] != node._upload_state_stamp(node._hmb_color_lut_state)
+                                        or context["source_token"] != node._source_token or context["route_epoch"] != node._web_upload_epoch):
+                                    raise ValueError("보정 영상 또는 샷이 변경되어 업로드를 중단했습니다.")
+                            if update:
+                                update.result()
+                            if pool:
+                                update = pool.submit(digest.update, block)
+                            else:
+                                digest.update(block)
+                            yield block
+                        if update:
+                            update.result()
+                    if cancel.is_set() or stream.read(1) or digest.hexdigest() != context["sha256"]:
                         raise ValueError("보정 영상 파일이 변경되었습니다.")
                 yield suffix
                 node._upload_stage(cancel, "publishing")
@@ -2710,6 +2878,8 @@ class HMBColorLUTLibrary(DataNode):
 
     def _finish_review_media(self, context, task_id, encoded, cancel, workstation):
         """Attach to the accepted original, including after a lost attachment response."""
+        if cancel.is_set():
+            raise InterruptedError("LUT review media cancelled")
         with ExitStack() as scope:
             lease = None
             if workstation:
@@ -2721,6 +2891,8 @@ class HMBColorLUTLibrary(DataNode):
                         raise ValueError("미리보기와 원본의 연결을 확인하지 못했습니다.")
                     if status["state"] in ("ready", "fallback"):
                         return status["state"]
+                if cancel.is_set():
+                    raise InterruptedError("LUT review media cancelled")
                 lease = scope.enter_context(workstation_media_heartbeat(
                     context["bridge"], heartbeat_url=f"/api/v1/reviews/tasks/{quote(task_id, safe='')}/workstation-media/heartbeat",
                     task_id=task_id, source_sha256=context["sha256"], idempotency_key=context["upload_id"],
@@ -2735,6 +2907,8 @@ class HMBColorLUTLibrary(DataNode):
                                                         expected_sha256=context["sha256"])
                 else:
                     poster, preview = encoded.result()
+                if cancel.is_set():
+                    raise InterruptedError("LUT review media cancelled")
                 if lease and lease.confirm() in ("ready", "fallback"):
                     return lease.state
                 if cancel.is_set():
@@ -2786,7 +2960,7 @@ class HMBColorLUTLibrary(DataNode):
 
     def _start_web_upload(self, state: dict[str, Any], *, artifact: str = "export",
                           chained: bool = False, cancel_event: threading.Event | None = None,
-                          check_only: bool = False, repair_receipt: str = "") -> None:
+                          check_only: bool = False, repair_receipt: str = "", operation: str = "") -> None:
         # Only upload_web or the explicit export_upload command may submit.
         if not chained and not self._upload_projection().get("enabled"):
             self._status("error", self._upload_projection().get("reason", "웹 업로드 준비가 필요합니다."))
@@ -2800,9 +2974,11 @@ class HMBColorLUTLibrary(DataNode):
         if check_only and not check_receipt:
             self._status("error", "기존 업로드 접수 정보를 찾을 수 없습니다.")
             return
+        previous_view = self._web_upload
         pending = self._web_upload = {"enabled": False, "phase": "uploading",
                                       "reason": "업로드 기록 확인 중…" if check_only else "웹 업로드 중…"}
-        cancel = self._cancel = cancel_event if cancel_event is not None else threading.Event()
+        cancel = self._cancel = cancel_event if cancel_event is not None else _UploadCancel(operation or uuid.uuid4().hex)
+        self._hmb_color_lut_state["revision"] += 1
         activity = self._upload_activity = {
             "cancel": cancel, "stamp": self._upload_state_stamp(state),
             "source_token": self._source_token, "route_epoch": self._web_upload_epoch,
@@ -2810,13 +2986,14 @@ class HMBColorLUTLibrary(DataNode):
         }
         def upload() -> None:
             identity, sent, claimed, retrieve, offline, context, durable = "", False, False, False, False, {}, {}
+            reservation, unresolved = None, False
             resources = ExitStack()
             encoded = None
             source_accepted = False
             try:
                 if cancel.is_set() or self._hmb_node_deleted:
                     return
-                context = self._prepare_upload_context(state, artifact=artifact)
+                context = self._prepare_upload_context(state, artifact=artifact, cancel=cancel if isinstance(cancel, _UploadCancel) else None)
                 identity = context["upload_id"]
                 if check_only and check_receipt != context["receipt_id"]:
                     raise ValueError("기존 업로드의 대상이나 계정이 변경되었습니다.")
@@ -2882,9 +3059,17 @@ class HMBColorLUTLibrary(DataNode):
                                 durable["client_review_media"] = "client-v1"
                         elif context.get("client_review_media") == "client-v1":
                             durable["client_review_media"] = "client-v1"
-                        _write_upload_receipt(context["receipt_id"], durable)
+                        if cancel.is_set():
+                            raise InterruptedError("업로드가 취소되었습니다.")
+                        # The request ID is stable across retries. A separate local
+                        # token distinguishes two pending writes for that same ID.
+                        record = {**durable, "pending_owner": uuid.uuid4().hex}
+                        _write_upload_receipt(context["receipt_id"], record)
+                        reservation = record
                         response = None
                 if response is None:
+                    if cancel.is_set():
+                        raise InterruptedError("업로드가 취소되었습니다.")
                     if not retrieve and durable.get("client_review_media") == "client-v1":
                         try:
                             from _hmb_color_lut import make_review_media
@@ -2899,6 +3084,8 @@ class HMBColorLUTLibrary(DataNode):
                     # uncertain response is retrieved with the same ID only.
                     if retrieve:
                         self._upload_stage(cancel, "checking")
+                    if cancel.is_set():
+                        raise InterruptedError("업로드가 취소되었습니다.")
                     sent = True
                     try:
                         response = self._upload_request(context, retrieve=retrieve, cancel=cancel)
@@ -2947,6 +3134,8 @@ class HMBColorLUTLibrary(DataNode):
                     # A projection or follow-up error cannot invalidate the verified original.
                     LOGGER.warning("Color LUT original accepted; local completion update was interrupted", exc_info=True)
                     return
+                if not sent and reservation is not None:
+                    unresolved = not _rollback_unsent_upload(context["receipt_id"], reservation, previous)
                 delayed = not sent and _upload_read_delayed(exc)
                 offline = not sent and (delayed or _upload_broker_offline(exc))
                 absent = bool(sent and retrieve and _upload_error_status(exc) == 404)
@@ -2955,6 +3144,10 @@ class HMBColorLUTLibrary(DataNode):
                 reason = (" ".join(filter(None, (durable.get("submission_issue"), _UPLOAD_ABSENT_REASON))) if absent else _unknown_upload_reason(exc) if sent else
                           "브로커 응답이 지연되고 있습니다. 업로드 버튼을 다시 눌러 확인하세요." if delayed else
                           "브로커에 연결할 수 없습니다. 업로드 버튼을 다시 눌러 확인하세요." if offline else str(exc))
+                if cancel.is_set() and sent and not absent:
+                    reason = "업로드 중단 · 접수 미확정 · 같은 요청 번호로 접수 상태를 확인하세요."
+                if unresolved:
+                    reason = _UPLOAD_PENDING_REASON
                 if sent and identity:
                     try:
                         _write_upload_receipt(context["receipt_id"], {**durable, "schema": COLOR_LUT_UPLOAD_SCHEMA,
@@ -2964,14 +3157,14 @@ class HMBColorLUTLibrary(DataNode):
                 with self._lock:
                     if (not self._hmb_node_deleted and self._upload_state_stamp(state) == self._upload_state_stamp(self._hmb_color_lut_state)
                             and (not context or context.get("source_token") == self._source_token and context.get("route_epoch") == self._web_upload_epoch)):
-                        if sent and identity:
+                        if (sent or unresolved) and identity:
                             self._web_upload_context = context
                             if artifact == "export":
                                 self._hmb_color_lut_state["result"]["web_upload_query"] = {
                                     "receipt": context["receipt_id"], "stamp": context["state_stamp"],
                                     "output": copy.deepcopy(state["output"])}
                                 self._remember_selection()
-                        self._web_upload = {"enabled": bool(sent), "phase": "absent" if absent else "unknown" if sent else
+                        self._web_upload = {"enabled": sent or unresolved, "phase": "absent" if absent else "unknown" if sent or unresolved else
                                             "delayed" if delayed else "offline" if offline else "unavailable",
                                             "reason": reason}
             finally:
@@ -2987,6 +3180,27 @@ class HMBColorLUTLibrary(DataNode):
                 with self._lock:
                     if self._upload_activity is activity:
                         self._upload_activity = None
+                        self._hmb_color_lut_state["revision"] += 1
+                        if isinstance(cancel, _UploadCancel):
+                            cancel.operation = ""
+                            if cancel.requested and self._web_upload_context is context and source_accepted:
+                                self._web_upload["reason"] = "원본 접수 완료 · 남은 작업 중단"
+                            elif (cancel.requested and not sent and not unresolved and not source_accepted
+                                  and activity["source_token"] == self._source_token
+                                  and activity["route_epoch"] == self._web_upload_epoch
+                                  and activity["stamp"] == self._upload_state_stamp(self._hmb_color_lut_state)):
+                                if (check_only or repair_receipt or
+                                        previous_view.get("phase") in {"unknown", "absent"}
+                                        and self._web_upload_context.get("receipt_id") == context.get("receipt_id")):
+                                    self._web_upload = previous_view
+                                else:
+                                    self._web_upload = {"phase": "idle", "enabled": False, "reason": ""}
+                                    if artifact == "export" and self._hmb_color_lut_state["result"].get("path"):
+                                        self._hmb_color_lut_state["status"] = {
+                                            "phase": "complete", "message": "로컬 영상 저장 완료 · 업로드 중단", "progress": 1}
+                                    else:
+                                        self._hmb_color_lut_state["status"] = {
+                                            "phase": "cancelled", "message": "업로드가 취소되었습니다.", "progress": 0}
                         if self._web_upload is pending:
                             # Cancelled before start, or the shot changed while waiting.
                             self._web_upload = {"enabled": False, "phase": "unavailable",
@@ -3473,7 +3687,7 @@ class HMBColorLUTLibrary(DataNode):
         with self._lock:
             if self._hmb_node_deleted:
                 return
-            if isinstance(command, Mapping) and (command.get("action") == "remove_cut_source"
+            if isinstance(command, Mapping) and (command.get("action") in ("remove_cut_source", "cancel")
                                                  or command.get("action") in _UPLOAD_PICKER_COMMANDS):
                 # Commands carry their own edits. Never hydrate the wrapper's stale
                 # shot/timeline before validating the picker and current selection.
@@ -3866,7 +4080,18 @@ class HMBColorLUTLibrary(DataNode):
                 self._status("error", "업로드 대상을 다시 선택하세요.")
                 return
             if action == "cancel":
-                self._cancel.set()
+                cancel = self._cancel
+                if "cancel_id" in value and (not isinstance(cancel, _UploadCancel) or not cancel.operation
+                                             or cancel.operation != value["cancel_id"]):
+                    return  # A late click must never cancel a newer job.
+                if isinstance(cancel, _UploadCancel):
+                    if not cancel.operation or cancel.requested:
+                        return
+                    cancel.requested = True
+                    self._hmb_color_lut_state["revision"] += 1
+                cancel.set()
+                if isinstance(cancel, _UploadCancel):
+                    self._publish()
                 return
             if action == "remove_cut_source":
                 self._remove_cut_source(value.get("source_id"), value.get("state"))
@@ -4105,7 +4330,7 @@ class HMBColorLUTLibrary(DataNode):
                     return
                 artifact = previous.get("artifact", "source") if check_only or repair or phase == "absent" else "source"
                 self._start_web_upload(captured, artifact=artifact, check_only=check_only,
-                                       repair_receipt=previous["receipt_id"] if repair else "")
+                                       repair_receipt=previous["receipt_id"] if repair else "", operation=request_id)
                 return
             if action not in {"export", "export_upload", "browse_video"}:
                 return
@@ -4147,7 +4372,7 @@ class HMBColorLUTLibrary(DataNode):
                     retry = captured.get("result", {}).get("review_media_retry", {})
                     if (isinstance(retry, dict) and retry.get("receipt") and retry.get("stamp") == self._upload_state_stamp(captured)
                             and retry.get("output") == captured["output"]):
-                        self._start_web_upload(captured, artifact="export", chained=True, repair_receipt=retry["receipt"])
+                        self._start_web_upload(captured, artifact="export", chained=True, repair_receipt=retry["receipt"], operation=request_id)
                         return
                     try:
                         self._upload_source_context(captured)
@@ -4170,6 +4395,9 @@ class HMBColorLUTLibrary(DataNode):
                         self._capture_usage_operation(captured)
                     except Exception:
                         LOGGER.debug("Color LUT optional usage snapshot unavailable")
+            if action == "export_upload":
+                self._cancel = _UploadCancel(request_id)
+                self._hmb_color_lut_state["revision"] += 1
             key, cancel = _selection_key(captured), self._cancel
             self._status("working", "Loading video…" if action == "browse_video" else "Processing original source…")
             self._worker = threading.Thread(target=contextvars.copy_context().run, args=(self._run_command, action, captured, request_id, key, cancel), name="HMB LUT export", daemon=True)
@@ -4364,11 +4592,26 @@ class HMBColorLUTLibrary(DataNode):
                 result.pop("web_export_proof", None)
                 self._export_warning(result, "web_receipt", exc)
         current = self._retain_export_result(state, result, key, job_id)
+
+        def notification_warning(stage, error):
+            # The upload worker may already have committed recovery information
+            # to this result. Add warnings to the live copy, not the old export.
+            with self._lock:
+                owner = self._hmb_color_lut_state
+                if key != _selection_key(owner):
+                    owner = owner["shot_states"].get(key) or {}
+                saved = owner.get("result") or {}
+                if (self._hmb_node_deleted or self._job_id != job_id or saved.get("job_id") != job_id
+                        or saved.get("path") != result.get("path")):
+                    return
+                self._export_warning(saved, stage, error)
+                self._retain_export_result(state, saved, key, job_id)
+
         if upload_after_save and current and result.get("web_export_proof"):
             try:
                 self._continue_export_upload(state, cancel, result["web_export_proof"])
             except Exception as exc:
-                self._export_warning(result, "web_upload", exc)
+                notification_warning("web_upload", exc)
         # Each notification is independent: a broken output subscriber or UI
         # bridge must not reclassify a successfully saved local video as error.
         callbacks = [("output_notification", lambda: self._publish_result_url(result.get("url", "")))] if current and not early_preview else []
@@ -4382,8 +4625,7 @@ class HMBColorLUTLibrary(DataNode):
                 try:
                     callback()
                 except Exception as exc:
-                    self._export_warning(result, stage, exc)
-                    self._retain_export_result(state, result, key, job_id)
+                    notification_warning(stage, exc)
                     LOGGER.debug("Color LUT saved export notification deferred: %s", stage, exc_info=True)
         # Publish the final dashboard once. Only use a silent recovery write if
         # the native publication path fails; normal exports need no duplicate
@@ -4391,17 +4633,14 @@ class HMBColorLUTLibrary(DataNode):
         with self._lock:
             if self._hmb_node_deleted or self._job_id != job_id:
                 return
-            self._retain_export_result(state, result, key, job_id)
             try:
                 self._publish()
             except Exception as exc:
-                self._export_warning(result, "ui_notification", exc)
-                self._retain_export_result(state, result, key, job_id)
+                notification_warning("ui_notification", exc)
                 try:
                     _set_parameter_silently(self, UI, copy.deepcopy(self._hmb_color_lut_state))
                 except Exception as storage_error:
-                    self._export_warning(result, "state_storage", storage_error)
-                    self._retain_export_result(state, result, key, job_id)
+                    notification_warning("state_storage", storage_error)
                 LOGGER.debug("Color LUT saved export UI notification deferred", exc_info=True)
         if usage_event:
             try:
@@ -4490,23 +4729,24 @@ class HMBColorLUTLibrary(DataNode):
             inputs = clips or [{"path": source, "id": state.get("cut_primary")}]
             if action == "export_upload" and state["result"].get("web_export_proof"):
                 try:
-                    reusable = self._export_upload_proof(state)
+                    reusable = self._export_upload_proof(state, cancel=cancel)
                     if reusable.get("output") != _output(state["output"]):
                         raise ValueError("Choose a fresh export for the current output settings.")
                 except (ValueError, OSError):
-                    pass
+                    if cancel.is_set():
+                        raise InterruptedError("업로드가 취소되었습니다.")
                 else:
                     # An old MP4 proof may still identify an accepted or
                     # uncertain operation. Never replace its key on recovery.
                     legacy = (Path(reusable["path"]).suffix.lower() != ".mov" or
                               not reusable.get("upload_name_suffix") and Path(source).suffix.lower() != ".mov")
                     if not legacy or _read_upload_receipt(self._prepare_upload_context(
-                            state, recheck_file=False, artifact="export")["receipt_id"]):
+                            state, recheck_file=False, artifact="export", cancel=cancel)["receipt_id"]):
                         # A previously verified grade may predate the cut editor.
                         # Its own proof authenticates the existing MOV. Only a
                         # fresh encode always requires a verified primary ID.
                         if clips or state.get("cut_primary"):
-                            _cut_verify_sources(inputs)
+                            _cut_verify_sources(inputs, cancel)
                         self._continue_export_upload(state, cancel, state["result"]["web_export_proof"])
                         return
                     # No request exists for these legacy bytes. The explicit
@@ -4563,6 +4803,19 @@ class HMBColorLUTLibrary(DataNode):
                         self._status("cancelled" if cancel.is_set() else "error", str(exc))
                     except Exception:
                         LOGGER.debug("Color LUT failed operation notification deferred", exc_info=True)
+        finally:
+            # The same operation owns the chain until the upload worker takes over.
+            if isinstance(cancel, _UploadCancel):
+                with self._lock:
+                    if (self._cancel is cancel and cancel.operation and not self._upload_activity
+                            and not self._hmb_node_deleted):
+                        cancel.operation = ""
+                        current = self._hmb_color_lut_state
+                        if (cancel.requested and current["status"]["phase"] == "working"
+                                and key == _selection_key(current)):
+                            current["status"] = {"phase": "cancelled", "message": "업로드가 취소되었습니다.", "progress": 0}
+                        current["revision"] += 1
+                        self._publish()
 
     def _export_operation_stamp(self, state: Mapping[str, Any]) -> str:
         return _digest([_selection_key(state), _source_identity(state.get("source")), _cut_identity(state),

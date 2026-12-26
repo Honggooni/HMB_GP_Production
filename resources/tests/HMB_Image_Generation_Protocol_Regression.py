@@ -15,6 +15,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 from unittest import mock
+import urllib.error
 
 ROOT = Path(os.environ.get("HMB_MODE_TEST_LIBRARY_ROOT", Path(__file__).resolve().parents[2])).resolve()
 sys.path.insert(0, str(ROOT))
@@ -79,6 +80,19 @@ for field, value in (("credential_ready", "yes"), ("enabled", 1), ("max_referenc
     bad = copy.deepcopy(RAW_CAPS)
     bad["models"][0][field] = value
     rejects(lambda: images.parse_capabilities(bad))
+# A malformed neighbouring profile must not invalidate the chosen identity.
+valid_model = RAW_CAPS["models"][0]
+for unsupported in (None, {}, {"tasks":["video"]}, {"image_sizes":None, "defaults":{"image_size":"8K"}},
+                    {"option_schema":{"properties":None}}, {"max_reference_bytes":-1}):
+    extra = dict(valid_model, model_id="bad-model") | unsupported if unsupported else unsupported
+    mixed = images.parse_capabilities(dict(RAW_CAPS, additional_models=[extra]))
+    check(mixed.models == CAPS.models)
+    check(images.prepare_invocation(mixed, **OPTIONS).model_id == valid_model["model_id"])
+duplicate = dict(valid_model, model_id="duplicate")
+mixed = images.parse_capabilities(dict(RAW_CAPS, additional_models=[duplicate, dict(duplicate, enabled=False)]))
+check(mixed.models == CAPS.models)
+rejects(lambda: images.prepare_invocation(mixed, **(OPTIONS | {"model_id":"duplicate"})), "IMAGE_MODEL_REQUIRED")
+rejects(lambda: images.parse_capabilities(dict(RAW_CAPS, additional_models=[valid_model])))
 for field, expected in (("enabled", "IMAGE_MODEL_DISABLED"), ("credential_ready", "IMAGE_CREDENTIAL_NOT_READY")):
     bad = copy.deepcopy(RAW_CAPS)
     bad["models"][0][field] = False
@@ -276,7 +290,7 @@ for http_status, code in ((404, "IMAGE_GENERATION_UNSUPPORTED"), (405, "IMAGE_GE
     check(not any(call[1] == "/api/v1/generate/image" for call in bridge.calls))
 bridge.capability_error = None
 bridge.calls.clear()
-from _hmb_broker_transport import _BrokerAuthenticationError as AuthFailure
+from _hmb_broker_transport import _BrokerAuthenticationError as AuthFailure, _HMBAIBrokerBridge
 for error in (AuthFailure("missing secret token body"), AuthFailure("undecryptable secret token body")):
     bridge.capability_error = error
     denied = rejects(lambda: transport.capabilities(), "IMAGE_BROKER_LOGIN_REQUIRED")
@@ -347,6 +361,75 @@ bridge.result = job_for()
 bad = job_for(status="succeeded")
 bad["result"] = {"url": "https://broker.example/a", "mime_type": "video/mp4"}
 rejects(lambda: images.validate_job(bad))
+
+# Transport failures must not turn an ambiguous submit into an automatic retry.
+for status, ambiguous in ((429, False), (503, True)):
+    error = RuntimeError("do-not-project-private-provider-text")
+    error.status_code = status
+    error.submission_outcome_unknown = ambiguous
+    bridge.error = error
+    before = len(bridge.calls)
+    failure = rejects(lambda: transport.create(INVOCATION),
+        "IMAGE_SUBMISSION_UNKNOWN" if ambiguous else "IMAGE_SUBMISSION_REJECTED")
+    check(failure.submission_outcome_unknown is ambiguous)
+    check(len(bridge.calls) == before + 1 and "private-provider" not in str(failure))
+bridge.error = None
+
+# Non-queue image POSTs must use the same exact pre-admission proof. A matching
+# body from a status lookup, another URL or another HTTP status proves nothing.
+storage_declined = b'{"error_code":"image_storage_before_admission","request_captured":false}'
+native_opener = mock.Mock()
+native_bridge = _HMBAIBrokerBridge(server_url=FakeBridge.server_url, opener=native_opener)
+native_broker = images.ImageGenerationBroker(native_bridge)
+native_broker._capabilities = CAPS
+native_cid = INVOCATION.client_request_id
+native_url = FakeBridge.server_url + "/api/v1/generate/image"
+with mock.patch.object(native_bridge, "_load_access_token", return_value="synthetic-token"):
+    for status, body, suffix, headers, declined in (
+        (503, storage_declined, "", {}, True),
+        (503, storage_declined, "/wrong", {}, False),
+        (503, storage_declined, "", {"Content-Type": "text/html"}, False),
+        (503, storage_declined, "", {"Content-Length": "12345"}, False),
+        (503, storage_declined, "", {"Content-Type": "application/json; charset=utf-16"}, False),
+        (503, storage_declined.decode().encode("utf-16"), "", {}, False),
+        (503, storage_declined + b" " * 65536, "", {}, False),
+        (503, storage_declined[:-1], "", {}, False),
+        (503, b'{"request_captured":true,' + storage_declined[1:], "", {}, False),
+        (503, b'{"error_code":"other",' + storage_declined[1:], "", {}, False),
+        (503, br'{"error\u005fcode":"other",' + storage_declined[1:], "", {}, False),
+        (503, b'{"job_id":"reserved",' + storage_declined[1:], "", {}, False),
+        (503, storage_declined.replace(b'false', b'0'), "", {}, False),
+        (503, storage_declined.replace(b'false', b'"false"'), "", {}, False),
+        (503, storage_declined.replace(b'false', b'true'), "", {}, False),
+        (503, b'{"error_code":"image_storage_unavailable","request_captured":false}', "", {}, False),
+        (503, b'{"request_captured":false}', "", {}, False),
+        (503, b'{}', "", {}, False),
+        (502, storage_declined, "", {}, False),
+        (409, b'{"error_code":"maintenance_admission_changed_not_captured","request_captured":false}', "", {}, False),
+        (404, storage_declined, "", {}, False),
+    ):
+        native_opener.reset_mock()
+        native_opener.open.side_effect = urllib.error.HTTPError(native_url + suffix, status, "synthetic",
+            {"Content-Type": "application/json", **headers}, io.BytesIO(body))
+        failure = rejects(lambda: native_broker.create(INVOCATION),
+            "IMAGE_SUBMISSION_REJECTED" if declined else "IMAGE_SUBMISSION_UNKNOWN")
+        check(failure.submission_outcome_unknown is not declined)
+        check(failure.__cause__.submission_outcome_unknown is not declined)
+        check(("저장 공간" in str(failure)) is declined)
+        native_opener.open.assert_called_once()
+        request = native_opener.open.call_args.args[0]
+        check(request.full_url == native_url and request.get_method() == "POST")
+        check(request.get_header("Idempotency-key") == json.loads(request.data)["client_request_id"] == native_cid)
+        check(not any(key.lower().startswith("x-hmb-") for key, _ in request.header_items()))
+    for status in (404, 503):
+        native_opener.reset_mock()
+        lookup_url = FakeBridge.server_url + "/api/v1/jobs/" + native_cid + "/refresh"
+        native_opener.open.side_effect = urllib.error.HTTPError(lookup_url, status, "synthetic",
+            {"Content-Type": "application/json"}, io.BytesIO(storage_declined))
+        failure = rejects(lambda: native_broker.refresh(native_cid, client_request_id=native_cid),
+                          "IMAGE_STATUS_UNAVAILABLE")
+        native_opener.open.assert_called_once()
+        check(native_cid in str(failure) and native_opener.open.call_args.args[0].full_url == lookup_url)
 
 # Unknown submissions retain their one durable UUID and never automatically POST again.
 bridge.error = TimeoutError("simulated transport loss")
@@ -505,6 +588,19 @@ before = len(typed_bridge.calls)
 rejects(lambda: typed_transport.create(custom), "IMAGE_IDENTITY_MISMATCH")
 check(len(typed_bridge.calls) == before, "A stale option schema crossed the billable boundary")
 
+# Measure the actual compact UTF-8 wire size, including the exact MIME framing
+# and base64 padding. Never resize or reject a file that already fits.
+for originals in ([PNG], [image_bytes("JPEG")], [image_bytes("WEBP")],
+                  [PNG, image_bytes("JPEG"), image_bytes("WEBP")]):
+    args = dict(OPTIONS, task="image-to-image", references=originals, client_request_id="image-test-size")
+    wire = images.prepare_invocation(CAPS, **args)
+    size = len(wire._payload_json.encode("utf-8"))
+    for auto in (False, True):
+        at_limit = images.prepare_invocation(replace(CAPS, max_request_bytes=size), **args, auto_image_resize=auto)
+        check(at_limit == wire)
+        check([base64.b64decode(v.split(",",1)[1]) for v in at_limit.payload()["reference_images"]] == originals)
+    rejects(lambda: images.prepare_invocation(replace(CAPS, max_request_bytes=size-1), **args), "IMAGE_LIMIT")
+
 # Auto resize is local-only and opt-in to the helper. It changes bytes only
 # when a real model or encoded-request byte limit would otherwise reject them.
 with tempfile.TemporaryDirectory(prefix="hmb-image-auto-resize-") as temporary:
@@ -515,6 +611,17 @@ with tempfile.TemporaryDirectory(prefix="hmb-image-auto-resize-") as temporary:
     noise = stream.getvalue()
     reference.write_bytes(noise)
     before = (reference.read_bytes(), reference.stat().st_mtime_ns)
+    # Use scaled-down limits to exercise an input larger than the transport
+    # cap without allocating a production-sized image. Results stay bounded.
+    with mock.patch.object(images, "MAX_IMAGE_BYTES", 18000), mock.patch.object(images, "MAX_RESIZE_INPUT_BYTES", len(noise)):
+        bounds = replace(CAPS, models=(replace(CAPS.models[0], max_reference_bytes=12000),))
+        args = dict(OPTIONS, task="image-to-image", references=[reference])
+        rejects(lambda: images.prepare_invocation(bounds, **args), "IMAGE_LIMIT")
+        prepared = images.prepare_invocation(bounds, **args, auto_image_resize=True)
+        check(len(base64.b64decode(prepared.payload()["reference_images"][0].split(",",1)[1])) <= 12000)
+        rejects(lambda: images.validate_image_bytes(noise, max_bytes=len(noise)), "IMAGE_LIMIT")
+        with mock.patch.object(images, "MAX_RESIZE_INPUT_BYTES", len(noise)-1):
+            rejects(lambda: images.prepare_invocation(bounds, **args, auto_image_resize=True), "IMAGE_LIMIT")
     small_budget_model = replace(CAPS.models[0], max_reference_bytes=12000)
     small_budget = replace(CAPS, models=(small_budget_model,))
     edit_options = OPTIONS | {"task": "image-to-image"}

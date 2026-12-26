@@ -260,27 +260,54 @@ class AdmissionTests(unittest.TestCase):
         with self.assertRaises(queue.QueueAdmissionError): queue.validate_create(payload, "/api/v1/generate/image", "only", queue_only=True)
 
     def test_stale409_or_response_loss_never_auto_reposts(self):
-        for outcome in ("lost", "409"):
+        # Use the complete transport, including URL verification and body decoding.
+        import _hmb_broker_transport as transport
+        self.enterContext(mock.patch.object(transport, "_broker_load_token", return_value=self.auth))
+        self.bridge = transport._HMBAIBrokerBridge(server_url=fixture.ORIGIN, opener=SimpleNamespace(open=self.open))
+        broker, _, invocation = self.image()
+        legacy = b'{"request_captured":false}'
+        declined = b'{"error_code":"maintenance_admission_changed_not_captured","request_captured":false,"resubmit_allowed":false}'
+        storage = b'{"error_code":"image_storage_before_admission","request_captured":false}'
+        for outcome, status, body, suffix in (
+            ("lost", None, b"", ""),
+            ("legacy", 409, legacy, ""),
+            ("declined", 409, declined, ""),
+            ("conflict", 409, b'{"error_code":"image_idempotency_body_conflict"}', ""),
+            ("contradiction", 409, b'{"request_captured":false,"job_id":"stored"}', ""),
+            ("truncated", 409, b'{"request_captured":', ""),
+            ("wrong-url", 409, declined, "/other"),
+            ("duplicate-flag", 409, b'{"request_captured":true,"request_captured":false}', ""),
+            ("duplicate-code", 409, b'{"error_code":"conflict",' + declined[1:], ""),
+            ("duplicate-retry", 409, b'{"resubmit_allowed":true,' + declined[1:], ""),
+            ("retry-allowed", 409, declined.replace(b'allowed":false', b'allowed":true'), ""),
+            ("non-boolean", 409, b'{"request_captured":0}', ""),
+            ("wrong-code", 409, storage, ""),
+            ("missing", 404, declined, ""),
+            ("storage", 503, storage, ""),
+            ("outage", 503, legacy, ""),
+        ):
             with self.subTest(outcome=outcome):
-                self.setUp()
-                broker, caps, invocation = self.image()
-                if outcome == "lost": self.lost = True
-                else:
-                    original = self.bridge._open_create_request
-                    original_open = self.bridge._opener.open
-                    def reject(request, timeout):
-                        if request.get_method() == "POST" and "/generate/" in request.full_url:
-                            self.calls.append(("POST", "/api/v1/generate/image", json.loads(request.data), {}))
-                            raise urllib.error.HTTPError(request.full_url, 409, "generation changed", {}, io.BytesIO(b'{"request_captured":false}'))
-                        return original_open(request, timeout)
-                    self.bridge._opener.open = reject
-                with self.assertRaises(images.ImageGenerationError) as raised: broker.create(invocation)
-                self.assertEqual(raised.exception.submission_outcome_unknown, outcome == "lost")
-                self.assertEqual(len(self.posts()), 1)
-                if outcome == "lost":
+                self.calls.clear()
+                def reject(request, timeout):
+                    self.calls.append((request.get_method(), urlsplit(request.full_url).path.removeprefix("/gateway"),
+                                       json.loads(request.data), dict(request.header_items())))
+                    if status is None:
+                        raise TimeoutError("synthetic response lost")
+                    raise urllib.error.HTTPError(request.full_url + suffix, status, "synthetic rejection",
+                        {"Content-Type": "application/json; charset=utf-8", "Content-Length": str(len(body))}, io.BytesIO(body))
+
+                with mock.patch.object(self.bridge._opener, "open", side_effect=reject) as posted:
+                    with self.assertRaises(images.ImageGenerationError) as raised:
+                        broker.create(invocation)
+                    posted.assert_called_once()
+                unknown = outcome not in {"legacy", "declined", "storage"}
+                self.assertEqual(raised.exception.submission_outcome_unknown, unknown)
+                self.assertEqual(raised.exception.code, "IMAGE_SUBMISSION_UNKNOWN" if unknown else "IMAGE_SUBMISSION_REJECTED")
+                self.assertEqual(self.posts()[0][2]["client_request_id"], CID)
+                if unknown:
                     job = broker.refresh(CID, client_request_id=CID)
                     self.assertEqual(job["client_request_id"], CID)
-                    self.assertEqual(len(self.posts()), 1)
+                self.assertEqual(len(self.posts()), 1)
 
     def test_cancel_or_invalid_immutable_snapshot_has_no_post(self):
         broker, caps, invocation = self.image()

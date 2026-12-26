@@ -252,6 +252,49 @@ class ColorLUTRegression(unittest.TestCase):
         self.assertEqual(len(actual), 6 * 96 * 64 * 3 * 2)
         self.assertEqual(actual, expected)
 
+    def test_review_cancel_after_ffmpeg_start_reaps_process_and_cleans_pair(self):
+        cancel = threading.Event()
+        launched = []
+        spawn = subprocess.Popen
+
+        def running(command, *args, **kwargs):
+            child = spawn(command, *args, **kwargs)
+            if any(str(arg).endswith(".jpg") for arg in command):
+                launched.append(child)
+                cancel.set()
+            return child
+
+        with tempfile.TemporaryDirectory(dir=self.root) as folder:
+            directory = Path(folder)
+            keep = directory / "prior.mov"
+            keep.write_bytes(b"previous output")
+            with mock.patch.object(subprocess, "Popen", side_effect=running):
+                with self.assertRaisesRegex(target.ColorLUTError, "cancelled"):
+                    target.make_review_media(self.source, directory, cancel, expected_sha256=self.original_hash)
+            self.assertEqual(len(launched), 1)
+            self.assertIsNotNone(launched[0].poll())
+            self.assertEqual(list(directory.iterdir()), [keep])
+            self.assertEqual(keep.read_bytes(), b"previous output")
+            self.assertEqual(digest(self.source), self.original_hash)
+
+    def test_cached_default_grids_keep_exact_values_and_distinct_looks(self):
+        target._export_cube_rows.cache_clear()
+        self.addCleanup(target._export_cube_rows.cache_clear)
+        look = {"precision_version":2, "enabled":True, "exposure":.25}
+        with tempfile.TemporaryDirectory(dir=self.root) as folder:
+            paths = [Path(folder) / f"cached{i}.cube" for i in range(3)]
+            for path, settings in zip(paths, (look, dict(look, exposure=.5), look)):
+                target.write_cube(path, settings)
+            self.assertEqual(target._export_cube_rows.cache_info().hits, 1)
+            self.assertEqual(paths[0].read_bytes(), paths[2].read_bytes())
+            self.assertNotEqual(paths[0].read_bytes(), paths[1].read_bytes())
+
+    def test_encoded_master_must_actually_be_ten_bit(self):
+        for codec in ("hevc10", "prores"):
+            with self.subTest(codec=codec):
+                with self.assertRaisesRegex(target.ColorLUTError, "10-bit"):
+                    target._verify_encoded_depth(codec, {"pixel_format":"yuv420p"})
+
     def test_cancellation_cleans_only_own_staging(self) -> None:
         event = threading.Event()
         event.set()

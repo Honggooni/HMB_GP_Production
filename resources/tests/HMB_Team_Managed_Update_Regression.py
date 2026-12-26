@@ -220,6 +220,62 @@ class ManagedTeamUpdate(unittest.TestCase):
         self.assertEqual(config, fixture.config_value)
         self.assertEqual(fixture.workflow.read_bytes(), b"existing use")
 
+    def test_team_protected_launcher_uses_approved_pair_and_preserves_git_install(self):
+        import set_hmb_local_launcher as launch
+
+        fixture = self.sandbox()
+        local = fixture.local
+        programs = local / "Microsoft/Windows/Start Menu/Programs"
+        programs.mkdir(parents=True, exist_ok=True)
+        for profile in fixture.approval["profiles"].values():
+            profile.update(preflight_sha256="1" * 64, desktop_evidence_sha256="2" * 64)
+        hosts = []
+        for version in (OLD, CAP):
+            folder = local / "HMB_GP_Production/hosts" / ("desktop-" + version)
+            for name, content in desktop_files(version).items():
+                write_file(folder / name, content)
+            write_file(folder / "hmb-host.json", json.dumps({
+                "desktop": version, "overlay_sha256": OVERLAY_SHA,
+                "package_sha256": update.recovery._digest(fixture.package),
+            }).encode())
+            hosts.append(folder)
+        args = (fixture.approval, fixture.manifest, fixture.library, fixture.standard, [fixture.package] * 2)
+        self.enterContext(patch.dict(os.environ, LOCALAPPDATA=str(local), APPDATA=str(local)))
+        self.enterContext(patch.object(update, "standard_identity", return_value=fixture.standard_proof))
+        audit = self.enterContext(patch.object(update, "_require_passed_audit"))
+        stage = self.enterContext(patch.object(update.host, "prepare", side_effect=hosts))
+        self.enterContext(patch.object(launch, "_bind_isolated"))
+        self.enterContext(patch.object(launch, "private_editor_binding", return_value={"overlay_sha256": OVERLAY_SHA}))
+        links = self.enterContext(patch.object(launch, "_shortcut_bytes", return_value=b"team"))
+        with self.assertRaisesRegex(ValueError, "approved commit"):
+            update.protect_team_checkout(*args)
+        fixture.git("switch", "--detach", fixture.new)
+        with self.assertRaisesRegex(ValueError, "packages"):
+            update.protect_team_checkout(*args[:-1], [fixture.pending, fixture.package])
+        stage.assert_not_called()
+        audit.assert_not_called()
+        result = update.protect_team_checkout(*args)
+        self.assertEqual(result["status"], "team_launcher_ready")
+        audit.assert_called_once_with(fixture.new)
+        self.assertEqual(links.call_count, 2)
+        home = local / "HMB_GP_Production"
+        self.assertFalse((home / launch.STABLE).exists())
+        self.assertFalse((fixture.library / launch.RECEIPT).exists())
+        self.assertEqual((programs / "HMB Griptape Team.lnk").read_bytes(), b"team")
+        spec = next((home / "launchers").glob("*/release.json"))
+        selection = json.loads(spec.read_bytes())
+        proof = launch._team_runtime(selection)
+        self.assertEqual(proof["commit"], fixture.new)
+        self.assertEqual(selection["gold"], hosts[0].name)
+        self.assertEqual(launch._pending_transition(selection, proof, spec.parent)["gold"], hosts[1].name)
+        (spec.parent / "next-host-failed").touch()
+        self.assertIsNone(launch._pending_transition(selection, proof, spec.parent))
+        self.assertEqual(fixture.config.read_bytes(), fixture.config_before)
+        self.assertEqual(fixture.head(), fixture.new)
+        (fixture.library / "runtime.bin").write_bytes(b"unexpected")
+        with self.assertRaisesRegex(ValueError, "Team library changed"):
+            launch._team_runtime(selection)
+
     def test_hmb_on_older_desktop_then_native_desktop_upgrade(self):
         fixture = self.sandbox()
         fixture.policy.unlink()

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from collections import deque
 from contextlib import contextmanager
 import asyncio
 import copy
@@ -2502,7 +2503,9 @@ class HMBAgentLibrary(_BaseAgent):
         self._hmb_stage_receivers = {}
         self._hmb_accepted_prompt_owner = None
         self._hmb_shot_workers = {}
-        self._hmb_shot_action_ids = set()
+        # Evict only the oldest ID. Clearing the whole history on overflow
+        # lets a late duplicate reset or cancel act on a newer result or worker.
+        self._hmb_shot_action_ids = deque(maxlen=256)
         self._hmb_shot_local_tasks = set()
         self._hmb_shot_context: dict[str, Any] = {}
         self._hmb_shot_catalog_snapshot: dict[str, Any] = {}
@@ -4170,7 +4173,7 @@ class HMBAgentLibrary(_BaseAgent):
                 self._set_hmb_execution_result("failed", code="ONLY_RESOLVE_FAILED",
                                                message="Agent 실행에 실패했습니다. 노드 로그를 확인하세요.")
 
-        self._hmb_shot_action_ids.add(request_id)
+        self._hmb_shot_action_ids.append(request_id)
         future = asyncio.run_coroutine_threadsafe(resolve(), loop)
         self._hmb_only_run_task = future
         self._hmb_shot_local_tasks.add(future)
@@ -4186,9 +4189,7 @@ class HMBAgentLibrary(_BaseAgent):
             return self._hmb_apply_manual_rebind(action)
         if action.get("kind") in {"run_selected", "cancel_selected"}:
             self._hmb_assert_rebind_execution_ready()
-        self._hmb_shot_action_ids.add(request_id)
-        if len(self._hmb_shot_action_ids) > 256:
-            self._hmb_shot_action_ids = {request_id}
+        self._hmb_shot_action_ids.append(request_id)
         if selected is None:
             selected = self._hmb_shot_channel_subscription()
         channel, shot = selected.get("channel_uuid"), selected.get("shot_uuid")
@@ -4545,7 +4546,9 @@ class HMBAgentLibrary(_BaseAgent):
         request_id = str(action.get("request_id") or "")
         if not re.fullmatch(r"[0-9a-f]{32}", request_id):
             return
-        if action["kind"] in {"select", "reset"} and request_id in self._hmb_shot_action_ids:
+        # A replayed Run/Cancel must not switch the editor before the worker
+        # deduplication check. Refresh remains a read-only acknowledgement.
+        if action["kind"] != "refresh" and request_id in self._hmb_shot_action_ids:
             self._hmb_layout_shot_editor()
             return
         catalog = getattr(self, "_hmb_shot_catalog_snapshot", {})
@@ -4570,9 +4573,7 @@ class HMBAgentLibrary(_BaseAgent):
             from _hmb_shot_routing import assert_shot_editable
             assert_shot_editable(self, catalog["channel_uuid"], requested["shot_uuid"])
         if reset:
-            self._hmb_shot_action_ids.add(request_id)
-            if len(self._hmb_shot_action_ids) > 256:
-                self._hmb_shot_action_ids = {request_id}
+            self._hmb_shot_action_ids.append(request_id)
             try:
                 if not self._hmb_reset_selected_shot(target=exact[0]):
                     raise ValueError("샷 연결을 확인한 후 다시 초기화하세요.")
@@ -4590,9 +4591,7 @@ class HMBAgentLibrary(_BaseAgent):
             self._hmb_request_editor_layout()
             return
         if action["kind"] == "select":
-            self._hmb_shot_action_ids.add(request_id)
-            if len(self._hmb_shot_action_ids) > 256:
-                self._hmb_shot_action_ids = {request_id}
+            self._hmb_shot_action_ids.append(request_id)
             self._hmb_legacy_saved_widget_value = None
         shot = exact[0]
         action_kind = action["kind"]

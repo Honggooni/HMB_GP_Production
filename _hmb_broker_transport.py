@@ -704,6 +704,44 @@ def _broker_require_exact_response_url(response: Any, expected_url: str) -> None
         )
 
 
+def _broker_image_not_captured(error: urllib.error.HTTPError, expected_url: str, limit: int) -> bool:
+    """Only an exact image-create rejection can release the provisional ID."""
+    def unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError("Duplicate Broker response field.")
+        return fields
+
+    try:
+        _broker_require_exact_response_url(error, expected_url)
+        body = error.read(limit + 1)
+        if not body or len(body) > limit:
+            return False
+        # An intermediary can return a different format or a truncated body.
+        types = [value for key, value in error.headers.items() if key.lower() == "content-type"]
+        lengths = [value for key, value in error.headers.items() if key.lower() == "content-length"]
+        if types and (len(types) != 1 or not re.fullmatch(
+                r'application/json(?:\s*;\s*charset=(?:utf-8|"utf-8"))?', types[0].strip(), re.I)):
+            return False
+        if lengths and lengths != [str(len(body))]:
+            return False
+        reply = json.loads(body.decode("utf-8"), object_pairs_hook=unique_fields)
+    except Exception:
+        # Origin, read and parse failures are all inconclusive after POST.
+        return False
+    if not isinstance(reply, dict) or reply.get("request_captured") is not False:
+        return False
+    if error.code == 503:
+        return (set(reply) == {"request_captured", "error_code"}
+                and reply["error_code"] == "image_storage_before_admission")
+    # Accept the original one-field acknowledgement and the gateway contract.
+    return (error.code == 409 and (
+        set(reply) == {"request_captured"} or (
+            set(reply) <= {"request_captured", "error_code", "resubmit_allowed"}
+            and reply.get("error_code") == "maintenance_admission_changed_not_captured"
+            and reply.get("resubmit_allowed", False) is False)))
+
+
 def _broker_migrate_legacy_gateway_token(*, server_url: str) -> str:
     """Adopt an existing user's login only after this gateway authenticates it.
 
@@ -1457,12 +1495,19 @@ class _HMBAIBrokerBridge:
                 ):
                     terminal_result["_http_status"] = int(exc.code)
                     return self._reference_auth_response(terminal_result, reference_auth_epoch)
+            image_create = submission and method.upper() == "POST" and path == "/api/v1/generate/image"
+            not_captured = False
+            if image_create and (exc.code == 503 or (
+                    exc.code == 409 and queue_admission is not None and queue_operation == "image")):
+                not_captured = _broker_image_not_captured(
+                    exc, request.full_url, self._MAX_ERROR_CLASSIFICATION_BYTES)
+                error_body = b""  # This body was already consumed and is never projected to the client.
             message = self._safe_http_error_message(
                     exc, body=error_body, secret=headers["Authorization"][7:]
                 )
             if getattr(exc, "_hmb_interval_retry_exhausted", False):
                 message += "\nBroker submission cooldown retry limit reached. These interval-rejected requests did not start a provider render."
-            raise _BrokerError(
+            failure = _BrokerError(
                 message,
                 status_code=exc.code,
                 # A gateway/server failure does not prove that an idempotent
@@ -1470,9 +1515,13 @@ class _HMBAIBrokerBridge:
                 # client request ID and recover through Refresh instead of
                 # allowing a second create with a different key.
                 submission_outcome_unknown=bool(
-                    submission and 500 <= int(exc.code) <= 599
+                    submission and not not_captured and (
+                        500 <= int(exc.code) <= 599 or (image_create and exc.code in {404, 409}))
                 ),
-            ) from exc
+            )
+            failure.image_queue_not_captured = not_captured and exc.code == 409
+            failure.image_storage_not_captured = not_captured and exc.code == 503
+            raise failure from exc
         except _BrokerError as exc:
             # The POST has already crossed the transport boundary. An invalid
             # JSON/origin response cannot prove that it was never accepted.

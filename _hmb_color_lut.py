@@ -19,6 +19,7 @@ import tempfile
 import threading
 import time
 import uuid
+from functools import lru_cache
 from fractions import Fraction
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -125,6 +126,23 @@ def _publish_exclusive(staging: Path, destination: Path) -> None:
         raise ColorLUTError("Output already exists; choose a new path. No file was overwritten.") from exc
 
 
+def _cube_rows(size: int, settings: Mapping[str, Any]):
+    levels = [index / (size - 1) for index in range(size)]
+    for blue in levels:
+        for green in levels:
+            for red in levels:
+                rgb = _transform(red, green, blue, settings)
+                yield " ".join(f"{_cube_component(channel):.9f}" for channel in rgb) + "\n"
+
+
+@lru_cache(maxsize=4)
+def _export_cube_rows(look: tuple) -> str:
+    # ~1.23 MiB per default grid. Keep only numeric settings and deterministic
+    # samples, never source files or edit state. Larger custom grids stream once.
+    settings = dict(zip(("enabled", *STEP_KEYS), look))
+    return "".join(_cube_rows(CUBE_SIZE, settings))
+
+
 def write_cube(path: str | Path, settings: Any, size: int = CUBE_SIZE) -> dict[str, Any]:
     """Write a deterministic .cube (red fastest), refusing existing destinations."""
     if isinstance(size, bool) or not isinstance(size, int) or not 2 <= size <= 65:
@@ -143,11 +161,11 @@ def write_cube(path: str | Path, settings: Any, size: int = CUBE_SIZE) -> dict[s
             stream.write('# HMB Color LUT: sRGB display-domain RGB; trilinear interpolation\n')
             stream.write('# Settings: ' + json.dumps(normalized, sort_keys=True, separators=(",", ":")) + '\n')
             stream.write(f'TITLE "HMB Color LUT"\nLUT_3D_SIZE {size}\nDOMAIN_MIN 0.0 0.0 0.0\nDOMAIN_MAX 1.0 1.0 1.0\n')
-            for blue in range(size):
-                for green in range(size):
-                    for red in range(size):
-                        rgb = _transform(red / (size - 1), green / (size - 1), blue / (size - 1), normalized)
-                        stream.write(" ".join(f"{_cube_component(channel):.9f}" for channel in rgb) + "\n")
+            if size == CUBE_SIZE:
+                look = tuple(normalized[key] for key in ("enabled", *STEP_KEYS)) if normalized["enabled"] else (False,)
+                stream.write(_export_cube_rows(look))
+            else:
+                stream.writelines(_cube_rows(size, normalized))
         _publish_exclusive(staging, destination)
         return {"path": str(destination), "size": size, "sample_count": size**3, "settings": normalized,
                 "working_space": "sRGB", "interpolation": "trilinear"}
@@ -178,7 +196,7 @@ def _color_details(source: Path, *, review_tools: tuple[str, str] | None = None)
     if ffprobe:
         try:
             result = subprocess.run([ffprobe, "-v", "error", "-protocol_whitelist", "file,pipe", *options, "-show_streams", "-show_format", "-of", "json", str(source)],
-                                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, check=True)
+                                    capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=30, check=True)
             payload = json.loads(result.stdout)
             videos = [item for item in payload.get("streams", []) if item.get("codec_type") == "video"]
             video = next((item for item in videos if not item.get("disposition", {}).get("attached_pic")), None)
@@ -192,7 +210,7 @@ def _color_details(source: Path, *, review_tools: tuple[str, str] | None = None)
     # Bundled imageio FFmpeg may not ship ffprobe. Its stream header still reports
     # matrix/primaries/transfer and HDR side data; retain those instead of relabeling.
     result = subprocess.run([ffmpeg, "-hide_banner", "-protocol_whitelist", "file,pipe", *options, "-i", str(source)], capture_output=True, text=True,
-                            encoding="utf-8", errors="replace", timeout=30)
+                            encoding="utf-8", errors="replace", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=30)
     log = result.stderr or result.stdout
     line = next((line for line in log.splitlines() if "Video:" in line
                  and "attached pic" not in line.lower()), "")
@@ -539,7 +557,7 @@ def _sound_duration(path: Path) -> float:
     if probe:
         result = subprocess.run([probe, "-v", "error", "-protocol_whitelist", "file,pipe", "-select_streams", "a:0",
                                  "-show_entries", "stream=duration:format=duration", "-of", "json", str(path)],
-                                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
+                                capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=30)
         try:
             data = json.loads(result.stdout)
             streams = data.get("streams", [])
@@ -550,7 +568,7 @@ def _sound_duration(path: Path) -> float:
             raise ColorLUTError("Could not verify the selected sound's audio stream and duration.")
         return duration
     result = subprocess.run([ffmpeg, "-hide_banner", "-protocol_whitelist", "file,pipe", "-i", str(path)],
-                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
+                            capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=30)
     log = result.stderr or result.stdout
     match = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", log)
     if "Audio:" not in log or not match:
@@ -714,7 +732,11 @@ def _run_export(command: list[str], cwd: Path, cancel_event: threading.Event | N
                 if latest[0] != last:
                     last = latest[0]
                     _notify(progress, last)
-                time.sleep(0.1)
+                # Return as soon as FFmpeg exits. Keep cancellation bounded during a long encode.
+                try:
+                    process.wait(timeout=0.08)
+                except subprocess.TimeoutExpired:
+                    pass
             reader.join(timeout=3)
             if process.returncode:
                 error_log.flush()
@@ -733,6 +755,12 @@ def _run_export(command: list[str], cwd: Path, cancel_event: threading.Event | N
             reader.join(timeout=3)
             if process.stdout is not None:
                 process.stdout.close()
+
+
+def _verify_encoded_depth(codec: str, result: Mapping[str, Any]) -> None:
+    expected = {"hevc10": "yuv420p10le", "prores": "yuv422p10le"}.get(codec)
+    if expected and result.get("pixel_format") != expected:
+        raise ColorLUTError("The encoded MOV does not match the selected 10-bit pixel format.")
 
 
 def _encoder_options(codec: str) -> list[str]:
@@ -836,6 +864,8 @@ def export_video(source_path: Any, output_path: str | Path, settings: Any, codec
             raise ColorLUTError("Color LUT export produced no video.")
         result_details = _color_details(staging)
         result_probe = _basic_probe(staging, result_details)
+        if not video_copy:
+            _verify_encoded_depth(codec, result_probe)
         if (result_probe["width"], result_probe["height"]) != (width, height):
             raise ColorLUTError("Color LUT output resolution changed unexpectedly.")
         expected_audio_count = int(bool(tracks or (original_audio == "preserve" and source_probe["has_audio"]))) if mixing else len(source_probe.get("audio_streams", []))
@@ -1027,6 +1057,7 @@ def export_timeline(clips: Sequence[Mapping[str, Any]], output_path: str | Path,
         check_cancelled()
         details = _color_details(staging)
         result = _basic_probe(staging, details)
+        _verify_encoded_depth(codec, result)
         if ((result["width"], result["height"]) != (width, height)
                 or result["video_codec"] != {"hevc10": "hevc", "prores": "prores", "ffv1": "ffv1"}[codec]
                 or abs(result["frame_rate"] - float(fps)) > .01

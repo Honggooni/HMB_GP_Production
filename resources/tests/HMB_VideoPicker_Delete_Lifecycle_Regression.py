@@ -4,6 +4,7 @@ from copy import deepcopy
 from contextlib import contextmanager
 import importlib.util
 from pathlib import Path
+import os
 import sys
 import tempfile
 import threading
@@ -136,7 +137,7 @@ assert cleared_state["scene_stage"] == "VIDEO_READY"
 
 
 # Import remains terminal and must not inherit the transient operation stage.
-tmp_parent = ROOT / ".tmp"
+tmp_parent = Path(os.environ.get("HMB_RUN_TEMP") or ROOT / ".tmp")
 tmp_parent.mkdir(parents=True, exist_ok=True)
 with tempfile.TemporaryDirectory(
     prefix="hmb_delete_lifecycle_",

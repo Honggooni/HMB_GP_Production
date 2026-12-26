@@ -662,6 +662,60 @@ try{
    }finally{mounted.cleanup();host.remove();}
  });
  assert.deepEqual(restoredWriter,[1,true]);
+ // A render can start after pointerdown. Cancel that preview only for its
+ // owning Shot or a full host lock, even when the lock ends before pointerup.
+ await page.evaluate(data=>{
+   controller.cleanup();
+   const host=document.getElementById('host');
+   document.getElementById('shell').style.cssText='width:1800px;height:1600px';
+   data.images[0].frame_range_intent={version:1,enabled:true,start_frame:1,end_frame:120,
+     ranges:[{start:10,end:20}],selected_index:0};
+   data.sound_sources=[{instance_id:'voice',source_uid:'fixture',audio:'@audio1',name:'Voice',
+     purpose:'both',enabled:true,duration_seconds:8}];
+   data.sound_overlays={voice:{range_enabled:true,ranges:[{start_seconds:.5,in_seconds:0,out_seconds:.8}]}};
+   data.sound_connection={enabled:true,project_id:'Show',revision:1};
+   window.latest=widget.normalizeState(data);
+   window.writes=0;
+   window.controller=widget.default(host,props(latest));
+   let revision=0;
+   window.setRangeLock=mode=>{
+     const shot=mode==='other'?data.image_asset.shot_catalog[1]:data.shot;
+     const status={shot_status_revision:++revision,shot_edit_locks:['other','current'].includes(mode)?[shot]:[],
+       completed_prompt_shots:[]};
+     controller.update({...props(latest),disabled:mode==='host',
+       value:JSON.stringify({schema:'hmb-prompt-shot-status',status,document:latest})});
+   };
+ },fixture);
+ const setLock=mode=>page.evaluate(mode=>setRangeLock(mode),mode);
+ for(const [selector,bars] of [['[data-frame-track]','.frame-range-bar'],['[data-sound-row] .ruler','.clip']]){
+   const track=page.locator(selector);
+   const ranges=track.locator(bars);
+   const before=await ranges.allTextContents();
+   assert.equal(before.length,1);
+   for(const mode of ['current','host']){
+     await track.scrollIntoViewIfNeeded();
+     const box=await track.boundingBox();
+     const move=ratio=>page.mouse.move(box.x+box.width*ratio,box.y+box.height/2,{steps:3});
+     await move(.4);await page.mouse.down();await move(.6);
+     await ranges.nth(1).waitFor({state:'attached'});
+     await setLock('other');
+     assert.equal(await ranges.count(),2,'A different Shot must not cancel this gesture');
+     await setLock(mode);
+     assert.deepEqual(await ranges.allTextContents(),before,'A lock restores the pre-drag intervals');
+     if(mode==='current') {
+       for(const control of ['[data-frame-track]','[data-image-drag-handle]','.ruler']){
+         assert.ok(await page.locator(control).first().evaluate(el=>el.inert),control);
+       }
+     }
+     await setLock('none');await move(.7);await page.mouse.up();
+     assert.deepEqual(await ranges.allTextContents(),before,'Unlock cannot resume the cancelled edit');
+   }
+ }
+ assert.equal(await page.evaluate(()=>writes),0);
+ await page.locator('[data-frame-track]').press('ArrowRight');
+ await page.waitForFunction(()=>writes===1);
+ assert.deepEqual(await page.evaluate(()=>latest.images[0].frame_range_intent.ranges),[{start:11,end:21}]);
+
  assert.equal(external,0);assert.deepEqual(failures,[]);
  console.log('HMB Prompt Asset selection lifecycle: PASS (same UUID add/remove/reorder, five documents, Korean draft/caret, disconnected X and fresh 0-1-3 selections; 7-to-8 full editor, edit before ACK, reordered UID, cancellation and shot-switch isolation; external0)');
 }finally{await browser.close();await new Promise(resolve=>server.close(resolve));}

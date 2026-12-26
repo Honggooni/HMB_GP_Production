@@ -771,7 +771,7 @@ try {
     const runtime = "a".repeat(32);
     const cards = () => [...carrier.querySelectorAll("[data-job-id]")];
     const card = id => cards().find(node => node.dataset.jobId === id);
-    const snapshot = override => ({kind:"gallery", images:[first], jobs:[], generation_limit:5,
+    const snapshot = override => ({kind:"gallery", images:[first], jobs:[], generation_managed:true,
       active_job_count:0, gallery_revision:1, gallery_runtime_id:runtime, completed_job_ids:[], ...override});
     const wrap = value => ({value:JSON.stringify(value), onChange:raw => {
       const command = JSON.parse(raw);
@@ -817,12 +817,12 @@ try {
     return {requests:fixture.requests,disabled:fixture.button.disabled,nativeClicks:nativeGenerationClicks};
   });
   const ids = initialRequests.requests.map(entry => entry.command.job_id);
-  assert.equal(new Set(ids).size,5);
+  assert.equal(new Set(ids).size,6);
   ids.forEach(id => assert.match(id,/^[0-9a-f]{32}$/));
   assert.deepEqual(initialRequests,{requests:ids.map((id,index) => ({command:{schema:"hmb-image-gallery-action-v1",
-    action:"generate",job_id:id},atDispatch:"generating",painted:index+1})),disabled:true,nativeClicks:4});
+    action:"generate",job_id:id},atDispatch:"generating",painted:index+1})),disabled:false,nativeClicks:4});
   await page.clock.runFor(50);
-  assert.deepEqual(await page.evaluate(() => managedGeneration.cards().map(node => node.dataset.state)),Array(5).fill("generating"),
+  assert.deepEqual(await page.evaluate(() => managedGeneration.cards().map(node => node.dataset.state)),Array(6).fill("generating"),
     "Optimistic cards survive a painted frame before any server reply");
   await page.evaluate(ids => {
     const fixture = managedGeneration;
@@ -832,7 +832,7 @@ try {
     const fixture = managedGeneration;
     return {order:fixture.cards().map(node => node.dataset.jobId),same:fixture.cards().every(node => node === fixture.mountCards.get(node.dataset.jobId)),
       disabled:fixture.button.disabled};
-  }),{order:ids,same:true,disabled:true});
+  }),{order:ids,same:true,disabled:false});
   await page.evaluate(ids => {
     const fixture = managedGeneration;
     fixture.push({gallery_revision:3,active_job_count:1,images:[second,first],completed_job_ids:[ids[0]],jobs:[{id:ids[1],state:"generating"}]});
@@ -848,7 +848,7 @@ try {
       images:fixture.carrier.querySelectorAll(".hmb-image-generation-gallery__item").length,disabled:fixture.button.disabled};
   },ids),{order:ids.slice(1),accepted:"generating",failed:"failed",sameFailure:true,images:2,disabled:false});
   await page.clock.fastForward(30_000);
-  assert.deepEqual(await page.evaluate(ids => ids.slice(3).map(id => managedGeneration.card(id)?.dataset.state),ids),["interrupted","interrupted"]);
+  assert.deepEqual(await page.evaluate(ids => ids.slice(3).map(id => managedGeneration.card(id)?.dataset.state),ids),["interrupted","interrupted","interrupted"]);
   await page.evaluate(ids => {
     const fixture = managedGeneration;
     fixture.push({gallery_revision:4,active_job_count:1,completed_job_ids:[ids[0]],jobs:[{id:ids[3],state:"generating"}]});
@@ -857,16 +857,59 @@ try {
     && managedGeneration.card(id)?.dataset.state === "generating",ids[3]),true,"Late authority can recover a timed-out card in place");
   assert.deepEqual(await page.evaluate(ids => {
     const fixture = managedGeneration;
-    fixture.push({gallery_revision:5,completed_job_ids:[ids[0],ids[3],ids[4]],jobs:[{id:"retained-task",state:"interrupted"}]});
+    fixture.push({gallery_revision:5,completed_job_ids:[ids[0],ids[3],ids[4],ids[5]],jobs:[{id:"retained-task",state:"interrupted"}]});
     fixture.button.click();
     const request = fixture.requests.at(-1).command.job_id;
     const optimistic = fixture.card(request);
-    fixture.push({gallery_revision:6,active_job_count:1,completed_job_ids:[ids[0],ids[3],ids[4]],jobs:[{id:request,state:"generating"}]});
+    fixture.push({gallery_revision:6,active_job_count:1,completed_job_ids:[ids[0],ids[3],ids[4],ids[5]],jobs:[{id:request,state:"generating"}]});
     const recovery = Boolean(optimistic && fixture.card(request) === optimistic && !fixture.card("retained-task"));
     fixture.push({gallery_runtime_id:"b".repeat(32),gallery_revision:0});
     fixture.push({gallery_revision:7,active_job_count:5,jobs:[{id:request,state:"generating"}]});
     return {recovery,onlyCurrentRuntime:fixture.cards().length===0 && !fixture.button.disabled,nativeClicks:nativeGenerationClicks};
   },ids),{recovery:true,onlyCurrentRuntime:true,nativeClicks:4});
+  const burst = await page.evaluate(() => {
+    const f = managedGeneration;
+    const gallery_runtime_id = "c".repeat(32);
+    const billing = {mode:"auto", ready:true, project_id:"sw", episode:"e206", revision:1};
+    f.updateBurst = data => f.push({gallery_runtime_id, billing, ...data});
+    f.updateBurst({gallery_revision:1});
+    const offset = f.requests.length;
+    for (let i = 0; i < 101; i++) f.button.click();
+    const ids = f.requests.slice(offset).map(entry => entry.command.job_id);
+    const prefix = ids[0].slice(0,24);
+    const painted = f.cards().length;
+    // No intermediate frames. The compatibility tail alone omits 37 completions.
+    f.updateBurst({gallery_revision:3, completed_job_ids:ids.slice(-64), settled_job_ranges:{[prefix]:[[1,101]]}});
+    f.updateBurst({gallery_revision:2, jobs:[{id:ids[0],state:"generating"}]});
+    f.replies.get(ids[0]).reject(new Error("lost response after completion"));
+    return {ids, painted, remaining:f.cards().length};
+  });
+  await page.clock.fastForward(30_000);
+  assert.deepEqual({painted:burst.painted, remaining:burst.remaining,
+    afterTimeout:await page.evaluate(() => managedGeneration.cards().length)}, {painted:101, remaining:0, afterTimeout:0});
+  const stream = burst.ids[0].slice(0,24);
+  assert.deepEqual(burst.ids, Array.from({length:101}, (_,i) => stream + (i+1).toString(16).padStart(8,"0")));
+  const gap = await page.evaluate(prefix => {
+    const f = managedGeneration;
+    for (let i = 0; i < 4; i++) f.button.click();
+    const [done, missing, failed, active] = f.requests.slice(-4).map(entry => entry.command.job_id);
+    const jobs = [{id:failed,state:"failed"}, {id:active,state:"generating"}];
+    f.updateBurst({gallery_revision:4, jobs, settled_job_ranges:{[prefix]:[[1,102],[104,104]], ["d".repeat(24)]:[[1,200]]}});
+    f.updateBurst({gallery_revision:2, settled_job_ranges:{[prefix]:[[1,105]]}});
+    f.push({gallery_revision:99, settled_job_ranges:{[prefix]:[[1,105]]}}); // retired runtime
+    return [done, missing, failed, active].map(id => f.card(id)?.dataset.state ?? null);
+  }, stream);
+  assert.deepEqual(gap, [null, "generating", "failed", "generating"]);
+  await page.clock.fastForward(30_000);
+  assert.deepEqual(await page.evaluate(() => managedGeneration.cards().map(card => card.dataset.state)),
+    ["interrupted","failed","generating"]);
+  assert.equal(await page.evaluate(prefix => {
+    const f = managedGeneration;
+    f.updateBurst({gallery_revision:5, settled_job_ranges:{[prefix]:[[1,105]]}});
+    return f.cards().length;
+  },stream),0);
+  report.widget_commands += 105;
+  report.cases.push("101 merged completions clear all timers; late, missing, failed and active requests remain distinct");
   const rowQueries = await page.evaluate(async () => {
     const host = document.querySelector("#host"), original = host.querySelector;
     let scans = 0;
@@ -989,11 +1032,32 @@ try {
   assert.equal(await headerGenerate.isDisabled(),false);
   assert.deepEqual((await billingRequests()).slice(6).map(item=>item.action),
     ["billing_refresh","billing_refresh","billing","billing_refresh"]);
-  report.widget_commands+=4;
+  await page.evaluate(()=>pushBilling({project_id:"ka",project_locked:true,revision:11,loading:true}));
+  assert.equal(await billingRefresh.isDisabled(),true);
+  await page.clock.fastForward(31_000);
+  assert.equal(await billingRefresh.isDisabled(),false,"Even an acknowledged but stalled billing read can be refreshed");
+  assert.equal(await billingEpisode.isDisabled(),true);
+  assert.equal(await headerGenerate.isDisabled(),true);
+  await billingRefresh.click();
+  assert.deepEqual((await billingRequests()).at(-1),{schema,action:"billing_refresh",gallery_runtime_id,billing_revision:11});
+  await page.evaluate(()=>pushBilling({project_id:"ka",project_locked:true,episode:"e301",ready:true,revision:12},
+      {active_job_count:101,generation_limit:5}));
+  assert.equal(await headerGenerate.isDisabled(),false,"Legacy capacity fields must not disable the current gallery");
+  await billingRefresh.click();
+  await page.evaluate(()=>pushBilling({project_id:"ka",project_locked:true,episode:"e301",ready:true,revision:12},
+      {completed_job_ids:["earlier-image"]}));
+  assert.equal(await headerGenerate.isDisabled(),true,"An unrelated completion cannot confirm a pending billing read");
+  await page.evaluate(()=>pushBilling({project_id:"ka",project_locked:true,episode:"e301",ready:true,revision:13},
+      {recovery_invalid:true}));
+  assert.equal(await headerGenerate.isDisabled(),true);
+  assert.match(await headerGenerate.getAttribute("title"),/복구/);
+  await page.evaluate(()=>pushBilling({project_id:"ka",project_locked:true,episode:"e301",ready:true,revision:13}));
+  assert.equal(await headerGenerate.isDisabled(),false);
+  report.widget_commands+=6;
   report.cases.push("Rebinding a mounted ImageAsset requests the changed catalog once and an unacknowledged edit cannot submit");
   await page.evaluate(() => { managedGeneration.gallery.cleanup(); managedGeneration.carrier.remove(); });
-  report.widget_commands += 6;
-  report.cases.push("five immediate and ordered cards before acknowledgment, sixth click blocked, exact reconciliation over delayed responses, failure, timeout, recovery and runtime restart");
+  report.widget_commands += 7;
+  report.cases.push("six immediate and ordered cards before acknowledgment, sixth click submitted, exact reconciliation over delayed responses, failure, timeout, recovery and runtime restart");
 
   assert.equal(await page.evaluate(() => {
     const carrier = document.querySelector("#carrier");

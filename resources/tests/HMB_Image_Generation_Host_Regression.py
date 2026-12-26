@@ -110,7 +110,7 @@ async def exercise(engine, directory):
     images_by_job = {}
     create_started, release_create = Event(), Event()
     next_create_started, release_next_create = Event(), Event()
-    parallel_prompts = [f"별도 생성 요청 {index}" for index in range(1, 4)]
+    parallel_prompts = [f"별도 생성 요청 {index}" for index in range(1, 7)]
     parallel_barriers = {prompt: (Event(), Event()) for prompt in parallel_prompts}
     create_lock = Lock()
     generation_button_elements = {}
@@ -680,10 +680,10 @@ async def exercise(engine, directory):
                 node.set_parameter_value("prompt", prompt, initial_setup=True)
                 click_generate(node)
             await wait_for(lambda: all(entered.is_set() for entered, _ in parallel_barriers.values()))
-            assert len(creates) == 9 and len(downloads) == 7
+            assert len(creates) == 6 + len(parallel_prompts) and len(downloads) == 7
             assert assert_gallery(node, busy=True, paths=all_paths, selected_id=old_image_id) == history
-            concurrent = {payload["prompt"]: payload["client_request_id"] for payload in creates[-3:]}
-            assert set(concurrent) == set(parallel_prompts) and len(set(concurrent.values())) == 3
+            concurrent = {payload["prompt"]: payload["client_request_id"] for payload in creates[-len(parallel_prompts):]}
+            assert set(concurrent) == set(parallel_prompts) and len(set(concurrent.values())) == len(parallel_prompts)
             cards = gallery_snapshot(node, busy=True)["jobs"]
             assert {row["id"] for row in cards if row["state"] == "generating"} == set(concurrent.values())
             assert not any(row["state"] == "queued" for row in cards)
@@ -694,19 +694,19 @@ async def exercise(engine, directory):
             assert parallel_path.read_bytes() == original_image.data
             assert_gallery(node, busy=True, paths=[parallel_path, *all_paths], selected_id=old_image_id)
             cards = gallery_snapshot(node, busy=True)["jobs"]
-            assert {row["id"] for row in cards if row["state"] == "generating"} == {concurrent[prompt] for prompt in parallel_prompts[:2]}
+            assert {row["id"] for row in cards if row["state"] == "generating"} == {concurrent[prompt] for prompt in parallel_prompts[:-1]}
         finally:
             for _, release in parallel_barriers.values():
                 release.set()
         while node._button_futures:
             await asyncio.wait_for(asyncio.gather(*(asyncio.wrap_future(future)
                 for future in tuple(node._button_futures))), 12)
-        assert len(creates) == 9 and len(downloads) == 10
+        assert len(creates) == 6 + len(parallel_prompts) and len(downloads) == 7 + len(parallel_prompts)
         completed = gallery_snapshot(node, busy=False)
         assert not any(row["state"] in {"generating", "queued"} for row in completed["jobs"])
         assert completed["selected_image_id"] == old_image_id
         distinct_outputs = {Path(File(row["url"]).resolve()) for row in completed["images"]} - set(history)
-        assert len(distinct_outputs) == 3 and parallel_path in distinct_outputs
+        assert len(distinct_outputs) == len(parallel_prompts) and parallel_path in distinct_outputs
         assert all(path.read_bytes() == original_image.data for path in distinct_outputs)
         assert Path(node.parameter_output_values["IMAGE_OUT"].value).samefile(original_path)
         assert not (directory / "not-submitted.png").exists()
@@ -735,7 +735,7 @@ async def exercise(engine, directory):
                 "removed_cards_stay_removed_after_recovery_and_reopen_with_originals_and_outputs_preserved": True,
                 "renamed_loader_output_remains_connected": True},
             "generate_button": {"native_element": True, "below_prompt": True, "empty_prompt_creates": 0,
-                "ready_and_reopened_creates": 2, "overlapping_clicks": 3, "visible_per_request_spinners": True,
+                "ready_and_reopened_creates": 2, "overlapping_clicks": len(parallel_prompts), "visible_per_request_spinners": True,
                 "per_click_inputs_preserved": True, "shared_output_name_yields_distinct_originals": True,
                 "locked_or_deleted": 0},
             "network_requests": 0, "paid_generation": False, "user_workflow_changes": 0}, sort_keys=True))

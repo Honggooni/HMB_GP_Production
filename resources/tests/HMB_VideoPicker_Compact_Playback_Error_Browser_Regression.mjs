@@ -22,7 +22,26 @@ window.events=[];for(const name of ['loadstart','error','play','playing','pause'
 window.props=value=>({value,onChange:v=>window.publications.push(structuredClone(v))});
 window.mountState=value=>window.controller=mount(window.root,window.props(value));window.ready=true;
 </script>`;
-let fixtureBytes=Buffer.alloc(0),allowA=false;const mediaRequests=[];
+// A wall-clock MediaRecorder can stop before the first frame on a busy runner.
+// Synthetic VP8, generated once with no runtime FFmpeg or user media dependency:
+// ffmpeg -f lavfi -i "color=0x33cc88:s=160x90:r=12,hue=h=45*n" -frames:v 8 -bitexact -c:v libvpx -threads 1 clip.webm
+const fixtureBytes = Buffer.from(`
+GkXfo59ChoEBQveBAULygQRC84EIQoKEd2VibUKHgQJChYECGFOAZwEAAAAAAAM+EU2bdLpNu4tTq4QVSalmU6yB
+oU27i1OrhBZUrmtTrIHGTbuMU6uEElTDZ1OsggETTbuMU6uEHFO7a1OsggMo7AEAAAAAAABZAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAVSalmoCrXsYMPQkBNgIRMYXZmV0GETGF2ZkSJiECE0AAAAAAAFlSua8iuAQAAAAAAAD/XgQFz
+xYgAAAAAAAAAAZyBACK1nIN1bmSIgQCGhVZfVlA4g4EBI+ODhAT3kNXgkLCBoLqBWpqBAlWwhFW5gQESVMNn0HNz
+zWPAi2PFiAAAAAAAAAABZ8iYRaOHRU5DT0RFUkSHi0xhdmMgbGlidnB4Z8ihRaOIRFVSQVRJT05Eh5MwMDowMDow
+MC42NjYwMDAwMDAAH0O2dUG654EAo9GBAACAsAUAnQEqoABaAABHCIWFiIWEiAICAnWqAgZ5laYaqk13EOqpNdxD
+qqTXcQ6qk13EOqpNdxDeAP7xcg9fAFPVH/7uJ/+7if/u4n/3Z8CjsoEAUwCxAwAFEKwAGAAYt4f0AAuziCrAAFWA
+AKsAAVYAAqv8AJv9XYnwoQSCIZqxmPAAo7CBAKcAsQMABRCsABgAGLeH9AALs4gqwABVgACrAAFWAAKr/ACb5FIs
+ZW/JI9XMZYCjsYEA+gCxAwAFEKwAGAAYt4f0AAuziCrAAFWAAKsAAVYAAqv8AJociXwkp/7gzPq6/wCjr4EBTQBx
+AwAFEKwAGAAYt/QMAAAVgArABWACsAFYAKwAVeD+2ymKH/jePAryXY6Ao7KBAaEAsQMABRCsABgAGLeH9AALs4gq
+wABVgACrAAFWAAKr/ACb/i2kdCmQvKHIscegAKOwgQH0ALEDAAUQrAAYABi3h/QAC7OIKsAAVYAAqwABVgACq/wA
+m+u8WlGv1qZGPn3Ao7KBAkcAsQMABRCsABgAGLeH9AALs4gqwABVgACrAAFWAAKr/ACbKUM1YzKz/3HYG67xABxT
+u2uRu4+zgQC3iveBAfGCAWjwgQM=
+`, 'base64');
+let allowA=false;const mediaRequests=[];
 const server=http.createServer((request,response)=>{
   const url=new URL(request.url,'http://127.0.0.1');response.setHeader('Cache-Control','no-store');
   if(url.pathname==='/widget.js'){response.setHeader('Content-Type','text/javascript; charset=utf-8');response.end(source);return;}
@@ -46,16 +65,29 @@ try {
   const errors=[],external=[];page.on('pageerror',error=>errors.push(error.message));
   await page.route('**/*',route=>route.request().url().startsWith(origin+'/')?route.continue():(external.push(route.request().url()),route.abort()));
   page.setDefaultTimeout(10000);await page.goto(origin);await page.waitForFunction(()=>window.ready);
-  // A short video is recorded entirely in memory. This test does not convert,
-  // copy or write any user's media, and needs no FFmpeg/provider connection.
-  fixtureBytes=Buffer.from(await page.evaluate(async()=>{
-    const canvas=document.createElement('canvas');canvas.width=160;canvas.height=90;const ctx=canvas.getContext('2d'),stream=canvas.captureStream(0),chunks=[];
-    const recorder=new MediaRecorder(stream,{mimeType:'video/webm;codecs=vp8'});recorder.ondataavailable=e=>{if(e.data.size)chunks.push(e.data);};
-    const complete=new Promise(resolve=>recorder.onstop=async()=>resolve(Array.from(new Uint8Array(await new Blob(chunks,{type:'video/webm'}).arrayBuffer()))));
-    recorder.start();let frame=0;const timer=setInterval(()=>{ctx.fillStyle=frame++%2?'#f36':'#3c8';ctx.fillRect(0,0,160,90);stream.getVideoTracks()[0].requestFrame();},50);
-    await new Promise(resolve=>setTimeout(resolve,800));clearInterval(timer);recorder.stop();stream.getTracks().forEach(t=>t.stop());return complete;
-  }));assert.ok(fixtureBytes.length>100);
-  await page.evaluate(async origin=>{const video=document.createElement('video');video.muted=true;document.body.append(video);try{await new Promise((resolve,reject)=>{video.addEventListener('loadeddata',resolve,{once:true});video.addEventListener('error',()=>reject(new Error('Memory-only fixture failed to decode: '+video.error?.message)),{once:true});video.src=origin+'/c.webm';video.load();});}finally{video.pause();video.removeAttribute('src');video.load();video.remove();}},origin);
+  // Decode through the same loopback and range handler as the widget cards.
+  const fixture = await page.evaluate(async origin => {
+    const video = document.createElement('video');
+    video.muted = true;
+    document.body.append(video);
+    try {
+      await new Promise((resolve, reject) => {
+        video.addEventListener('loadeddata', resolve, {once:true});
+        video.addEventListener('error', () => reject(new Error('Fixture decode failed: ' + video.error?.message)), {once:true});
+        video.src = origin + '/c.webm';
+        video.load();
+      });
+      return {width:video.videoWidth, height:video.videoHeight, duration:video.duration};
+    } finally {
+      video.pause();
+      video.removeAttribute('src');
+      video.load();
+      video.remove();
+    }
+  }, origin);
+  assert.equal(fixture.width, 160);
+  assert.equal(fixture.height, 90);
+  assert.ok(Math.abs(fixture.duration - 8/12) < 0.002, 'WebM duration must match the eight frames at 12 fps.');
   const shot='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
   const value={runtime_instance_id:'compact-error-browser',language:'en',state_revision:1,state_writer:'python',active_picker_shot_uuid:shot,shot_uuid:shot,preview_video_uid:'a',selected_video_uid:'a',viewport_mode:'video',
     picker_shots:[{workspace_uuid:shot,name:'Error retry',number:1,video_asset_uids:['a','b','c'],selected_video_uids:['a'],preview_video_uid:'a'}],

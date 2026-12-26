@@ -238,7 +238,8 @@ class RegistrationIdentityTests(unittest.TestCase):
             return "import:" + hashlib.sha256(f"{kind}\n{reference}".encode()).hexdigest()[:24]
 
         with TemporaryDirectory() as directory:
-            path = (Path(directory) / "Dingo.jpg").resolve()
+            path = (Path(directory) / "ep#2.{fixture}" / "Dingo.jpg").resolve()
+            path.parent.mkdir()
             path.write_bytes(b"existing imported image")
             old_uid = import_uid("path", path.as_posix().casefold())
             old = {**external("Dingo"), "source_uid": old_uid, "order_key": old_uid}

@@ -116,6 +116,26 @@ def job(state: dict) -> dict:
     return json.loads(lines[lines.index("HMB JOB DATA (JSON):") + 1])
 
 
+# Local paths may contain literal hash marks. Only URLs have fragments.
+paths = payload()
+for video, path in zip(paths["videos"], (
+    "D:/Show/ep#2/basket-clip.mp4",
+    r"\\studio\media\#!sandbox.fixture\motion#2.v1.mov",
+    "file:///D:/Show/mask.mov#t=1",
+    "https://fixture.invalid/original.mp4?token=private/path#fragment",
+), strict=True):
+    video["video_path"] = path
+path_state = apply(paths)
+expected_labels = ["basket-clip", "motion#2.v1", "mask", "original"]
+assert [row["label"] for row in path_state["videos"]] == expected_labels
+assert [row["label"] for row in job(path_state)["videos"]] == expected_labels
+visible = prompt._build_prompt_package(path_state)
+speakers = prompt._sound_speaker_sources(path_state)
+for slot, label in enumerate(expected_labels, 1):
+    assert f"@video{slot} = {label} /" in visible
+    assert speakers[slot - 1]["label"].endswith(f" {label}")
+
+
 blender = apply(payload())
 videos = blender["videos"][:4]
 assert [item["video_uid"] for item in videos] == ["depth", "motion", "mask", "original"]

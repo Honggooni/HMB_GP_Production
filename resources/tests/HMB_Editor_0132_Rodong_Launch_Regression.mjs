@@ -56,11 +56,12 @@ const evidence=process.env.HMB_LIFECYCLE_REPORT_DIR;
 if(evidence)fs.mkdirSync(evidence,{recursive:true});
 const browser=await nativeTestPlaywright().chromium.launch({headless:true,executablePath:nativeTestBrowserPath()});
 
-function parentBridge(engineVersion) {
+function parentBridge(engineVersion,restoreExisting) {
   const origin=location.origin;
   window.calls=[];
   const workflow={workflow_id:'00000000-0000-4000-8000-000000000132',name:'workflow_1',display_name:'workflow_1',is_saved:false};
-  let open=false;
+  let open=restoreExisting;
+  workflow.is_saved=restoreExisting;
   let basketPending=false;
   function result(type,args) {
     switch(type) {
@@ -116,12 +117,12 @@ page.on('console',message=>{
   if(message.type()==='error')diagnostics.push(message.text());
 });
 const external=new Set();
-let serveOverlay=false;
+let serveOverlay=false,restoreExisting=false;
 await page.route('**/*',route=>{
   const url=new URL(route.request().url());
   if(url.origin!==origin){external.add(url.hostname);return route.abort();}
   if(url.pathname==='/')return route.fulfill({contentType:'text/html',body:
-    '<!doctype html><script>('+parentBridge.toString()+')('+JSON.stringify(sdkVersion)+')</script><iframe style="width:100%;height:96vh;border:0" src="/index-editor.html"></iframe>'});
+    '<!doctype html><script>('+parentBridge.toString()+')('+JSON.stringify(sdkVersion)+','+JSON.stringify(restoreExisting)+')</script><iframe style="width:100%;height:96vh;border:0" src="/index-editor.html"></iframe>'});
   if(url.pathname==='/index-editor.html')return route.fulfill({contentType:'text/html',body:editorHtml});
   if(!url.pathname.startsWith('/assets/'))return route.fulfill({status:404,body:''});
   const name=path.basename(url.pathname),file=serveOverlay&&name===path.basename(stockPath)?overlayPath:path.join(assets,name);
@@ -139,6 +140,9 @@ try{
   serveOverlay=true;
   await page.reload();
   await startup.waitFor({timeout:12000});
+  assert.equal(await frame.getByRole('heading',{name:'Workflows',exact:true}).count(),0);
+  assert.equal(await page.evaluate(()=>window.calls.filter(row=>row.type==='OpenWorkflowRequest').length),0);
+  assert.equal(await startup.evaluate(el=>el.contains(el.ownerDocument.activeElement)),true);
   if(evidence)await startup.screenshot({path:path.join(evidence,`rodong-startup-${profile.editor}.png`)});
   await startup.getByRole('button',{name:'로동 작업 계속'}).click();
   const workflows=frame.getByRole('heading',{name:'Workflows',exact:true});
@@ -192,11 +196,21 @@ try{
   assert.equal(prepared[0].raw.open_workflow_id,'00000000-0000-4000-8000-000000000132');
   assert.equal(prepared[0].args.payload.flow_name,'main');
   assert.equal(prepared[0].args.payload.workflow_name,'workflow_1');
+  // Restore a pre-existing workflow through the same Desktop API. The
+  // welcome must never replace it or create a blank tab over the user's save.
+  restoreExisting=true;
+  await page.reload();
+  await page.waitForFunction(()=>window.calls.some(row=>row.type==='ListOpenWorkflowsRequest'),null,{timeout:10000});
+  await frame.locator('.react-flow').first().waitFor({timeout:12000});
+  assert.equal(await startup.count(),0);
+  assert.equal(await workflows.count(),0);
+  const restored=await page.evaluate(()=>window.calls.map(row=>row.type));
+  assert.equal(restored.some(type=>/^(Open|Close|Save|Delete)Workflow/.test(type)),false);
   assert.deepEqual(errors,[]);
   if(evidence)fs.writeFileSync(path.join(evidence,`rodong-launch-${profile.editor}.json`),JSON.stringify({
     passed:true,sdk_version:sdkVersion,stock_sha256:stockHash,candidate_sha256:sha(overlayPath),
     surface:'Complete Desktop Editor in Chromium with an in-memory parent and engine',
-    stock_workflows_lacks_launcher:true,startup_continue:true,reopened_from_workflows:true,project_select:true,canvas_reopen_and_escape:true,
+    stock_workflows_lacks_launcher:true,first_focus_mart:true,restored_workflow_preserved:true,startup_continue:true,reopened_from_workflows:true,project_select:true,canvas_reopen_and_escape:true,
     open_workflow_requests:1,prepare_requests:1,prepare_workflow_id:prepared[0].raw.open_workflow_id,
     create_requests:1,accepted_pending_reached_cgt:true,
     external_requests_sent:0,blocked_external_hosts:[...external],page_errors:errors,

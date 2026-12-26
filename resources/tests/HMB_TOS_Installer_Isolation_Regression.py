@@ -396,7 +396,7 @@ class InstallerTransaction(unittest.TestCase):
         original = self.base / ("private-junction-target-" + str(len(self.junctions)))
         folder.rename(original)
         result = subprocess.run(["cmd", "/c", "mklink", "/J", str(folder), str(original)],
-                                capture_output=True, text=True, timeout=10)
+                                capture_output=True, encoding="oem", timeout=10, creationflags=subprocess.CREATE_NO_WINDOW)
         if result.returncode:
             original.rename(folder)
             self.fail("Could not create the isolated junction fixture: " + result.stderr)
@@ -423,6 +423,7 @@ class InstallerTransaction(unittest.TestCase):
         ])
         harness.write_text(prefix + r'''
 $ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 # A PowerShell 7 parent may pass its PSModulePath to Windows PowerShell 5.1.
 # Load the child's own built-ins before installing the fixture interceptors.
 Import-Module (Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Utility\Microsoft.PowerShell.Utility.psd1')
@@ -475,9 +476,11 @@ try {
                            + "\n} catch { Write-Output $_.Exception.Message; exit 17 }\n", encoding="utf-8-sig")
         arguments = [shutil.which("powershell"), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(harness)]
         if background:
-            return subprocess.Popen(arguments, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            return subprocess.Popen(arguments, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    encoding="utf-8", creationflags=subprocess.CREATE_NO_WINDOW)
         result = subprocess.run(arguments,
-                                capture_output=True, text=True, timeout=45)
+                                capture_output=True, encoding="utf-8", timeout=45,
+                                creationflags=subprocess.CREATE_NO_WINDOW)
         return result
 
     def assert_preserved_failure(self, mode, message):

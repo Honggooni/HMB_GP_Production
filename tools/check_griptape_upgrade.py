@@ -19,7 +19,7 @@ from prepare_hmb_local_host import RECEIPT as HOST_RECEIPT, verified_host
 from restore_rodong_local_editor import editor_profile
 from set_hmb_local_launcher import (
     APPROVALS, MARKER, RECEIPT, RUNNER, SPEC, STABLE, check_all_library, launcher_identity, read_receipt,
-    verify_current_desktop, verify_private_editor,
+    GUI_PYTHON, _pending_transition, isolated_runtime, verify_current_desktop, verify_private_editor,
 )
 
 
@@ -59,17 +59,31 @@ def verify_all_launcher(home: Path, desktop: Path, scope: dict, host: dict) -> d
     if gold.resolve() != gold or source.resolve() != source or stable.resolve() != stable:
         raise ValueError("The HMB Local shortcut paths are redirected")
     verified_host(gold, json.loads((gold / HOST_RECEIPT).read_bytes()))
+    library = Path(selection["library"])
+    version = check_all_library(library, home / APPROVALS)
+    receipt = read_receipt(library)
+    binding = selection.get("canonical_host")
+    if selection.get("isolated"):
+        gui = gold / GUI_PYTHON
+        if gui.resolve() != gui or digest(gui) != binding["gui_python_sha256"]:
+            raise ValueError("The protected Desktop GUI interpreter changed.")
+        if next_host := _pending_transition(selection, receipt, source):
+            candidate = home / "hosts" / next_host["gold"]
+            if candidate.parent != home / "hosts" or candidate.resolve() != candidate:
+                raise ValueError("The selected candidate is redirected.")
+            verified_host(candidate, json.loads((candidate / HOST_RECEIPT).read_bytes()))
+            gold, binding = candidate, next_host["binding"]
     gold_host = host if gold == desktop else inspect_candidate(gold)
     if desktop_evidence_scope(gold_host, scope["standard"], scope["hmb_source_sha256"],
                               scope["hmb_runtime_source_sha256"]) != scope:
         raise ValueError("The HMB Local shortcut selects a different Griptape host than the checked Desktop")
-    library = Path(selection["library"])
-    version = check_all_library(library, home / APPROVALS)
-    receipt = read_receipt(library)
     runtime = runtime_source_digest(library)
     execution = {}
     if selection.get("private_editor"):
-        current, editor = verify_private_editor(selection["canonical_host"], receipt, gold)
+        if selection.get("isolated"):
+            current, editor = isolated_runtime(gold, binding, receipt)
+        else:
+            current, editor = verify_private_editor(binding, receipt, gold)
         execution.update(execution_root=str(current), private_editor_root=str(editor))
     elif "canonical_host" in selection:
         current = verify_current_desktop(selection["canonical_host"], receipt)
@@ -90,7 +104,8 @@ def run_installed_check(command: list[str], folder: Path, env: dict, *, timeout:
     with log.open("wb") as output:
         try:
             run = subprocess.run(command, cwd=folder, env=env, stdout=output,
-                                 stderr=subprocess.STDOUT, timeout=timeout, check=False)
+                                 stderr=subprocess.STDOUT, timeout=timeout, check=False,
+                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except (OSError, subprocess.TimeoutExpired) as error:
             output.write(str(error).encode("utf-8", errors="replace"))
             return False

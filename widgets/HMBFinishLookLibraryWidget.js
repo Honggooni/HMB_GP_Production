@@ -1220,8 +1220,13 @@ function hmbNativeUiImplementation(container, props) {
       if(["stale_client","stale_session"].includes(meta.status))queueTransportRefresh();
       return true;
     }
-    if(completed && completed.operation==="edit"){
-      transportFailureNotice="";
+    // The legacy selector rebinds the same authored document. Preserve a
+    // queued edit or drag only when that exact document and UUID come back.
+    const legacyRebound = completed?.operation === "select" && !completed.payload.shot_manager
+      && !nextState.shot_manager && hmbFinishLookTransportTargetKey(completed.payload) === hmbFinishLookTransportTargetKey(nextState)
+      && JSON.stringify(completed.payload.finish_look) === JSON.stringify(nextState.finish_look);
+    if (completed?.operation === "edit" || legacyRebound) {
+      if (!legacyRebound) transportFailureNotice="";
       const key=hmbFinishLookTransportTargetKey(completed.payload);
       // A previous local edit may finish while the next gesture is in progress.
       if (sliderDrag?.key === key && sliderDrag.revision === completed.envelope.base_target_revision
@@ -1390,7 +1395,8 @@ function hmbNativeUiImplementation(container, props) {
       pendingShot = { targetKey: hmbFinishLookShotKey(state), blockedKeys };
       if (sliderDrag) remount();
       else hmbApplyFinishLookShotFeedback(container, state);
-      publish(false);
+      // The pre-manager dropdown changes the binding, never a hidden Shot's Beauty.
+      publish(false, transportEnabled);
     });
     for (const toggle of container.querySelectorAll?.("[data-enable]") || []) {
       bind(toggle, "change", () => {

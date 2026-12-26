@@ -85,6 +85,55 @@ class LocalLauncherAllVersionsTests(unittest.TestCase):
         }))
 
     @unittest.skipUnless(os.name == "nt", "Windows protocol association")
+    def test_retained_registration_restores_only_its_own_exact_link(self):
+        import winreg
+
+        retained = self.home / "retained"
+        retained.mkdir()
+        (retained / launcher.DESKTOP_EXE).write_bytes(b"retained")
+        official = f'"{self.vendor / launcher.DESKTOP_EXE}" "%1"'
+        isolated = f'"{retained / launcher.DESKTOP_EXE}" "%1"'
+        third_party = r'"D:\other\app.exe" "%1"'
+        observed = [official]
+
+        def read(_key, _name):
+            return observed[0], winreg.REG_SZ
+
+        def change(_key, name, _unused, kind, value):
+            self.assertEqual((name, kind, value), ("", winreg.REG_SZ, official))
+            observed[0] = value
+
+        with (mock.patch.object(winreg, "OpenKey", return_value=mock.MagicMock()),
+              mock.patch.object(winreg, "QueryValueEx", side_effect=read),
+              mock.patch.object(winreg, "SetValueEx", side_effect=change) as write):
+            verify = mock.Mock()
+            saved = launcher._official_link_command(self.vendor)
+            restore = lambda: launcher._restore_official_link(verify, self.vendor, retained, saved)
+            restore()
+            write.assert_not_called()
+            for entry in (third_party, isolated + ' --flag', official + ' --extra'):
+                observed[0] = entry
+                with self.assertRaises(ValueError):
+                    restore()
+                with self.assertRaises(ValueError):
+                    launcher._official_link_command(self.vendor)
+                self.assertEqual(observed[0], entry)
+            observed[0] = isolated
+            verify.side_effect = lambda _: observed.__setitem__(0, third_party)
+            with self.assertRaises(ValueError):
+                restore()
+            write.assert_not_called()
+            self.assertEqual(observed[0], third_party)
+            verify = mock.Mock()
+            for n in range(2):
+                self.assertEqual(saved, official)
+                observed[0] = isolated
+                restore()
+                self.assertEqual(launcher._official_link_command(self.vendor), saved)
+                self.assertEqual(write.call_count, n + 1)
+            self.assertEqual(verify.call_args_list, [mock.call(retained), mock.call(self.vendor)] * 2)
+
+    @unittest.skipUnless(os.name == "nt", "Windows protocol association")
     def test_vendor_protocol_accepts_same_file_with_different_path_casing(self):
         import winreg
 
@@ -312,6 +361,270 @@ class LocalLauncherAllVersionsTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Griptape Desktop was updated"):
                 runner.run_selected()
             start.assert_not_called()
+
+    def protected_fixture(self):
+        """Build a tiny complete local archive and recovery source; never open Desktop."""
+        import prepare_hmb_local_host as host
+
+        _, manifest, receipt = self.install_fixture("1.1.4")
+        approved = self.directory / "release-manifest.json"
+        approved.write_bytes(manifest)
+        metadata = self.gold / "hmb-host.json"
+        record = json.loads(metadata.read_bytes())
+        version = record["desktop"]
+        (self.gold / "sq.version").write_text(
+            f"<package><metadata><id>{host.VENDOR}</id><version>{version}</version><rid>win-x64</rid>"
+            f"<channel>win-x64-stable</channel><mainExe>{host.EXECUTABLE}</mainExe></metadata></package>",
+            encoding="utf-8")
+        (self.current / "sq.version").write_bytes((self.gold / "sq.version").read_bytes())
+        (self.gold / launcher.GUI_PYTHON).write_bytes(b"Test Python GUI")
+        for name in (*launcher.CANONICAL_FILES, launcher.VELOPACK_ADDON):
+            path = self.gold / name
+            if not path.exists():
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes((self.current / name).read_bytes())
+        local_parent = (self.gold / launcher.EDITOR).parent / "local-parent"
+        local_parent.mkdir()
+        (local_parent / "index.html").write_bytes(b"Private editor parent")
+        helper = self.desktop_entry.read_bytes()
+        metadata.unlink()
+        self.desktop_entry.unlink()
+        html = self.gold / launcher.EDITOR / "index-editor.html"
+        recovery = host.stage_stock_recovery(self.gold, html.read_bytes())
+        (self.gold / host.LAUNCHER).write_bytes(host.LAUNCH_BYTES)
+        self.desktop_entry.write_bytes(helper)
+        (self.gold / self.asset).parent.mkdir(parents=True, exist_ok=True)
+        (self.gold / self.asset).write_bytes(self.overlay)
+        record.update(files={str(name): launcher.digest(self.gold / name) for name in host.HOST_FILES},
+                      recovery_files=recovery)
+        metadata.write_bytes(encoded_json(record))
+        return approved, receipt
+
+    def select_protected(self):
+        approved, receipt = self.protected_fixture()
+        with mock.patch.object(launcher, "_shortcut_bytes", return_value=b"fixture link") as shortcut:
+            launcher.select(self.gold, self.library, all_versions=True, manifest=approved, private_editor=True,
+                            local_updates=True)
+        if os.name == "nt":
+            shortcut.assert_called_once()
+            self.assertEqual(shortcut.call_args.args[0], self.home / launcher.SILENT)
+        runner = self.load_active_runner()
+        spec = json.loads(Path(runner.__file__).with_name(launcher.SPEC).read_bytes())
+        self.assertTrue(spec["isolated"])
+        current, = (self.home / "isolated").glob("*/ai.griptape.nodes.desktop/current")
+        return runner, spec, current, receipt
+
+    @unittest.skipUnless(os.name == "nt", "Windows retained Desktop host")
+    def test_protected_launch_uses_separate_host_even_after_vendor_switch(self):
+        runner, _, current, _ = self.select_protected()
+        vendor_exe = self.current / launcher.DESKTOP_EXE
+        vendor_exe.write_bytes(b"New unreviewed Desktop")
+        pending = self.vendor / "packages" / "newer-full.nupkg"
+        pending.parent.mkdir()
+        pending.write_bytes(b"Preserve pending update")
+        with (mock.patch.object(runner, "_ensure_closed_hidden"),
+              mock.patch.object(runner.sys, "executable", str(self.gold / launcher.GUI_PYTHON)),
+              mock.patch.object(runner, "launch_current", return_value=0) as start):
+            self.assertEqual(runner.run_selected(verify_only=True), 0)
+            start.assert_not_called()
+            self.assertEqual(runner.run_selected(), 0)
+            start.assert_called_once()
+            self.assertEqual(start.call_args.args, (current, self.desktop_entry, (self.gold / launcher.EDITOR).parent))
+            self.assertTrue(start.call_args.kwargs["isolated"])
+            self.assertEqual(start.call_args.kwargs["registration"][0], self.library)
+            self.assertNotEqual(current.parent, self.vendor)
+            (self.gold / launcher.GUI_PYTHON).write_bytes(b"Wrong GUI interpreter")
+            with self.assertRaisesRegex(ValueError, "selected Desktop Python"):
+                runner.run_selected()
+        self.assertEqual(vendor_exe.read_bytes(), b"New unreviewed Desktop")
+        self.assertEqual(pending.read_bytes(), b"Preserve pending update")
+
+    @unittest.skipUnless(os.name == "nt", "Windows retained Desktop host")
+    def test_isolation_preserves_protocol_disables_only_local_updater_and_has_no_console(self):
+        runner, _, current, _ = self.select_protected()
+        import runpy
+        checks = runpy.run_path(str(self.desktop_entry))
+        checks["verify_protocol"] = mock.Mock()
+        original = os.environ.get("GTN_DESKTOP_DISABLE_UPDATES")
+        with (mock.patch.object(runner.runpy, "run_path", return_value=checks),
+              mock.patch.object(runner.subprocess, "check_output", return_value=b"") as check,
+              mock.patch.object(runner.subprocess, "Popen") as start):
+            runner.launch_current(current, self.desktop_entry, (self.gold / launcher.EDITOR).parent, isolated=True)
+        checks["verify_protocol"].assert_called_once_with(self.vendor)
+        self.assertEqual(check.call_args.kwargs["creationflags"], runner.subprocess.CREATE_NO_WINDOW)
+        self.assertEqual(start.call_args.args[0], [str(current / launcher.DESKTOP_EXE)])
+        self.assertEqual(start.call_args.kwargs["env"]["GTN_DESKTOP_DISABLE_UPDATES"], "1")
+        self.assertEqual(os.environ.get("GTN_DESKTOP_DISABLE_UPDATES"), original)
+
+    @unittest.skipUnless(os.name == "nt", "Windows retained Desktop host")
+    def test_retained_sdk_change_and_unapproved_library_are_blocked(self):
+        runner, _, current, _ = self.select_protected()
+        with (mock.patch.object(runner, "_ensure_closed_hidden"),
+              mock.patch.object(runner.sys, "executable", str(self.interpreter)),
+              mock.patch.object(runner, "launch_current") as start):
+            unexpected = current / "unapproved.dll"
+            unexpected.write_bytes(b"unexpected")
+            with self.assertRaisesRegex(ValueError, "unapproved.dll"):
+                runner.run_selected()
+            unexpected.unlink()
+            (current / launcher.ENGINE / ".version").write_bytes(b"Unknown SDK")
+            with self.assertRaisesRegex(ValueError, "retained Desktop file changed"):
+                runner.run_selected()
+            (self.library / "griptape-nodes-library.json").write_bytes(b"Other library")
+            with self.assertRaises(runner.LibraryRegistrationError):
+                runner.run_selected()
+            start.assert_not_called()
+
+    @unittest.skipUnless(os.name == "nt", "Windows retained Desktop host")
+    def test_transition_rolls_back_and_quarantines_failed_launch(self):
+        runner, selection, current, receipt = self.select_protected()
+        marker = Path(runner.__file__).with_name("next-host-failed")
+        candidate = self.gold.parent / "desktop-0.35.0-deadbeef-11223344"
+        selection["next_host"] = {"gold": candidate.name, "binding": {},
+                                  "manifest_sha256": receipt["source_manifest_sha256"],
+                                  "preflight_sha256": "1" * 64}
+        with (mock.patch.object(runner, "_checked_runtime", side_effect=lambda path,*_: (path, None, None)),
+              mock.patch.object(runner, "_ensure_closed_hidden") as closed,
+              mock.patch.object(runner, "launch_current", side_effect=[0, runner.LibraryRegistrationError("failed"), 0, 0]) as start):
+            def run(verify=False):
+                return runner._run_protected(selection, self.gold, receipt, mock.sentinel.registration, verify_only=verify)
+            run(True)
+            self.assertFalse(marker.exists())
+            start.assert_not_called()
+            self.assertEqual(run(), 0)
+            self.assertEqual(start.call_args.args[0], candidate)
+            self.assertFalse(marker.exists())
+            self.assertEqual(run(), 0)
+            self.assertEqual([call.args[0] for call in start.call_args_list], [candidate, candidate, self.gold])
+            self.assertEqual(marker.read_text(), "1" * 64)
+            closed.assert_called_once()
+            self.assertEqual(run(), 0)
+            self.assertEqual(start.call_args.args[0], self.gold)
+            marker.unlink()
+            receipt["source_manifest_sha256"] = "a" * 64
+            self.assertIsNone(runner._pending_transition(selection, receipt, marker.parent))
+
+    @unittest.skipUnless(os.name == "nt", "Windows retained Desktop host")
+    def test_transition_never_terminates_or_relaunches_a_live_session(self):
+        runner, selection, _, receipt = self.select_protected()
+        selection["next_host"] = {"gold": "desktop-0.35.0-deadbeef-11223344", "binding": {},
+                                  "manifest_sha256": receipt["source_manifest_sha256"],
+                                  "preflight_sha256": "2" * 64}
+        with (mock.patch.object(runner, "_checked_runtime", return_value=(self.current, None, None)),
+              mock.patch.object(runner, "_ensure_closed_hidden", side_effect=RuntimeError("another session")),
+              mock.patch.object(runner, "launch_current", side_effect=runner.LibraryRegistrationError("startup")) as start):
+            with self.assertRaisesRegex(runner.LibraryRegistrationError, "다음 실행"):
+                runner._run_protected(selection, self.gold, receipt, mock.sentinel.registration, verify_only=False)
+            start.assert_called_once()
+            self.assertIsNone(runner._pending_transition(selection, receipt, Path(runner.__file__).parent))
+
+    @unittest.skipUnless(os.name == "nt", "Windows retained Desktop host")
+    def test_missing_transition_evidence_preserves_the_previous_selection(self):
+        self.select_protected()
+        stable = self.home / launcher.STABLE
+        original = stable.read_bytes()
+        with self.assertRaisesRegex(ValueError, "completed checks"):
+            launcher.select(self.gold, self.library, all_versions=True, manifest=self.directory / "release-manifest.json",
+                            private_editor=True, local_updates=True, next_gold=self.gold)
+        self.assertEqual(stable.read_bytes(), original)
+
+    @unittest.skipUnless(os.name == "nt", "Windows GUI shortcut")
+    def test_gui_shortcut_targets_the_verified_pythonw_without_cmd(self):
+        runner, _, _, _ = self.select_protected()
+        link = self.home / "fixture.lnk"
+        target = Path(runner.__file__).parent
+        with mock.patch.object(launcher.subprocess, "run", wraps=launcher.subprocess.run) as run:
+            data = launcher._shortcut_bytes(link, self.home, self.gold, target)
+            self.assertFalse(link.exists())
+            self.assertEqual(int.from_bytes(data[:4], "little"), 0x4C)
+            self.assertEqual(run.call_args.kwargs["creationflags"], launcher.subprocess.CREATE_NO_WINDOW)
+            env = run.call_args.kwargs["env"]
+            self.assertEqual(env["HMB_GUI"], str(self.gold / launcher.GUI_PYTHON))
+            self.assertEqual(env["HMB_RUNNER"], str(target / launcher.RUNNER))
+            link.write_bytes(data)
+            self.assertTrue(launcher._shortcut_bytes(link, self.home, self.gold, target))
+
+    def test_shortcut_write_failure_restores_previous_selection(self):
+        self.home.mkdir(exist_ok=True)
+        stable, link = self.home / launcher.STABLE, self.home / launcher.SILENT
+        stable.write_bytes(launcher.MARKER + b"prior")
+        link.write_bytes(b"old link")
+        replace = os.replace
+
+        def fail_link(source, target):
+            if target == link:
+                raise OSError("shortcut in use")
+            return replace(source, target)
+
+        with mock.patch.object(launcher.os, "replace", side_effect=fail_link):
+            with self.assertRaisesRegex(OSError, "shortcut in use"):
+                launcher._publish_launchers({stable: launcher.MARKER + b"updated", link: b"new link"})
+        self.assertEqual(stable.read_bytes(), launcher.MARKER + b"prior")
+        self.assertEqual(link.read_bytes(), b"old link")
+        self.assertFalse(list(self.home.glob(".select-*")))
+
+    @unittest.skipUnless(os.name == "nt", "Windows retained Desktop host")
+    def test_pending_private_update_cannot_trigger_vendor_recovery(self):
+        runner, _, current, _ = self.select_protected()
+        import runpy
+        checks = runpy.run_path(str(self.desktop_entry))
+        checks["verify_protocol"] = mock.Mock()
+        checks["ensure_no_pending_desktop_update"] = mock.Mock(side_effect=ValueError("Unexpected package"))
+        with (mock.patch.object(runner.runpy, "run_path", return_value=checks),
+              mock.patch.object(runner, "_ensure_closed_hidden"),
+              mock.patch.object(runner.subprocess, "Popen") as start):
+            with self.assertRaisesRegex(ValueError, "unapproved pending update") as trapped:
+                runner.launch_current(current, self.desktop_entry, (self.gold / launcher.EDITOR).parent, isolated=True)
+            self.assertNotIsInstance(trapped.exception, runner.DesktopUpgradeRequired)
+            start.assert_not_called()
+
+    @unittest.skipUnless(os.name == "nt", "Windows retained Desktop host")
+    def test_trial_proof_cannot_be_reused_for_another_library_or_overlay(self):
+        runner, selection, _, receipt = self.select_protected()
+        binding = selection["canonical_host"]
+        receipt["native_editor_patch"] = {"candidate_sha256": "a" * 64}
+        with self.assertRaisesRegex(ValueError, "different editor overlay"):
+            runner.verify_private_editor(binding, receipt, self.gold, vendor_required=False)
+        binding["transition_approval"] = {
+            "installed_overlay": "a" * 64, "tested_overlay": binding["overlay_sha256"],
+            "manifest": receipt["source_manifest_sha256"], "preflight": "b" * 64, "desktop_evidence": "c" * 64,
+        }
+        runner.verify_private_editor(binding, receipt, self.gold, vendor_required=False)
+        binding["transition_approval"]["manifest"] = "d" * 64
+        with self.assertRaisesRegex(ValueError, "different editor overlay"):
+            runner.verify_private_editor(binding, receipt, self.gold, vendor_required=False)
+
+    @unittest.skipUnless(os.name == "nt", "Windows retained Desktop host")
+    def test_busy_session_does_not_quarantine_candidate_or_open_any_desktop(self):
+        runner, _, _, _ = self.select_protected()
+        marker = Path(runner.__file__).with_name("next-host-failed")
+        with (mock.patch.object(runner, "_ensure_closed_hidden", side_effect=RuntimeError("running")),
+              mock.patch.object(runner.sys, "executable", str(self.interpreter)),
+              mock.patch.object(runner, "_run_protected") as start):
+            with self.assertRaisesRegex(RuntimeError, "running"):
+                runner.run_selected()
+            start.assert_not_called()
+            self.assertFalse(marker.exists())
+
+    @unittest.skipUnless(os.name == "nt", "Windows retained Desktop host")
+    def test_unreviewed_vendor_cannot_enrol_a_new_fallback(self):
+        approved, _ = self.protected_fixture()
+        (self.current / launcher.DESKTOP_EXE).write_bytes(b"Other version")
+        with self.assertRaises(launcher.DesktopUpgradeRequired):
+            launcher.select(self.gold, self.library, all_versions=True, manifest=approved, private_editor=True,
+                            local_updates=True)
+        self.assertFalse((self.home / launcher.STABLE).exists())
+        self.assertFalse((self.home / "isolated").exists())
+
+    @unittest.skipUnless(os.name == "nt", "Windows retained Desktop host")
+    def test_vendor_change_preserves_only_identical_previous_enrolment(self):
+        _, spec, _, receipt = self.select_protected()
+        (self.current / launcher.DESKTOP_EXE).write_bytes(b"Other version")
+        binding = spec["canonical_host"]
+        launcher._verify_baseline(self.gold, binding, receipt)
+        binding["desktop_version"] = "0.35.0"
+        with self.assertRaises(launcher.DesktopUpgradeRequired):
+            launcher._verify_baseline(self.gold, binding, receipt)
 
     def test_local_mcp_key_lifetime_and_existing_config(self):
         import hmb_library_registration as registration

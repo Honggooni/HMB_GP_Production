@@ -143,7 +143,8 @@ def verify_protocol(desktop):
 
 def ensure_desktop_closed():
     tasklist = Path(os.environ["SystemRoot"]) / "System32/tasklist.exe"
-    tasks = subprocess.check_output([str(tasklist), "/fi", f"IMAGENAME eq {EXECUTABLE}", "/fo", "csv", "/nh"])
+    tasks = subprocess.check_output([str(tasklist), "/fi", f"IMAGENAME eq {EXECUTABLE}", "/fo", "csv", "/nh"],
+                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     if f'"{EXECUTABLE}"'.encode("ascii") in tasks.lower():
         raise RuntimeError("Save your work and close the running Griptape Desktop before starting HMB.")
 

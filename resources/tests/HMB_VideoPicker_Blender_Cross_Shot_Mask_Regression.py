@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 from pathlib import Path
+import os
 import sys
 import tempfile
 from unittest.mock import patch
@@ -50,8 +51,9 @@ def registered_node():
 
 
 def run() -> None:
-    (ROOT / ".tmp").mkdir(exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="hmb-blender-cross-shot-mask-", dir=ROOT / ".tmp") as temp:
+    tmp_parent = Path(os.environ.get("HMB_RUN_TEMP") or ROOT / ".tmp")
+    tmp_parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="hmb-blender-cross-shot-mask-", dir=tmp_parent) as temp:
         scene4 = Path(temp) / "shot4.blend"
         scene5 = Path(temp) / "shot5.blend"
         for path in (scene4, scene5):

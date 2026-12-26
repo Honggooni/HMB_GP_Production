@@ -5,6 +5,7 @@ from copy import deepcopy
 from hashlib import sha256
 import importlib.util
 from pathlib import Path
+import os
 import sys
 import tempfile
 from unittest import mock
@@ -174,7 +175,7 @@ assert [item["snapshot_uid"] for item in merged["snapshots"]] == [
 assert merged["active_snapshot_uid"] == "snapshot-b"
 
 
-tmp_parent = ROOT / ".tmp"
+tmp_parent = Path(os.environ.get("HMB_RUN_TEMP") or ROOT / ".tmp")
 tmp_parent.mkdir(parents=True, exist_ok=True)
 with tempfile.TemporaryDirectory(
     prefix="hmb_snapshot_history_",

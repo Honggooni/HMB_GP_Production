@@ -912,6 +912,30 @@ class SourceIdentityAvailabilityRegression(unittest.TestCase):
                 self.assertEqual(rows[0]["source_uid"], expected)
                 self.assertEqual(library._canonical_import_path(reference), "")
 
+    def test_literal_braces_are_not_macro_tokens_or_remote_urls(self):
+        # Braced batch IDs and Windows GUID directory names are legal local paths.
+        for folder in ("{batch-042}", "{A43BC10D-172C-464C-9BC1-F94F8104D621}"):
+            path = ROOT / folder / "hero.png"
+            reference = path.as_posix()
+            previous = {"source_uid": "import:legacy", "asset_library_id": "import:legacy",
+                        "source_kind": "user", "media_ref_kind": "url", "path": reference,
+                        "selected": False, "image_name": "Retained"}
+            with self.subTest(folder=folder), patch.object(Path, "is_file", return_value=False):
+                self.assertEqual(library._canonical_import_path(reference), reference.casefold())
+                rows, media = library._normalize_import_input(reference, [previous], defer_thumbnail=True)
+                self.assertEqual(rows[0]["media_ref_kind"], "path")
+                self.assertEqual(rows[0]["source_uid"], previous["source_uid"])
+                self.assertEqual(rows[0]["image_name"], "Retained")
+                self.assertFalse(rows[0]["selected"])
+                self.assertEqual(media, {"import:legacy": reference})
+        self.assertEqual(library._canonical_import_path((ROOT / "{inputs}" / "hero.png").as_posix()), "")
+        macro, _ = library._import_record("{inputs}/hero.png", 1, defer_thumbnail=True)
+        self.assertTrue(library._is_macro_image_import(macro))
+        url = "https://example.test/{batch-042}/hero.png"
+        remote, value = library._import_record(url, 1, defer_thumbnail=True)
+        self.assertEqual((remote["media_ref_kind"], value), ("url", url))
+        self.assertEqual(library._canonical_import_path(url), "")
+
     def test_legacy_absent_path_uid_and_authored_fields_survive_migration(self):
         reference = r"C:\ImageAssetRegression\legacy-source.png"
         legacy_uid = "import:" + hashlib.sha256(f"url\n{reference}".encode()).hexdigest()[:24]

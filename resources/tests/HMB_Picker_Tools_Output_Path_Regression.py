@@ -42,7 +42,7 @@ with patch.object(picker, "_request_parameter_value", return_value=False), \
     # Match the canonical paths returned by the media service on Windows CI.
     folder = Path(temporary).resolve()
     source_dirs = [folder / "first imported", folder / "other shot"]
-    project = folder / "project copies"
+    project = folder / "project {copies}"
     custom = folder / "custom output"
     for directory in [*source_dirs, project, custom]:
         directory.mkdir()
@@ -75,7 +75,7 @@ with patch.object(picker, "_request_parameter_value", return_value=False), \
 
     # Old drafts may contain cwd-prefixed macros. Exact UID aliases recover the
     # known file, never a same-name directory scan, even without an engine.
-    bad = [str(folder / "appdata" / "Griptape Nodes" / "tmp" / "{inputs}" / f"source-{index}_import_token.mp4") for index in range(2)]
+    bad = [str(folder / "appdata {profile}" / "Griptape Nodes" / "tmp" / "{inputs}" / f"source-{index}_import_token.mp4") for index in range(2)]
     concat = {**media.default_picker_tools_state()["concatenate"], "inputs": bad,
               "input_uids": ["source-0", "source-1"], "manual_output_enabled": True,
               "output_path": str(custom / "manual.mp4")}
@@ -131,7 +131,7 @@ with patch.object(picker, "_request_parameter_value", return_value=False), \
             macro_calls.append(reference)
         def resolve(self):
             return copies[0]
-    with patch.dict(picker.os.environ, {"APPDATA": str(folder / "appdata")}), \
+    with patch.dict(picker.os.environ, {"APPDATA": str(folder / "appdata {profile}")}), \
          patch.dict(sys.modules, {"griptape_nodes.files.file": types.SimpleNamespace(File=File)}):
         resolved, origin = picker._picker_tools_resolve_source({"reference": bad[0]})
     assert resolved == copies[0] and origin == copies[0]
@@ -147,6 +147,15 @@ with patch.object(picker, "_request_parameter_value", return_value=False), \
         unknown = str(folder / "unrelated prefix" / "{inputs}" / "movie.mp4")
         assert picker._picker_tools_reference_path(unknown) is None
         assert len(macro_calls) == 2, "An unrelated absolute prefix was discarded"
+        # An unchanged macro in the resolver's output is still ambiguous, even
+        # if a file with that literal name exists inside the project directory.
+        unresolved = project / "{inputs}" / "movie.mp4"
+        unresolved.parent.mkdir()
+        shutil.copy2(copies[0], unresolved)
+        with patch.object(File, "resolve", return_value=unresolved):
+            assert picker._picker_tools_reference_path("{inputs}/movie.mp4") is None
+        with patch.object(File, "resolve", return_value=project / "missing.mp4"):
+            assert picker._picker_tools_reference_path("{inputs}/missing.mp4") is None
 
     # Source errors identify the source; valid sources with bad destinations
     # identify the output. Neither creates a partial destination.

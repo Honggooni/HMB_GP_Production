@@ -526,8 +526,45 @@ try {
   await dismiss();
   assert.equal(await writes(),beforeDenied);
   assert.equal(await page.locator('[data-preview]').evaluate(el=>el===window.originalCanvas),true);
+  // The footer keeps its DOM node and position from confirmation through cleanup.
+  const beforeStops = await writes(), beforeDialogs = await actionCount("refresh_upload_projects");
+  const idleBox = await outputButton.boundingBox();
+  await outputButton.evaluate(el => { window.originalFooter = el; });
+  const phases = ["encoding", "saving", "uploading", "publishing", "review", "checking"];
+  for (const [index, stage] of phases.entries()) {
+    const op = "cancel-" + stage;
+    const activeState = {...bound, upload_operation:op, lut_activity:index < 2 ? "" : stage,
+      status:index < 2 ? {phase:"working",message:stage} : {phase:"complete"},
+      web_upload:{enabled:false,phase:index < 2 ? "ready" : "uploading"}};
+    const rev = 270 + index*4;
+    await setState(activeState,rev);
+    assert.ok(await outputButton.evaluate(el=>el === window.originalFooter));
+    assert.deepEqual(await outputButton.boundingBox(), idleBox);
+    assert.equal(await outputButton.textContent(), "취소");
+    assert.ok(await page.locator('[data-action="cancel"]').isHidden());
+    if (stage === "publishing") {
+      await page.evaluate(()=>window.controller.update({...window.props(),disabled:true}));
+    }
+    assert.ok(await outputButton.isEnabled());
+    const clicks = await actionCount("cancel");
+    await outputButton.evaluate(el=>{el.click();el.click();});
+    assert.equal(await actionCount("cancel"), clicks+1);
+    assert.equal((await last("cancel")).cancel_id, op);
+    assert.equal(await outputButton.textContent(), "취소 중");
+    assert.ok(await outputButton.isDisabled());
+    await setState(activeState,rev+1); // a late progress echo cannot re-enable Cancel
+    assert.equal(await outputButton.textContent(), "취소 중");
+    await setState({...activeState, upload_cancelling:true},rev+2);
+    assert.equal(await page.locator("[data-lut-activity]").getAttribute("data-stage"),"cancelling");
+    await setState(bound,rev+3);
+    assert.equal(await outputButton.textContent(), "업로드");
+    assert.ok(await outputButton.isEnabled());
+  }
+  assert.equal(await writes(),beforeStops);
+  assert.equal(await actionCount("refresh_upload_projects"),beforeDialogs);
+  assert.equal(await picker.count(),0);
   assert.deepEqual(errors,[]);
-  console.log(JSON.stringify({result:"PASS",singleUpload:true,boundPrivateCopy:true,onlyExplicitProject:true,filenamePreserved:true,
+  console.log(JSON.stringify({result:"PASS",uploadCancelStages:phases,singleUpload:true,boundPrivateCopy:true,onlyExplicitProject:true,filenamePreserved:true,
     oneClickOneCommand:true,staleConfirmationRejected:true,immediateCodecSwitchWithoutHostEcho:true,
     prepareOnClickOnly:true,cancelStopsPreparation:true,probeRecoveryKeepsGrouping:true,onlyProbeRecovery:true,recoverExisting:true,webExportLabelFixed:true,localFFV1Preserved:true,manualOutputGate:true,retainedCanvas:true,realBrowser:true}));
 } finally { if(browser)await browser.close();await new Promise(resolve=>server.close(resolve)); }

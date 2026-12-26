@@ -439,6 +439,56 @@ class BlenderWorkerRegression(unittest.TestCase):
             self.assertFalse(Path(job["frames_folder"]).exists())
             self.assertFalse(Path(job["sidecar_path"]).exists())
 
+    @unittest.skipUnless(os.name == "nt", "Windows long-path regression")
+    def test_extended_scene_argument_retains_original_scene_identity(self):
+        with tempfile.TemporaryDirectory(prefix="hmb-b-") as temp:
+            base = Path(temp).resolve()
+            sample = self._make_scene(base)
+            scene = base / ("a" * 100) / ("b" * 100) / ("c" * 60) / sample.name
+            scene.parent.mkdir(parents=True)
+            shutil.copyfile(sample, scene)
+            before = digest(scene), scene.stat().st_mtime_ns
+            extended = Path("\\\\?\\" + str(scene))
+            _, result, run = self._run_job(base, extended, "scan", scene_path=str(scene))
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertTrue(result["ok"])
+            self.assertEqual(Path(result["scene_path"]), scene)
+            _, result, run = self._run_job(base, extended, "snapshot", scene_path=str(sample))
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn("differs from the Picker job scene", result["error"])
+            self.assertFalse(list(base.rglob("*.png")))
+            self.assertEqual((digest(scene), scene.stat().st_mtime_ns), before)
+
+    def test_render_uses_literal_private_folder_names(self):
+        with tempfile.TemporaryDirectory(prefix="hmb-raw-") as temporary:
+            base = Path(temporary).resolve()
+            scene = self._make_scene(base)
+            before = digest(scene), scene.stat().st_mtime_ns
+            guard = base / "Scene" / "keep.txt"
+            guard.parent.mkdir()
+            guard.write_bytes(b"other folder")
+            expected = set()
+            for name in ("{scene_name}", "{de7893af-c1d6-4823-9a99-008fc3f98f02}"):
+                with self.subTest(folder=name):
+                    jobs = base / name / ".hmb_video_picker"
+                    jobs.mkdir(parents=True)
+                    job, result, process = self._run_job(
+                        jobs, scene, "snapshot", apply_marker_shaders=False, end_frame=1,
+                    )
+                    self.assertEqual(process.returncode, 0, process.stdout + process.stderr)
+                    self.assertTrue(result["ok"], result.get("error"))
+                    folder = Path(job["frames_folder"])
+                    self.assertEqual(Path(result["frames_folder"]), folder)
+                    frame = folder / "preview.000000.png"
+                    expected.add(frame)
+                    with Image.open(frame) as image:
+                        self.assertEqual(image.size, (96, 64))
+                        self.assertGreater(ImageStat.Stat(image.convert("L")).stddev[0], 10)
+                    self.assertEqual(set(base.rglob("*.png")), expected)
+                    self.assertEqual(list(guard.parent.iterdir()), [guard])
+                    self.assertEqual(guard.read_bytes(), b"other folder")
+                    self.assertEqual((digest(scene), scene.stat().st_mtime_ns), before)
+
     def test_scan_render_snapshot_and_auxiliary_profiles(self):
         with tempfile.TemporaryDirectory(prefix="hmb-blender-worker-") as temporary:
             directory = Path(temporary)

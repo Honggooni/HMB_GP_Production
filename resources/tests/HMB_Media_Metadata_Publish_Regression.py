@@ -67,6 +67,7 @@ class MetadataProbeRegression(unittest.TestCase):
         _, fallback = self.fallback("Duration: 00:00:01.00\n" + video_line())
         _, native = self.native([dict(codec_type="video", codec_name="h264", width=96, height=64, avg_frame_rate="24/1")])
         for options in (fallback, native):
+            self.assertEqual(options.get("creationflags"), getattr(subprocess, "CREATE_NO_WINDOW", 0))
             self.assertEqual(options.get("encoding"), "utf-8")
             self.assertEqual(options.get("errors"), "replace")
 

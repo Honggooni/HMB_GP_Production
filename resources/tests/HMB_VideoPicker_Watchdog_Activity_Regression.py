@@ -26,6 +26,7 @@ class Controller:
     _wait_for_process_with_progress = picker.HMBVideoPickerLibrary._wait_for_process_with_progress
     _clean_console_line = staticmethod(picker.HMBVideoPickerLibrary._clean_console_line)
     _maya_console_level = staticmethod(picker.HMBVideoPickerLibrary._maya_console_level)
+    _blender_job_folders = picker.HMBVideoPickerLibrary._blender_job_folders
     _blender_execute_job = picker.HMBVideoPickerLibrary._blender_execute_job
 
     def __init__(self):

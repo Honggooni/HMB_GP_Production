@@ -136,6 +136,8 @@ export function hmbColorLUTState(input = {}) {
     output: { codec: ["hevc10", "prores", "ffv1"].includes(output.codec) ? output.codec : "hevc10", manual_output_enabled: output.manual_output_enabled === true, path: clean(output.path) },
     status: { phase: clean(status.phase, 40) || "idle", message: clean(status.message), progress: clamp(finite(status.progress)) },
     lut_activity: ["checking","uploading","review","publishing"].includes(s.lut_activity) ? s.lut_activity : "",
+    upload_operation: clean(s.upload_operation, 192),
+    upload_cancelling: s.upload_cancelling === true,
     web_upload: { enabled: upload.enabled === true && Boolean(shot.shot_uuid || manualReady), phase: clean(upload.phase, 32), reason: clean(upload.reason, 512),
       ...(shot.shot_uuid && upload.published_shot?.channel_uuid === shot.channel_uuid
         && upload.published_shot?.shot_uuid === shot.shot_uuid && ["complete", "media_retry", "ready"].includes(upload.phase)
@@ -635,7 +637,9 @@ function hmbNativeUiImplementation(container, props = {}) {
       state.timeline = editor.setGrade(state.settings);
     }
   };
-  let localDetail = "";
+  let localDetail = "", cancellingId = "";
+  const stoppingUpload = () => Boolean(state.upload_operation &&
+    (state.upload_cancelling || state.upload_operation === cancellingId));
   const activityLabels = {
     preparing:"영상 처리 중", encoding:"영상 인코딩 중", saving:"영상 저장 중", loading:"영상 불러오는 중",
     uploading:"웹 업로드 중", checking:"업로드 기록 확인 중", publishing:"웹 게시 확인 중",
@@ -643,6 +647,7 @@ function hmbNativeUiImplementation(container, props = {}) {
   };
   const activityStage = () => {
     const {phase,message} = state.status;
+    if (stoppingUpload()) return "cancelling";
     if (state.lut_activity) return state.lut_activity;
     if (state.web_upload.phase === "uploading") return /기록 확인/.test(state.web_upload.reason) ? "checking" : "uploading";
     if (Object.hasOwn(activityLabels,phase)) return phase;
@@ -808,7 +813,7 @@ function hmbNativeUiImplementation(container, props = {}) {
     candidate.src = url; candidate.load();
   };
   // Probing a new take only holds output. Existing clips still own their media.
-  const editBusy = () => state.web_upload.phase === "uploading" || !!state.lut_activity ||
+  const editBusy = () => !!state.upload_operation || state.web_upload.phase === "uploading" || !!state.lut_activity ||
     ["working", "busy", "exporting", "running", "encoding", "cancelling"].includes(state.status.phase) ||
     (state.status.phase === "probing" && !state.gallery.length);
   const outputBusy = () => editBusy() || state.status.phase === "probing";
@@ -901,7 +906,7 @@ function hmbNativeUiImplementation(container, props = {}) {
     const exportButton = q('[data-action="export"]'); exportButton.disabled = busy || Boolean(exportMode.reason);
     if (!editor) exportButton.hidden = exportMode.action === "export_upload" && !hasUploadDestination(state);
     exportButton.textContent = exportMode.label;
-    exportButton.title = exportMode.title; exportButton.setAttribute("aria-label", exportMode.label); q('[data-action="cancel"]').hidden = !busy;
+    exportButton.title = exportMode.title; exportButton.setAttribute("aria-label", exportMode.label); q('[data-action="cancel"]').hidden = !busy || !!state.upload_operation;
     if (editor) {
       const emptyEdit = emptySelection();
       const recovery = needsUploadRecovery(state) && state.output.codec !== "ffv1";
@@ -919,6 +924,20 @@ function hmbNativeUiImplementation(container, props = {}) {
       dismissPicker();
     }
     syncLocalSave();
+    if (state.upload_operation !== cancellingId) cancellingId = "";
+    if (state.upload_operation) {
+      const stopping = stoppingUpload(), ko = state.language !== "en";
+      exportButton.disabled = stopping;
+      exportButton.setAttribute("data-upload-cancel", "");
+      exportButton.removeAttribute("aria-haspopup");
+      exportButton.textContent = ko ? (stopping ? "취소 중" : "취소") : (stopping ? "Cancelling" : "Cancel");
+      exportButton.title = ko ? "남은 작업을 중단합니다. 완성된 영상과 접수된 원본은 유지됩니다."
+        : "Stop remaining work. Saved files and accepted originals are kept.";
+      exportButton.setAttribute("aria-label", exportButton.textContent);
+    } else {
+      exportButton.removeAttribute("data-upload-cancel");
+      exportButton.setAttribute("aria-haspopup", "dialog");
+    }
     const showReceipt = ["unknown","media_retry","complete","uploading","absent"].includes(state.web_upload.phase);
     const probe = uploadProbeReason(state), notice = q("[data-upload-reason]");
     notice.setAttribute("data-probe", probe ? state.web_upload.phase : "");
@@ -996,7 +1015,7 @@ function hmbNativeUiImplementation(container, props = {}) {
       state.web_upload.phase = "uploading";
       state.web_upload.reason = extra.check_only || extra.repair_only ? "업로드 기록 확인 중…" : "웹 업로드 중…";
     }
-    const quiet = ["dismiss_upload_picker", "refresh_upload_projects", "refresh_upload_episodes", "refresh_cut_jobs", "refresh_cut_gallery"].includes(action);
+    const quiet = action === "cancel" || ["dismiss_upload_picker", "refresh_upload_projects", "refresh_upload_episodes", "refresh_cut_jobs", "refresh_cut_gallery"].includes(action);
     if (!quiet) {
       if (commitTimer) { win.clearTimeout(commitTimer); commitTimer = 0; }
       pendingEdit = false;
@@ -1013,6 +1032,11 @@ function hmbNativeUiImplementation(container, props = {}) {
     const token = ++responseRevision, current = () => !disposed && token === responseRevision;
     const owner = pickerDispose;
     const failed = error => {
+      if (!disposed && action === "cancel" && request.cancel_id && request.cancel_id === cancellingId
+          && request.cancel_id === state.upload_operation && !state.upload_cancelling) {
+        cancellingId = "";
+        sync();
+      }
       if (!current()) return;
       if (owner && owner === pickerDispose && action.startsWith("select_upload_")) owner.rejectSelection();
       if (priorUpload && !state.lut_activity && state.web_upload.phase === "uploading") {
@@ -1040,6 +1064,11 @@ function hmbNativeUiImplementation(container, props = {}) {
   };
   const submitEdit = () => {
     if (q('[data-action="export"]')?.disabled) return;
+    if (state.upload_operation) {
+      if (stoppingUpload()) return;
+      cancellingId = state.upload_operation;
+      return command("cancel", {cancel_id:cancellingId});
+    }
     if (state.output.manual_output_enabled && state.output.codec !== "ffv1") return;
     if (!editor || state.output.codec==="ffv1") return command("export");
     if (pickerDispose || latestProps.disabled) return;
@@ -1484,7 +1513,7 @@ function hmbNativeUiContract(container, props, mount, policy) {
 // HMB_NATIVE_DISABLED_ADAPTER_V1_END
 
 function hmbNativeStockSafetyImplementation(container, props) {
-  return hmbNativeUiContract(container, props, hmbNativeUiImplementation, { kind: "lut", allowControl: target => Boolean(target?.closest?.("[data-play],[data-step],[data-seek],[data-view],[data-wipe-handle],[data-action='cancel'],[data-hmb-native-identity],[data-hmb-native-actions]")) });
+  return hmbNativeUiContract(container, props, hmbNativeUiImplementation, { kind: "lut", allowControl: target => Boolean(target?.closest?.("[data-play],[data-step],[data-seek],[data-view],[data-wipe-handle],[data-action='cancel'],[data-upload-cancel],[data-hmb-native-identity],[data-hmb-native-actions]")) });
 }
 
 // HMB_NATIVE_STOCK_SAFETY_V1_BEGIN

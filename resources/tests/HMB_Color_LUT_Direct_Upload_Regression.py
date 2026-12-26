@@ -35,6 +35,332 @@ class DirectUploadRegression(fixture.ManualLUTRegression):
         self.assert_activity_finished("uploading")
         self.assertNotEqual(self.node._web_upload["phase"], "uploading")
 
+    def test_cancel_after_pending_before_request_restores_only_the_prior_receipt(self):
+        context = self.ready()
+        receipt = context["receipt_id"]
+        original_write = target._write_upload_receipt
+        for phase in ("", "absent", "unknown", "pending"):
+            with self.subTest(phase=phase):
+                prior = {"phase": phase, "upload_id": context["upload_id"], "reason": "prior receipt"} if phase else {}
+                if prior:
+                    original_write(receipt, prior)
+                self.node._web_upload = {"enabled": True, "phase": "unknown" if phase == "pending" else phase or "ready",
+                                         "reason": "prior receipt"}
+                operation = "stop-before-request-" + phase
+                pending = []
+
+                def stop_after_write(key, record):
+                    original_write(key, record)
+                    if key == receipt and record["phase"] == "pending" and not pending:
+                        pending.append(record["upload_id"])
+                        self.node._command({"action": "cancel", "id": "stop-" + phase, "cancel_id": operation})
+
+                with mock.patch.object(target, "_write_upload_receipt", side_effect=stop_after_write), \
+                     mock.patch.object(self.node, "_upload_request") as send:
+                    self.upload(operation)
+                self.assertEqual(pending, [context["upload_id"]])
+                send.assert_not_called()
+                self.assertEqual(target._read_upload_receipt(receipt), prior)
+                self.assertEqual(target._upload_receipt_path(receipt).exists(), bool(prior))
+                self.assertNotIn(context["upload_id"], target._UPLOAD_ACTIVE)
+                self.assertNotIn("upload_operation", self.node.get_parameter_value(target.UI))
+                self.node._web_upload_probe_key = ""
+                self.node._schedule_upload_probe()
+                self.fixture.drain()
+                expected = "unknown" if phase == "pending" else phase or "ready"
+                self.assertEqual(self.node._upload_projection()["phase"], expected)
+                self.assertEqual(self.node._web_upload_context["upload_id"], context["upload_id"])
+
+    def test_cancel_after_pending_cannot_remove_a_late_complete_receipt(self):
+        context = self.ready()
+        receipt = context["receipt_id"]
+        original_write = target._write_upload_receipt
+        complete = {"phase": "complete", "upload_id": context["upload_id"], "response": self.ack(context)}
+
+        def accept_while_stopping(key, record):
+            original_write(key, record)
+            if key == receipt and record["phase"] == "pending":
+                self.node._command({"action": "cancel", "id": "stop-late", "cancel_id": "late"})
+                original_write(key, complete)
+
+        with mock.patch.object(target, "_write_upload_receipt", side_effect=accept_while_stopping), \
+             mock.patch.object(self.node, "_upload_request") as send:
+            self.upload("late")
+            send.assert_not_called()
+        self.assertEqual(target._read_upload_receipt(receipt), complete)
+        self.node._web_upload_probe_key = ""
+        self.node._schedule_upload_probe()
+        self.fixture.drain()
+        self.assertEqual(self.node._upload_projection()["phase"], "complete")
+        self.assertEqual(self.node._web_upload_context["upload_id"], context["upload_id"])
+
+    def test_cancel_preserves_another_pending_writer_and_checks_same_id(self):
+        context = self.ready()
+        receipt = context["receipt_id"]
+        original_write = target._write_upload_receipt
+
+        def replace_reservation(key, record):
+            original_write(key, record)
+            if key == receipt and record["phase"] == "pending":
+                original_write(key, {**record, "pending_owner": "other"})
+                self.node._command({"action": "cancel", "id": "stop-first", "cancel_id": "first"})
+
+        with mock.patch.object(target, "_write_upload_receipt", side_effect=replace_reservation), \
+             mock.patch.object(self.node, "_upload_request") as send:
+            self.upload("first")
+            send.assert_not_called()
+        self.assertEqual(target._read_upload_receipt(receipt)["pending_owner"], "other")
+        self.assertEqual(self.node._upload_projection()["phase"], "unknown")
+        with mock.patch.object(self.node, "_upload_request", return_value=self.ack(context)) as check:
+            self.upload("check")
+            check.assert_called_once()
+            self.assertTrue(check.call_args.kwargs["retrieve"])
+            self.assertEqual(check.call_args.args[0]["upload_id"], context["upload_id"])
+        self.assertEqual(target._read_upload_receipt(receipt)["phase"], "complete")
+
+    def finish_upload_before_local_notifications(self):
+        handoff = self.node._continue_export_upload
+
+        def finish_upload_first(*args):
+            handoff(*args)
+            # Run the controlled upload worker before the local export resumes.
+            self.node._web_upload_worker.run()
+
+        return mock.patch.object(self.node, "_continue_export_upload", side_effect=finish_upload_first)
+
+    def test_cancelled_export_finishing_before_local_notifications_recovers_exact_grade(self):
+        state = self.node._hmb_color_lut_state
+        state["result"] = {}
+        state["settings"].update(enabled=True, exposure=.5)
+        calls = []
+
+        def transfer(context, *, retrieve, cancel):
+            calls.append((context["upload_id"], context["receipt_id"], context["path"], context["artifact"], retrieve))
+            if not retrieve:
+                self.node._command({"action": "cancel", "id": "stop-in-flight", "cancel_id": "edited"})
+                raise InterruptedError("reply lost")
+            return self.ack(context)
+
+        with mock.patch.object(target, "export_video", side_effect=self.fixture.successful_export) as grade, \
+             self.finish_upload_before_local_notifications(), \
+             mock.patch.object(self.node, "_upload_request", side_effect=transfer):
+            self.chain("edited")
+            self.assertEqual(len(calls), 1)
+            identity, receipt, path, artifact, _ = calls[0]
+            self.assertEqual((path, artifact), (state["result"]["path"], "export"))
+            self.assertNotEqual(path, state["source"]["path"])
+            self.assertEqual(target._read_upload_receipt(receipt)["phase"], "unknown")
+            self.assertEqual(self.node._export_recovery_receipt(state), receipt)
+            history = state["shot_states"][target._selection_key(state)]
+            self.assertEqual(history["result"]["web_upload_query"], state["result"]["web_upload_query"])
+            self.node._web_upload_context = {}
+            self.node._web_upload_probe_key = ""
+            self.node._schedule_upload_probe()
+            self.fixture.drain()
+            self.assertEqual(self.node._upload_projection()["phase"], "unknown")
+            self.assertEqual(self.node._web_upload_context["artifact"], "export")
+            self.assertEqual(self.node._web_upload_context["upload_id"], identity)
+            self.upload("check-edited")
+            grade.assert_called_once()
+        self.assertEqual(calls, [(identity, receipt, path, "export", check) for check in (False, True)])
+        self.assertEqual(target._read_upload_receipt(receipt)["phase"], "complete")
+        self.assertNotIn("web_upload_query", state["result"])
+
+    def test_stale_cancel_cannot_touch_new_export_or_restore_old_editor(self):
+        state = self.node._hmb_color_lut_state
+        state["result"] = {}
+        state["settings"].update(enabled=True, exposure=1)
+        stale = dict(copy.deepcopy(state), settings={"enabled": False})
+        with mock.patch.object(target, "export_video", side_effect=self.fixture.successful_export), \
+             mock.patch.object(self.node, "_upload_request") as transfer:
+            self.node._command({"id":"encoder", "action":"export_upload", "state":copy.deepcopy(state)})
+            self.assertEqual(self.node.get_parameter_value(target.UI)["upload_operation"], "encoder")
+            self.node._apply_ui({**stale, "__hmb_color_lut_command__":{
+                "id":"stale", "action":"cancel", "cancel_id":"older"}})
+            self.assertFalse(self.node._cancel.is_set())
+            self.assertTrue(state["settings"]["enabled"])
+            self.node._apply_ui({**stale, "__hmb_color_lut_command__":{
+                "id":"stop", "action":"cancel", "cancel_id":"encoder"}})
+            self.assertTrue(self.node._cancel.is_set())
+            self.assertTrue(self.node.get_parameter_value(target.UI)["upload_cancelling"])
+            self.fixture.drain()
+            self.assertNotIn("upload_operation", self.node.get_parameter_value(target.UI))
+            transfer.assert_not_called()
+
+    def test_cancel_after_acceptance_stops_review_and_keeps_completed_export(self):
+        self.cap.update(client_review_media="client-v1", workstation_review_media="pc-v1")
+        state = self.node._hmb_color_lut_state
+        state["result"] = {}
+        original = Path(state["source"]["path"]).read_bytes()
+        started, stopped = threading.Event(), threading.Event()
+
+        def encode(path, directory, cancel, **kwargs):
+            started.set()
+            if cancel.wait(5):
+                stopped.set()
+            raise InterruptedError()
+
+        def after_acceptance(context, task_id, encoded, cancel, workstation):
+            self.node._command({"action":"cancel", "id":"stop-review", "cancel_id":"working"})
+            return finish(context, task_id, encoded, cancel, workstation)
+
+        finish = self.node._finish_review_media
+        with mock.patch.object(target, "export_video", side_effect=self.fixture.successful_export), \
+             self.finish_upload_before_local_notifications(), \
+             mock.patch.object(self.node, "_publish_result_url", side_effect=RuntimeError("output unavailable")), \
+             mock.patch("_hmb_color_lut.make_review_media", side_effect=encode), \
+             mock.patch.object(self.node, "_upload_request", side_effect=lambda ctx, **_:self.ack(ctx)) as post, \
+             mock.patch.object(self.node, "_finish_review_media", side_effect=after_acceptance) as finishing, \
+             mock.patch("_hmb_client_review_media.workstation_media_heartbeat") as heartbeat, \
+             mock.patch.object(self.node, "_upload_review_media") as attach:
+            self.chain("working")
+            self.assertTrue(started.is_set() and stopped.is_set())
+            attachment_ctx = finishing.call_args.args[0]
+            self.assertTrue(post.call_args.kwargs["cancel"].is_set())
+            self.assertEqual(post.call_count, 1)
+            attach.assert_not_called()
+            heartbeat.assert_not_called()
+        receipt = target._read_upload_receipt(attachment_ctx["receipt_id"])
+        self.assertEqual((receipt["phase"], receipt["review_media_state"]), ("complete", "pc_pending"))
+        self.assertEqual(self.node._export_recovery_receipt(state), attachment_ctx["receipt_id"])
+        self.assertEqual(state["result"]["postprocess_warnings"][-1]["stage"], "output_notification")
+        self.assertEqual(self.node._upload_projection()["reason"], "원본 접수 완료 · 남은 작업 중단")
+        self.assertEqual(Path(state["result"]["path"]).read_bytes(), self.fixture.graded_bytes)
+        self.assertEqual(Path(state["source"]["path"]).read_bytes(), original)
+        self.assertNotIn("upload_operation", self.node.get_parameter_value(target.UI))
+
+    def test_cancel_preserves_unconfirmed_id_when_recovery_has_not_started(self):
+        self.ready()
+        with mock.patch.object(self.node, "_upload_request", side_effect=TimeoutError()) as transfer:
+            self.upload("lost-reply")
+            old = self.node._web_upload_context["upload_id"]
+            self.node._command({"action":"upload_web", "id":"check"})
+            self.node._command({"action":"cancel", "id":"stop-check", "cancel_id":"check"})
+            self.fixture.drain()
+            self.assertEqual(transfer.call_count, 1)
+            self.assertEqual(self.node._web_upload_context["upload_id"], old)
+            self.assertEqual(self.node._upload_projection()["phase"], "unknown")
+
+    def _interrupt_loopback(self, block_upload):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from _hmb_broker_transport import _broker_build_opener
+        arrived, release = threading.Event(), threading.Event()
+        keys = []
+
+        class Delayed(BaseHTTPRequestHandler):
+            def do_POST(handler):
+                keys.append(handler.headers["Idempotency-Key"])
+                if block_upload:
+                    handler.rfile.read(256)
+                else:
+                    handler.rfile.read(int(handler.headers["Content-Length"]))
+                    # Response headers sent, body pending. HTTPConnection may
+                    # already have released its reference to this socket.
+                    handler.send_response(200)
+                    handler.send_header("Content-Length","100")
+                    handler.end_headers()
+                    handler.wfile.write(b"{")
+                    handler.wfile.flush()
+                arrived.set()
+                release.wait(6)
+
+            def log_message(self, *args):
+                pass
+
+        self.bridge._opener = _broker_build_opener()
+        self.bridge._load_access_token = lambda: "offline"
+        self.cap["max_bytes"] = 32 * 1024 * 1024
+        source = Path(self.node._hmb_color_lut_state["source"]["path"])
+        if block_upload:
+            # A legal QuickTime free box, larger than the receive queue.
+            with source.open("ab") as stream:
+                length = 16 * 1024 * 1024
+                stream.write(length.to_bytes(4,"big") + b"free")
+                stream.write(bytes(length-8))
+            state = self.node._hmb_color_lut_state
+            target._cut_update(state, target._cut_entry(state["source"]), primary=True)
+        context = self.ready()
+        before = source.stat().st_size
+        with HTTPServer(("127.0.0.1", 0), Delayed) as server:
+            endpoint = f"http://127.0.0.1:{server.server_port}"
+            server.timeout = 6
+            responder = threading.Thread(target=server.handle_request, daemon=True)
+            self.node._command({"action":"upload_web", "id":"transfer"})
+            # Keep the node scheduler queued. Network handshakes need real threads.
+            with mock.patch("_hmb_broker_config.join_broker_url", side_effect=lambda origin, path:endpoint+path), \
+                 mock.patch.object(target, "threading", threading):
+                worker = threading.Thread(target=self.fixture.drain, daemon=True)
+                responder.start()
+                worker.start()
+                try:
+                    self.assertTrue(arrived.wait(5), self.node._web_upload)
+                    self.node._command({"action":"cancel", "id":"stop", "cancel_id":"transfer"})
+                    worker.join(2)
+                    self.assertFalse(worker.is_alive(), "Cancel must interrupt socket I/O before the server releases it")
+                finally:
+                    release.set()
+                    responder.join(7)
+                    worker.join(7)
+        self.assertEqual(source.stat().st_size, before)
+        self.assertEqual(keys, [context["upload_id"]])
+        self.assertEqual(self.node._upload_projection()["phase"], "unknown")
+        self.assertEqual(target._read_upload_receipt(context["receipt_id"])["phase"], "unknown")
+        with mock.patch.object(self.node, "_upload_request", return_value=self.ack(context)) as recover:
+            self.upload("recover")
+            recover.assert_called_once()
+            self.assertTrue(recover.call_args.kwargs["retrieve"])
+            self.assertEqual(recover.call_args.args[0]["upload_id"], keys[0])
+        self.assertEqual(self.node._upload_projection()["phase"], "complete")
+
+    def test_cancel_during_connect_never_sends_a_late_request(self):
+        from _hmb_broker_transport import _broker_build_opener
+        from urllib.request import Request
+        import http.client
+
+        for scheme, connection in (("http", http.client.HTTPConnection), ("https", http.client.HTTPSConnection)):
+            with self.subTest(scheme=scheme):
+                entered, release, closed = threading.Event(), threading.Event(), threading.Event()
+                sock = mock.Mock()
+                sock.close.side_effect = closed.set
+                cancel = target._UploadCancel("pending-connect")
+                self.bridge._opener = _broker_build_opener()
+                cancel.bind(self.bridge)
+                failures = []
+
+                def stall(conn):
+                    entered.set()
+                    release.wait(5)
+                    conn.sock = sock
+
+                def request():
+                    try:
+                        self.bridge._opener.open(Request(scheme + "://127.0.0.1/upload", data=b"offline"), timeout=5)
+                    except Exception as exc:
+                        failures.append(exc)
+
+                with mock.patch.object(connection, "connect", new=stall), mock.patch.object(target, "threading", threading):
+                    worker = threading.Thread(target=request, daemon=True)
+                    worker.start()
+                    try:
+                        self.assertTrue(entered.wait(2))
+                        cancel.set()
+                        worker.join(1)
+                        self.assertFalse(worker.is_alive())
+                        self.assertEqual(len(failures), 1)
+                        self.assertIsInstance(getattr(failures[0], "reason", failures[0]), InterruptedError)
+                    finally:
+                        release.set()
+                        worker.join(2)
+                    self.assertTrue(closed.wait(2))
+                    sock.send.assert_not_called()
+                    sock.sendall.assert_not_called()
+
+    def test_cancel_interrupts_blocked_post_and_recovers_same_id(self):
+        self._interrupt_loopback(True)
+
+    def test_cancel_interrupts_blocked_read_and_recovers_same_id(self):
+        self._interrupt_loopback(False)
+
     def test_receipt_recovery_obeys_server_handoff(self):
         self.cap.update(client_review_media="client-v1", workstation_review_media="pc-v1")
         context = self.ready()

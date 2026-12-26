@@ -29,10 +29,37 @@ LIBRARY = Path(os.environ.get("HMB_BUTTON_LIBRARY", str(Path.home() / "Documents
 MANIFEST = LIBRARY / "griptape-nodes-library.json"
 DESC = json.loads(MANIFEST.read_bytes())
 SDK = TMP / "bindings.json"
-REPORT = ROOT / "reports/regression-checks/10h-20261221"
 VERSION = DESC["metadata"]["library_version"]
 INSTALL_RECEIPT = LIBRARY / ".hmb-install-receipt.json"
-INSTALLED = json.loads(INSTALL_RECEIPT.read_bytes())
+CANDIDATE = os.environ.get("HMB_BUTTON_CANDIDATE") == "1"
+if CANDIDATE:
+    # Never attribute a staged source test to the actual installed Local build.
+    if INSTALL_RECEIPT.exists() or not os.environ.get("HMB_BUTTON_REPORT_DIR"):
+        raise ValueError("A candidate needs its own source tree and evidence directory")
+    release = LIBRARY / "release-manifest.json"
+    fingerprint = sha256(release.read_bytes()).hexdigest()
+    if fingerprint != os.environ.get("HMB_BUTTON_CANDIDATE_SHA256"):
+        raise ValueError("The staged release changed")
+    candidate = json.loads(release.read_bytes())
+    INSTALLED = {"source_manifest_sha256": fingerprint, "runtime_files": candidate["files"],
+                 "release_version": candidate["release_version"]}
+else:
+    INSTALLED = json.loads(INSTALL_RECEIPT.read_bytes())
+REPORT = Path(os.environ.get("HMB_BUTTON_REPORT_DIR") or
+              ROOT / "reports/regression-checks" / f"buttons-{VERSION}-{INSTALLED['source_manifest_sha256'][:12]}")
+REVIEWED_EDITORS = {
+    "0.34.0": ("index-z_ZCd69v.js", "0.110.0"),
+    "0.35.0": ("index-ClPzKR-f.js", "0.111.0"),
+}
+
+
+def verify_installed_widgets():
+    if not re.fullmatch(r"[0-9a-f]{64}", INSTALLED["source_manifest_sha256"]):
+        raise ValueError("Invalid installed manifest fingerprint")
+    files = {item["path"]: item["sha256"] for item in INSTALLED["runtime_files"]}
+    for path in [MANIFEST, *(LIBRARY / widget["path"] for widget in DESC["widgets"])]:
+        if digest(path) != files[path.relative_to(LIBRARY).as_posix()]:
+            raise ValueError(f"Installed widget or descriptor differs from the receipt: {path.name}")
 
 
 def digest(file):
@@ -42,7 +69,8 @@ def digest(file):
 def identity():
     assert INSTALLED["release_version"]==VERSION
     return {"source_manifest_sha256":INSTALLED["source_manifest_sha256"],"descriptor_sha256":digest(MANIFEST),
-            "install_receipt_sha256":digest(INSTALL_RECEIPT)}
+            **({"scope_kind":"staged"} if CANDIDATE else {}),
+            "install_receipt_sha256":None if CANDIDATE else digest(INSTALL_RECEIPT)}
 
 
 def write_result(name, payload):
@@ -472,7 +500,14 @@ def aggregate():
             elif node=="HMBColorLUTLibrary":
                 reason="inline_browse_hidden" if part=="action=browse_video" else "media_or_destination_state"
             elif node=="HMBImageAssetLibrary":
-                reason="folder_not_chosen_or_menu_closed"
+                # The inactive compact button drops the extra data-shot-add
+                # attribute. Check the visible alias independently and keep
+                # the hidden signature in the list of unclicked controls.
+                if prefix=="button:compact-shot-add" and status=="hidden_only":
+                    assert (node,param,prefix+":shot-add") in direct_by_selector
+                    reason="compact_shot_alias"
+                else:
+                    reason="folder_not_chosen_or_menu_closed"
             elif node=="HMBPromptLibrary":
                 reason="color_pick_minimum"
             elif node=="HMBImageGeneration":
@@ -492,21 +527,44 @@ def aggregate():
     # Manual review of the remaining conditional signatures. This records the
     # installed guard and independent enabled controls, not clicks on the guard.
     reviews={
-        "empty_row":["HMBAgentLibraryWidget.js",[1397,1406],"Empty shot UUID hides the row and disables its commands.","21","Assigned shot rows with non-empty UUIDs"],
-        "inline_browse_hidden":["HMBColorLUTLibraryWidget.js",[436,1149,2269,2960],"Inline display:none on the legacy browse button.","23-cuts","Visible data-cut-load invokes options.browse, with host commands intercepted"],
-        "tree_leaf":["HMBVideoPickerLibraryWidget_v032.js",[10162,10174],"No children to expand.","24-tree","Parent expansion, collapse and mesh controls"],
-        "reference_shot_excluded":["HMBVideoPickerLibraryWidget_v032.js",[16586,16587],"The source shot cannot be its own destination.","16","Available non-source destinations"],
-        "busy":["HMBVideoPickerLibraryWidget_v032.js",[16587],"Targets are unavailable while busy.","16","Idle destinations"],
-        "empty_color_or_missing_target":["HMBVideoPickerLibraryWidget_v032.js",[10165,10181,12806,12884],"No assigned or selected color to remove.","16","Clear buttons with assigned color"],
-        "read_prerequisite":["HMBVideoPickerLibraryWidget_v032.js",[3942,16587],"Target needs a usable scene read.","24-media","Ready destination and mock copy command"],
-        "color_pick_minimum":["HMBPromptLibraryScopedBindingWidget.js",[2258,2263,6788],"Removal requires more than one pick.","20","Add then remove a pick"],
-        "shot_already_selected":["HMBSeedanceGenerationWidget.js",[991],"Selected CGT rows cannot be added twice.","24-selection","Add and release in the mock catalog"],
+        "compact_shot_alias":["HMBImageAssetLibraryWidget.js",[],"Inactive compact summary drops the shared shot trigger.","15-cgt","Visible compact Shot button and gallery handoff"],
+        "empty_row":["HMBAgentLibraryWidget.js",[],"Empty shot UUID hides the row and disables its commands.","21","Assigned shot rows with non-empty UUIDs"],
+        "inline_browse_hidden":["HMBColorLUTLibraryWidget.js",[],"Inline display:none on the legacy browse button.","23-cuts","Visible data-cut-load invokes options.browse, with host commands intercepted"],
+        "tree_leaf":["HMBVideoPickerLibraryWidget_v032.js",[],"No children to expand.","24-tree","Parent expansion, collapse and mesh controls"],
+        "reference_shot_excluded":["HMBVideoPickerLibraryWidget_v032.js",[],"The source shot cannot be its own destination.","16","Available non-source destinations"],
+        "busy":["HMBVideoPickerLibraryWidget_v032.js",[],"Targets are unavailable while busy.","16","Idle destinations"],
+        "empty_color_or_missing_target":["HMBVideoPickerLibraryWidget_v032.js",[],"No assigned or selected color to remove.","16","Clear buttons with assigned color"],
+        "read_prerequisite":["HMBVideoPickerLibraryWidget_v032.js",[],"Target needs a usable scene read.","24-media","Ready destination and mock copy command"],
+        "color_pick_minimum":["HMBPromptLibraryScopedBindingWidget.js",[],"Removal requires more than one pick.","20","Add then remove a pick"],
+        "shot_already_selected":["HMBSeedanceGenerationWidget.js",[],"Selected CGT rows cannot be added twice.","24-selection","Add and release in the mock catalog"],
     }
+
+    # Locate guards in the exact widgets under review. Fixed line numbers
+    # silently pointed to unrelated controls after the widgets changed.
+    guard_text = {
+        "compact_shot_alias": ('toggleAttribute?.("data-shot-add", active)', 'closest?.("[data-shot-add],[data-compact-shot-add]")'),
+        "empty_row": ("|| !shot.shot_uuid,runDisabled", 'visibility=shot.shot_uuid ? "" : "hidden"'),
+        "inline_browse_hidden": ('data-action="browse_video" type="button" style="display:none"', "options.browse();"),
+        "tree_leaf": ("const hasChildren = Number(node.child_count", "data-toggle-path="),
+        "reference_shot_excluded": ("const excluded =", 'excluded ? "data-source-slot"'),
+        "busy": ("const enabled = !busy && source.value && !excluded",),
+        "empty_color_or_missing_target": ("const canClearColor = !!assignedColor", "clearButton.disabled = locked || !canClearColor"),
+        "read_prerequisite": ("!excluded && hmbMaskCopyScene(live, row)",),
+        "color_pick_minimum": ("canRemove: pickCount > 1", "removePick.disabled = !pickerActions.canRemove"),
+        "shot_already_selected": ('setElementFlag(entry.add, "disabled", busy || selected',),
+    }
+    for reason, row in reviews.items():
+        lines = (LIBRARY / "widgets" / row[0]).read_text(encoding="utf8").splitlines()
+        for text in guard_text[reason]:
+            matches = [index for index, line in enumerate(lines, 1) if text in line]
+            if not matches:
+                raise AssertionError((reason, row[0], text))
+            row[1].extend(matches)
     for context,groups in residual.items():
         for reason in groups:
             assert reason in reviews,(context,reason)
     receipt={
-        "scope":"Installed v1.0.94 widgets with synthetic host and SDK parameter snapshots. No Desktop launch, live generation or upload. Active evidence is trusted browser interaction, not provider success.",
+        "scope":f"Installed v{VERSION} widgets with synthetic host and SDK parameter snapshots. No Desktop launch, live generation or upload. Active evidence is trusted browser interaction, not provider success.",
         "counting":"One state per scenario, SDK parameter, normalized role, data or class, label, visibility or disabled mode. Duplicate rows collapse. Runtime-generated ids are normalized. Distinct labels may describe one control. This is not an exhaustive list of source branches.",
         "registered":{"nodes":len(inventory["nodes"]),"widgets":len(inventory["widgets"]),"bindings":len(inventory["bindings"]),
             "native_callbacks":len(native["native_buttons"]),"flow_headers":len(header["independently_clicked_libraries"]),
@@ -537,7 +595,7 @@ def aggregate():
 
 def verify_receipts():
     data=json.loads((REPORT/"buttons-ledger.json").read_bytes())
-    assert data["source_manifest_sha256"]=="6c19c6bb1e1c3ee498a41e0a2bee7adcaa67dc144a6b8b5720be771106a49c5c"
+    assert data["version"] == VERSION and data["source_manifest_sha256"] == INSTALLED["source_manifest_sha256"]
     assert all(data[k]==v for k,v in identity().items())
     assert data["triage"]==data["unobserved_scenarios"]==[]
     assert not data["totals"]["errors"]
@@ -760,7 +818,9 @@ def main():
     parser.add_argument("--inspect", action="store_true")
     parser.add_argument("--scenario", default="")
     args = parser.parse_args()
-    assert VERSION == "1.0.94", VERSION
+    if VERSION != INSTALLED["release_version"]:
+        raise ValueError("Installed descriptor/receipt mismatch")
+    verify_installed_widgets()
     if args.task == "sdk-worker":
         collect_sdk()
         return
@@ -774,8 +834,16 @@ def main():
         dialog_buttons()
         return
     launcher = Path(os.environ["LOCALAPPDATA"]) / "HMB_GP_Production/Start-HMB.cmd"
-    host = re.search(r"hosts[\\/](desktop-0\.34\.0-[0-9a-f-]+)", launcher.read_text(encoding="utf-8")).group(1)
-    python = launcher.parent / "hosts" / host / "resources/engine-bundle/python/python.exe"
+    match = re.search(r"hosts[\\/](desktop-(0\.3[45]\.0)-[0-9a-f-]+)", launcher.read_text(encoding="utf-8"))
+    if not match or match[2] not in REVIEWED_EDITORS:
+        raise ValueError("No reviewed Desktop in the installed HMB launcher")
+    host = match[1]
+    bundle, sdk = REVIEWED_EDITORS[match[2]]
+    home = launcher.parent / "hosts" / host
+    host_receipt = json.loads((home / "hmb-host.json").read_bytes())
+    if (host_receipt["desktop"], host_receipt["sdk"]) != (match[2], sdk):
+        raise ValueError("Desktop SDK mismatch")
+    python = home / "resources/engine-bundle/python/python.exe"
     env = {k: v for k, v in os.environ.items() if not re.search(r"TOKEN|CREDENTIAL|PASSWORD|BROKER|^AWS_|API_KEY|SECRET|^GTN_", k, re.I)}
     env.update(HMB_BUTTON_LIBRARY=str(LIBRARY), HMB_MODE_TEST_LIBRARY_ROOT=str(LIBRARY), HMB_TEST_LIBRARY=str(LIBRARY),
                HMB_TEST_LIBRARY_ROOT=str(LIBRARY),
@@ -784,14 +852,17 @@ def main():
         return
     if args.task == "14" and not args.inspect:
         assets = python.parent / "Lib/site-packages/griptape_nodes_editor_dist/editor/assets"
-        stock = assets / "index-z_ZCd69v.js"
+        stock = assets / bundle
         overlay = next(assets.glob("index-hmb-rodong-" + host.split("-")[2] + "*.js"))
-        assert digest(overlay).startswith(overlay.stem.split("-")[-1])
+        if digest(overlay) != host_receipt["overlay_sha256"] or not digest(overlay).startswith(overlay.stem.split("-")[-1]):
+            raise ValueError("Editor overlay differs from the reviewed Desktop")
+        env["HMB_REVIEWED_STOCK_ENTRY"] = str(home / "hmb-recovery-stock-entry.html")
+        env["HMB_REVIEWED_SDK_VERSION"] = sdk
         env.update(HMB_HEADER_0130_CANDIDATE=str(overlay), HMB_STOCK_EDITOR_0130_SOURCE=str(stock), HMB_LIFECYCLE_REPORT_DIR=str(TMP))
         subprocess.run(["node", str(TESTS / "HMB_Editor_0130_Integrated_Header_Regression.mjs")], env=env, cwd=TMP, check=True, timeout=170)
         result = json.loads((TMP / "header-0130.json").read_bytes())
         print(json.dumps(result, ensure_ascii=False))
-        write_result("14-header", {"scope": "Installed 0.34 editor overlay in an isolated fixture. In-memory callbacks only.", **result})
+        write_result("14-header", {"scope": f"Installed {match[2]} editor overlay in an isolated fixture. In-memory callbacks only.", **result})
         return
     sdk_env = env.copy()
     for key in ("APPDATA", "LOCALAPPDATA", "USERPROFILE", "HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME",

@@ -58,7 +58,8 @@ def _git_command(library: Path, *args: str) -> list[str]:
 
 
 def _git(library: Path, *args: str) -> bytes:
-    return subprocess.check_output(_git_command(library, *args), env=_git_environment())
+    return subprocess.check_output(_git_command(library, *args), env=_git_environment(),
+                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
 
 
 def _git_environment() -> dict[str, str]:
@@ -135,7 +136,8 @@ def _verify_git_runtime(library: Path, commit: str, inventory: dict) -> None:
         raise ValueError("Team approval must identify an exact Git commit.")
     seen = set()
     with subprocess.Popen(_git_command(library, "archive", "--format=tar", commit, "--", *inventory),
-                          env=_git_environment(), stdout=subprocess.PIPE) as proc:
+                          env=_git_environment(), stdout=subprocess.PIPE,
+                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as proc:
         try:
             with tarfile.open(fileobj=proc.stdout, mode="r|") as archive:
                 for member in archive:
@@ -389,6 +391,61 @@ def _confirm_desktop_upgrade(team_version: str, desktop_version: str) -> bool:
         "HMB · Griptape 업데이트", 0x00010124) == 6  # Yes/No, default No and foreground.
 
 
+def protect_team_checkout(approval, manifest, library, standard, packages):
+    """Opt in to retained runtimes after the approved Team checkout is in place."""
+    from set_hmb_local_launcher import publish_team_launcher
+
+    if len(packages) != 2 or library.name != "HMB_GP_Production" or library.resolve() != library:
+        raise ValueError("Specify the installed Team checkout and its two reviewed packages.")
+    release = approval["release"]
+    commit = release["team_commit"]
+    if _clean_git_head(library) != commit:
+        raise ValueError("Update the Team checkout to the approved commit before registration.")
+    files = _runtime_inventory(manifest, release)
+    _verify_git_runtime(library, commit, files)
+    if standard_identity(standard) != approval["standard"]:
+        raise ValueError("The current Standard Library is outside the approved Team pair.")
+    profiles = [approval["profiles"][name] for name in ("previous_stable", "candidate_latest")]
+    for package, profile in zip(packages, profiles, strict=True):
+        recovery._path_info(package)
+        if recovery._digest(package) != profile["desktop_package_sha256"]:
+            raise ValueError("The supplied packages must match both approved Team Desktop profiles.")
+    _require_passed_audit(commit)
+    home = Path(os.environ["LOCALAPPDATA"]).absolute() / "HMB_GP_Production"
+    if home.resolve() != home or (home / "hosts").resolve() != home / "hosts":
+        raise ValueError("The Team host path is redirected.")
+    hosts = []
+    for package, profile in zip(packages, profiles, strict=True):
+        gold = host.prepare(package, home / "hosts")
+        record = json.loads((gold / "hmb-host.json").read_bytes())
+        if (record["desktop"] != profile["desktop_version"]
+                or record["package_sha256"] != profile["desktop_package_sha256"]
+                or record["overlay_sha256"] != profile["overlay_sha256"]
+                or recovery._digest(gold / "sq.version") != profile["desktop_metadata_sha256"]
+                or any(recovery._digest(gold / name) != expected
+                       for name, expected in profile["application_sha256"].items())):
+            raise ValueError("The prepared Desktop differs from the approved Team profile.")
+        hosts.append(gold)
+    # Git may translate newlines. Validate against the canonical approval and
+    # bind these exact validated bytes for subsequent offline starts.
+    rows = []
+    for name, row in files.items():
+        path = library / name
+        recovery._path_info(path)
+        with path.open("rb") as stream:
+            _verify_runtime_file(name, stream, row)
+            stream.seek(0)
+            content = stream.read()
+        rows.append({"path": name, "bytes": len(content), "sha256": sha256(content).hexdigest()})
+    team = {"commit": commit, "release_version": release["team_version"], "runtime_files": rows,
+            "source_manifest_sha256": release["team_manifest_sha256"]}
+    if _clean_git_head(library) != commit or standard_identity(standard) != approval["standard"]:
+        raise ValueError("The Team or Standard library changed during preparation.")
+    link = publish_team_launcher(library, team, *hosts, profiles[1])
+    return {"status": "team_launcher_ready", "shortcut": str(link), "approved_git_commit": commit,
+            "team_version": release["team_version"], "next_desktop": profiles[1]["desktop_version"]}
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--approval", type=Path, required=True)
@@ -397,6 +454,8 @@ def main() -> None:
     parser.add_argument("--library", type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument("--standard", type=Path)
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--protect-packages", nargs=2, type=Path, metavar=("PREVIOUS", "CANDIDATE"),
+                      help="Register an independent Team launcher using both approved local packages.")
     mode.add_argument("--desktop-package", type=Path,
                       help="Install an approved official Desktop package with user confirmation.")
     mode.add_argument("--repair-registration", action="store_true",
@@ -408,6 +467,11 @@ def main() -> None:
     approval = load_team_compatibility(args.approval.absolute(), args.approval_sha256)
     library = args.library.absolute()
     standard = args.standard.absolute() if args.standard else library.with_name("griptape-nodes-library-standard")
+    if args.protect_packages:
+        result = protect_team_checkout(approval, args.team_manifest.absolute(), library, standard,
+                                       [path.absolute() for path in args.protect_packages])
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return
     result = apply(approval, args.team_manifest.absolute(), library, current, standard,
                    desktop_package=args.desktop_package.absolute() if args.desktop_package else None,
                    repair_registration=args.repair_registration)
