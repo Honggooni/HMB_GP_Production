@@ -4,6 +4,7 @@ from contextlib import suppress
 from concurrent.futures import ThreadPoolExecutor
 import copy
 import importlib.util
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -145,7 +146,7 @@ try:
     install_fake_static_manager()
     picker._find_ffmpeg = lambda *_args, **_kwargs: Path("C:/fake/ffmpeg.exe")
     picker._external_media_url = (
-        lambda path: f"http://127.0.0.1:9888/external/{Path(path).name}"
+        lambda path, *, already_resolved=False: f"http://127.0.0.1:9888/external/{Path(path).name}"
     )
 
     with tempfile.TemporaryDirectory(
@@ -156,21 +157,40 @@ try:
 
         repeated = fifty_video_state(media_path)
         repeated["original_video_path"] = str(media_path.resolve())
-        original_probe = picker._probe_readable_video_reference
-        probe_calls: list[str] = []
+        with patch.object(picker, "_video_frame_metadata", wraps=picker._video_frame_metadata) as metadata:
+            parsed = picker._parse_state(repeated)
+            assert metadata.call_count == len(parsed["videos"]) == 50
+            assert parsed["videos"][0]["frame_metadata"]["video_slot"] == "@video1"
 
-        def counted_probe(value):
-            probe_calls.append(str(value))
-            return original_probe(value)
-
-        picker._probe_readable_video_reference = counted_probe
-        try:
+        # A repeated source is probed, resolved and rebound once per load,
+        # even when the same file backs all five Shots and Original Preview.
+        with (
+            patch.object(picker, "_probe_readable_video_reference", wraps=picker._probe_readable_video_reference) as probes,
+            patch.object(picker, "_resolve_picker_read_path", wraps=picker._resolve_picker_read_path) as resolves,
+            patch.object(picker, "_external_media_url", wraps=saved_external_media_url) as urls,
+            patch.object(FakeStaticFilesManager, "static_server_base_url", "http://127.0.0.1:9888", create=True),
+        ):
             refreshed, _ = picker._refresh_saved_video_media_urls(repeated)
-        finally:
-            picker._probe_readable_video_reference = original_probe
-        assert len(probe_calls) == 1, "One saved source needs one restore probe."
-        assert refreshed["saved_video_restore_count"] == 50
-        assert refreshed["original_video_url"]
+            assert probes.call_count == resolves.call_count == urls.call_count == 1
+            assert refreshed["saved_video_restore_count"] == 50
+            url = refreshed["original_video_url"]
+            assert url.startswith("http://127.0.0.1:9888/external/")
+            assert all(card["video_url"] == url for card in refreshed["videos"])
+            version = media_path.stat().st_mtime_ns
+            assert url.endswith(f"?v={version}")
+
+            # Changes on disk and a new static host must be visible on the
+            # very next restore without touching the saved catalog.
+            os.utime(media_path, ns=(version, version + 5_000_000_000))
+            FakeStaticFilesManager.static_server_base_url = "http://127.0.0.1:9889"
+            reloaded, _ = picker._refresh_saved_video_media_urls(refreshed)
+            assert probes.call_count == resolves.call_count == urls.call_count == 2
+            new_url = reloaded["original_video_url"]
+            assert new_url.startswith("http://127.0.0.1:9889/external/")
+            assert new_url.endswith(f"?v={media_path.stat().st_mtime_ns}")
+            assert media_path.stat().st_mtime_ns != version
+            assert all(card["video_url"] == new_url for card in reloaded["videos"])
+            assert refreshed["original_video_url"] == url
 
         immediate_calls: list[list[str]] = []
 

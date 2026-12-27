@@ -206,8 +206,22 @@ _RETIRED_PROJECTS_ROOT = "//fin-rcomp1/Composite_Team/projects_AI"
 def _relocate_image_project_path(value: Any) -> str:
     """Replace retired saved addresses in memory; never read the old storage."""
     text = str(value or "").strip()
+    if not text or text.startswith(("http://", "https://", "data:", "blob:")):
+        return text
+    # This conversion is string-only. Cache short project paths, never media,
+    # remote URLs, filesystem facts, selected rows or mutable catalog objects.
+    if len(text) <= 512 and text.startswith(PRODUCTION_PROJECTS_ROOT + "/") and "?" not in text and "#" not in text:
+        return _mapped_image_path(text, PRODUCTION_PROJECTS_ROOT)
+    return _relocated_image_path(text, PRODUCTION_PROJECTS_ROOT)
+
+
+@lru_cache(maxsize=4096)
+def _mapped_image_path(text: str, destination: str) -> str:
+    return _relocated_image_path(text, destination)
+
+
+def _relocated_image_path(text: str, destination: str) -> str:
     path = text.replace("\\", "/")
-    destination = PRODUCTION_PROJECTS_ROOT
     prefix = _RETIRED_PROJECTS_ROOT
     if path.casefold() == prefix.casefold() or path.casefold().startswith(prefix.casefold() + "/"):
         parts = path[len(prefix):].strip("/").split("/")
@@ -5188,6 +5202,27 @@ def _normalize_shot_routing(
         "expanded": bool(raw.get("expanded", False)),
         "shots": shots,
     }
+
+
+def _catalog_read_view(node: Any) -> Dict[str, Any]:
+    """Read catalog/routing facts only for an exact committed echo.
+
+    Do not mutate this view or use it for transient CGT notices. A detached
+    owner, a changed native value or a pending setter needs its live state.
+    """
+    # Native getters and status publication can re-enter the node. Read
+    # the raw value first and match a single completed publication, never
+    # the authority from one assignment and the JSON from another.
+    raw = _get_parameter_raw(node, WIDGET_STATE_PARAMETER)
+    baseline = getattr(node, "_hmb_catalog_read_baseline", None)
+    if baseline is not None and isinstance(raw, str) and raw:
+        accepted, state, _ = baseline
+        if (raw == accepted
+                and accepted is getattr(node, "_hmb_last_accepted_widget_state", None)
+                and raw == getattr(node, "_hmb_normalized_widget_json", None)
+                and state is getattr(node, "_hmb_catalog_search_authority", None)):
+            return state
+    return node._current_state()
 
 
 def _shot_routing_catalog_identity(
@@ -11836,7 +11871,7 @@ class HMBImageAssetLibrary(DataNode):
             return _normalize_thumbnail_bridge(raw)
         if initial is not None:
             # A saved hidden transport is inert, not a new worker/CGT command.
-            raw = _default_thumbnail_bridge(self._thumbnail_runtime_id(self._current_state()))
+            raw = _default_thumbnail_bridge(self._thumbnail_runtime_id(_catalog_read_view(self)))
             raw[WIDGET_RUNTIME_LEASE_KEY] = self._hmb_widget_runtime_lease
             return raw
         if raw.get("operation") == "widget_authority":
@@ -11974,7 +12009,7 @@ class HMBImageAssetLibrary(DataNode):
 
         if not bool(getattr(self, "_hmb_hydration_adopted", False)):
             return False
-        identity = _shot_routing_catalog_identity(self._current_state(), normalized=True)
+        identity = _shot_routing_catalog_identity(_catalog_read_view(self), normalized=True)
         self._reconcile_hmb_shot_routing(identity)
         self._schedule_cgt_path_restore()
         return bool(
@@ -12063,14 +12098,7 @@ class HMBImageAssetLibrary(DataNode):
             )
 
     def _basket_status_state(self) -> Dict[str, Any]:
-        """Read-only basket status never needs to deserialize the asset catalog."""
-        raw = _get_parameter_raw(self, WIDGET_STATE_PARAMETER)
-        state = getattr(self, "_hmb_catalog_search_authority", None)
-        if (isinstance(state, dict) and isinstance(raw, str) and raw
-                and raw == getattr(self, "_hmb_last_accepted_widget_state", None)
-                and raw == getattr(self, "_hmb_normalized_widget_json", None)):
-            return state
-        return self._current_state()
+        return _catalog_read_view(self)
 
     def _current_state(self) -> Dict[str, Any]:
         raw = _get_parameter_raw(self, WIDGET_STATE_PARAMETER)
@@ -12822,7 +12850,7 @@ class HMBImageAssetLibrary(DataNode):
         self._hmb_cgt_restore_authority = None
 
     def _schedule_cgt_path_restore(self) -> None:
-        state = self._current_state()
+        state = _catalog_read_view(self)
         candidate = _cgt_path_restore_candidate(state)
         if candidate is None:
             return
@@ -13042,7 +13070,7 @@ class HMBImageAssetLibrary(DataNode):
             return
         identity = (
             _clean(catalog_identity)
-            or _shot_routing_catalog_identity(self._current_state(), normalized=True)
+            or _shot_routing_catalog_identity(_catalog_read_view(self), normalized=True)
         )
         if not identity or identity == _clean(
             getattr(self, "_hmb_last_reconciled_shot_catalog_identity", "")
@@ -13163,7 +13191,7 @@ class HMBImageAssetLibrary(DataNode):
         ):
             self._hmb_pending_named_shots = None
             return
-        state = self._current_state()
+        state = _catalog_read_view(self)
         current_identity = _shot_routing_catalog_identity(state, normalized=True)
         if current_identity == token:
             self._hmb_last_reconciled_shot_catalog_identity = token
@@ -13687,7 +13715,8 @@ class HMBImageAssetLibrary(DataNode):
             asset for asset in normalized_state.get("assets", []) if asset.get("selected"))
         if getattr(self, "_hmb_source_checks", None) or getattr(self, "_hmb_last_shot_status", None):
             self._publish_source_status_if_changed(normalized_state, committed=True)
-        self._hmb_last_accepted_widget_state = serialized or _json_text(normalized_state)
+        accepted = serialized or _json_text(normalized_state)
+        self._hmb_last_accepted_widget_state = accepted
         self._hmb_durable_shot_generation = (
             self._hmb_last_accepted_widget_state,
             normalized_state["shot_routing"]["generation"],
@@ -13707,9 +13736,9 @@ class HMBImageAssetLibrary(DataNode):
             _non_negative_int(normalized_state.get("scan_revision")),
             _non_negative_int(normalized_state.get(UI_EDIT_REVISION_KEY)),
         )
-        self._hmb_last_accepted_thumbnail_revision = _non_negative_int(
-            normalized_state.get("thumbnail_revision")
-        )
+        revision = _non_negative_int(normalized_state.get("thumbnail_revision"))
+        self._hmb_last_accepted_thumbnail_revision = revision
+        self._hmb_catalog_read_baseline = (accepted, normalized_state, None if serialized else revision)
 
     @staticmethod
     def _rebase_fresh_project_selection(
@@ -13795,12 +13824,16 @@ class HMBImageAssetLibrary(DataNode):
         """Keep a completed thumbnail when a newer UI edit carries an old echo."""
 
         raw = dict(_parse_mapping(value))
+        incoming_thumbnail_revision = _non_negative_int(raw.get("thumbnail_revision"))
+        # Most echoes already include the current revision. Only a stale
+        # thumbnail needs the detached full catalog below for merging.
+        committed = getattr(self, "_hmb_catalog_read_baseline", None)
+        if (committed and committed[0] is self._hmb_last_accepted_widget_state
+                and committed[2] is not None and incoming_thumbnail_revision >= committed[2]):
+            return raw
         cached_raw = _parse_mapping(self._hmb_last_accepted_widget_state)
         if not raw or not cached_raw:
             return raw
-        incoming_thumbnail_revision = _non_negative_int(
-            raw.get("thumbnail_revision")
-        )
         cached_thumbnail_revision = _non_negative_int(
             cached_raw.get("thumbnail_revision")
         )

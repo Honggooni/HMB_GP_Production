@@ -201,6 +201,7 @@ try {
     const before = height(ref);
     const measuredWidget = mount(probe, { parameterName: "HMB_SEEDANCE_GALLERY",
       value: { ...value, runtime_id: "", revision: 0 } });
+    const measuredSheet = document.getElementById("hmb-seedance-gallery-style");
     const emptyHeight = Math.ceil(height(ref));
     measuredWidget.update(props({ ...value, activity: {phase:"running", live:true} }));
     const runningHeight = Math.ceil(height(ref));
@@ -225,6 +226,10 @@ try {
     const initial = props(value);
     window.controller = mount(host, initial);
     const mounted = height(host);
+    const sharedStyle = measuredSheet?.parentNode === document.head && measuredSheet.sheet?.cssRules.length > 0
+      && measuredSheet === document.getElementById("hmb-seedance-gallery-style")
+      && document.querySelectorAll("#hmb-seedance-gallery-style").length === 1
+      && !host.querySelector(".hmb-video-gallery > style");
     // The host may rewrite the carrier between two identical value echoes.
     host.style.minHeight = "0px";
     controller.update(initial);
@@ -236,12 +241,13 @@ try {
     window.player = host.querySelector("video");
     window.last = () => calls.at(-1);
     return { before, measured, emptyHeight, runningHeight, startHeight, unscaledHeight, compactHeight,
-      hiddenLoad, restored, mounted, reapplied: height(host),
+      hiddenLoad, restored, mounted, sharedStyle, reapplied: height(host),
       minimum: host.style.minHeight, priority: host.style.getPropertyPriority("min-height"),
       row: height(document.querySelector("#row")), content: height(host.querySelector(".hmb-video-gallery")) };
   }, fixture);
   assert.equal(geometry.before, 40);
   assert.equal(geometry.hiddenLoad, false);
+  assert.equal(geometry.sharedStyle, true, "Measuring and visible galleries must reuse the same document sheet");
   assert.equal(geometry.measured, 385, "The hidden widget must reserve the entire gallery: " + JSON.stringify(geometry));
   assert.equal(geometry.emptyHeight, geometry.measured);
   assert.equal(geometry.runningHeight, geometry.measured);
@@ -448,6 +454,79 @@ try {
     window.measurement = makeHeader(node, true);
     measurement.set("timed_out", {action:"refresh_existing"});
   });
+  const coldRecovery = (native, mode = "empty") => page.evaluate(async ({native, mode}) => {
+    const {default: mountGallery} = await import("/widget.js");
+    const node = document.createElement("section");
+    node.className = "react-flow__node";
+    node.innerHTML = `<div data-parameter-name="model_id" style="padding-right:5px"></div>
+      <div data-parameter-name="broker_server_url"><div></div></div>
+      <div data-parameter-name="HMB_SEEDANCE_GALLERY"><div></div></div>`;
+    const [model, settings, row] = node.children;
+    if (native) {
+      settings.className = "absolute pointer-events-none";
+      row.dataset.stackRow = "";
+    }
+    document.body.append(node);
+    const readStyle = window.getComputedStyle, target = row.firstElementChild;
+    let reads = 0, padding = 0, visible, hidden, gallery, broker;
+    window.getComputedStyle = function(el, ...rest) {
+      if (el === model) padding++;
+      if (node.contains(el) && el.matches(".hmb-seedance-shot")) reads++;
+      return readStyle.call(this, el, ...rest);
+    };
+    try {
+      visible = makeHeader(node);
+      visible.set("queued", {action:"refresh_existing"});
+      visible.set("queued", {action:"refresh_existing"});
+      hidden = makeHeader(node, true);
+      hidden.set("timed_out", {action:"refresh_existing"});
+      const beforeMount = reads;
+      const mountBroker = () => mountGallery(settings.firstElementChild, {parameterName:"broker_server_url", value:""});
+      if (native) {
+        // A rapid tab change can dispose both widgets before their first paint.
+        mountBroker().cleanup();
+        mountGallery(target, props(value)).cleanup();
+      }
+      broker = mountBroker();
+      broker.update({parameterName:"broker_server_url", value:""});
+      const saved = {...value, activity:{phase:"queued", saved_wait:true, elapsed_seconds:9}};
+      const live = {...value, revision:value.revision+1, activity:{phase:"running", live:true, elapsed_seconds:12}};
+      gallery = mountGallery(target, props(mode === "empty" ? value : mode === "live" ? live : saved));
+      const synchronous = [reads, padding];
+      const phase = () => target.querySelector("[data-activity-phase]").textContent;
+      if (mode === "superseded") gallery.update(props(live));
+      const immediate = phase();
+      if (native) await Promise.resolve();
+      const first = [reads, padding, phase(), !!target.querySelector("[data-gallery-retrieve]"),
+        model.querySelectorAll("button").length, readStyle.call(window, model).paddingRight,
+        target.querySelector("[data-activity-clock]").textContent];
+      hidden.el.style.removeProperty("visibility");
+      hidden.set("timed_out", {action:"refresh_existing"});
+      const revealed = phase();
+      broker.cleanup();
+      broker = null;
+      return {beforeMount, synchronous, first, revealed, restored:model.style.paddingRight,
+        ...(mode === "live" || mode === "superseded" ? {immediate} : {})};
+    } finally {
+      window.getComputedStyle = readStyle;
+      broker?.cleanup();
+      gallery?.cleanup();
+      hidden?.close();
+      visible?.close();
+      node.remove();
+    }
+  }, {native, mode});
+  for (const native of [false,true]) {
+    assert.deepEqual(await coldRecovery(native), {beforeMount:0, synchronous:native ? [0,0] : [2,1],
+      first:[2,1,"대기 중",true,2,"81px",""], revealed:"응답 시간 초과", restored:"5px"});
+  }
+  assert.deepEqual(await coldRecovery(true, "saved"), {beforeMount:0, synchronous:[0,0],
+    first:[2,1,"이전 작업 · 상태 확인 필요",true,2,"81px",""], revealed:"이전 작업 · 상태 확인 필요", restored:"5px"});
+  for (const mode of ["live","superseded"]) {
+    assert.deepEqual(await coldRecovery(true, mode), {beforeMount:0, synchronous:mode === "live" ? [2,0] : [0,0],
+      immediate:"생성 중", first:[2,1,"생성 중",false,2,"81px","00:12"], revealed:"생성 중", restored:"5px"});
+  }
+  console.log("PASS native cold recovery, superseding live state, rapid remount, broker padding and standalone headers");
   const mainActivity = activity;
   const peerActivity = page.locator("#other [data-gallery-activity]");
   const retrieve = page.locator("main [data-gallery-retrieve]");

@@ -94,6 +94,36 @@ def authored(rows: list[dict]) -> dict:
     return prompt._normalize_state(state)
 
 
+class HydrationTests(unittest.TestCase):
+    def test_palettes_preserve_order_and_are_not_shared_by_tabs(self):
+        palette = list(prompt._DEFAULT_REGISTRATION_COLORS)
+        self.assertTrue(palette)
+        for colors in (palette, list(reversed(palette)), (" A ", "A", "B", "", 3), [], ["X", "X"]):
+            original = deepcopy(colors)
+            raw = {"image_name": "A", "color_pick_candidates": colors}
+            regular = [str(v or "").strip() for v in colors if str(v or "").strip()]
+            row = prompt._normalize_asset_registration(raw)
+            self.assertEqual(row["color_pick_candidates"], list(dict.fromkeys(regular)))
+            out = prompt._normalize_image_item({"asset_color_pick_candidates": colors}, 1)
+            self.assertEqual(out["asset_color_pick_candidates"], regular)
+            row["color_pick_candidates"].append("edited")
+            out["asset_color_pick_candidates"].clear()
+            self.assertEqual(colors, original)
+            self.assertEqual(prompt._DEFAULT_REGISTRATION_COLORS, palette)
+        self.assertEqual(prompt._normalize_asset_registration({
+            "image_name": "A", "color_pick_candidates": palette + ["file:///untrusted"]}), {})
+
+    def test_slot_projection_preserves_fallback_and_clamping(self):
+        for value in (0, 1, 2, 99, -3, False, "2", "bad", None, 1.6):
+            for count in (0, 1, 3, prompt.MAX_VIDEOS + 3):
+                try:
+                    expected = max(1, min(max(1, min(prompt.MAX_VIDEOS, count)), int(round(float(value)))))
+                except (TypeError, ValueError):
+                    expected = 1
+                self.assertEqual(prompt._normalize_binding_video_slots([], value, 2, count), [expected] * 2)
+                self.assertEqual(prompt._normalize_binding_video_slots([value], 1, 2, count), [expected] * 2)
+
+
 class RegistrationIdentityTests(unittest.TestCase):
     def setUp(self):
         self.sources = [external(name) for name in ("A", "B", "C")]

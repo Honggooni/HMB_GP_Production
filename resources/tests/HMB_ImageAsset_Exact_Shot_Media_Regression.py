@@ -201,6 +201,12 @@ large = initialize_detached_image_asset(hot, images, state=large, name="ImageAss
 assert large[images.WIDGET_RUNTIME_LEASE_KEY] == hot._hmb_widget_runtime_lease
 native = {"value": hot._hmb_last_accepted_widget_state}
 with mock.patch.object(images,"_get_parameter_raw",side_effect=lambda _node,_name:native["value"]):
+    hot._hmb_normalized_widget_json = native["value"]
+    with mock.patch.object(hot, "_current_state", side_effect=AssertionError("unnecessary full read")):
+        assert images._catalog_read_view(hot) is hot._hmb_catalog_search_authority
+        assert hot._thumbnail_runtime_id(images._catalog_read_view(hot)) == large["shot_routing"]["publisher_instance_uuid"]
+    with mock.patch.object(images.json, "loads", side_effect=AssertionError("unnecessary decode")):
+        assert hot._preserve_newer_thumbnail_baseline(large) == large
     # A peer gets a detached selection, while every changed native value
     # (including same-count replacement selections) invalidates that view.
     view = hot._selected_routing_state()
@@ -224,6 +230,7 @@ with mock.patch.object(images,"_get_parameter_raw",side_effect=lambda _node,_nam
     changed = deepcopy(large)
     changed["shot_routing"]["active_shot_uuid"] = shots[3]["shot_uuid"]
     native["value"] = images._json_text(changed)
+    assert images._catalog_read_view(hot)["shot_routing"]["active_shot_uuid"] == shots[3]["shot_uuid"]
     assert hot._selected_routing_state()["shot_routing"]["active_shot_uuid"] == shots[3]["shot_uuid"]
     with mock.patch.object(images,"_normalize_state",wraps=images._normalize_state) as normalize:
         assert hot._hmb_shot_channel_subscription()["shot_uuid"] == shots[3]["shot_uuid"]
@@ -236,6 +243,44 @@ with mock.patch.object(images,"_get_parameter_raw",side_effect=lambda _node,_nam
 
 print("IMAGEASSET_SCALAR_SUBSCRIPTION "+json.dumps(dict(catalog_rows=1000,reads=100,
     accepted_baseline_normalizations=0,read_total_ms=round(hot_ms,3),partial_native_fallback=True)))
+
+# Exercise both sides of a host read completing during a catalog change.
+# The re-entrant status callback still sees the old native value. The outer
+# getter returns after the new native value has become authoritative.
+def catalog_read_during_commit():
+    owner = images.HMBImageAssetLibrary.__new__(images.HMBImageAssetLibrary)
+    initial = initialize_detached_image_asset(owner, images, state=state)
+    owner._hmb_normalized_widget_json = owner._hmb_last_accepted_widget_state
+    updated = deepcopy(initial)
+    updated["shot_routing"]["active_shot_uuid"] = shots[3]["shot_uuid"]
+    owner._hmb_last_shot_status = {"ready": True}
+    observed = {}
+    pending = True
+
+    def read_native(node, name):
+        nonlocal pending
+        assert node is owner and name == images.WIDGET_STATE_PARAMETER
+        if pending:
+            pending = False
+            owner._accept_normalized_widget_state_baseline(updated)
+            owner._hmb_normalized_widget_json = owner._hmb_last_accepted_widget_state
+        return owner._hmb_normalized_widget_json
+
+    def read_status(*_args, **_kwargs):
+        observed["during_publish"] = images._catalog_read_view(owner)
+
+    with mock.patch.object(images, "_get_parameter_raw", side_effect=read_native), \
+            mock.patch.object(owner, "_publish_source_status_if_changed", side_effect=read_status):
+        observed["after_getter"] = images._catalog_read_view(owner)
+    active = {phase: value["shot_routing"]["active_shot_uuid"] for phase, value in observed.items()}
+    assert active == {"during_publish": shots[0]["shot_uuid"], "after_getter": shots[3]["shot_uuid"]}, active
+    for phase, expected in (("during_publish", initial), ("after_getter", updated)):
+        assert images._shot_routing_catalog_identity(observed[phase], normalized=True) == (
+            images._shot_routing_catalog_identity(expected, normalized=True))
+
+
+catalog_read_during_commit()
+
 
 class CountedCatalog(list):
     visits = 0

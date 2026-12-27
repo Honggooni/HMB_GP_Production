@@ -55,6 +55,15 @@ def fail(code):
     raise RuntimeError("blocked")
 
 
+# The SDK lives on the system drive. The reviewed checkout may live on
+# another local drive after relocation. Do not admit siblings or project shares.
+_CHECKOUT = os.path.normcase(str(BASE))
+
+
+def local_checkout(path):
+    return path == _CHECKOUT or path.startswith(_CHECKOUT + os.sep)
+
+
 def offline_path(p, write=False):
     if p is None or isinstance(p, int):
         return
@@ -64,7 +73,7 @@ def offline_path(p, write=False):
     path = os.path.normcase(os.path.abspath(raw)).removeprefix("\\\\?\\")
     if write and not path.startswith(os.path.normcase(str(WORK.parent)) + os.sep):
         fail("write_outside_temp")
-    if (not path.startswith("c:\\") or
+    if (not path.startswith("c:\\") and not local_checkout(path) or
             path.startswith(os.path.normcase(str(STD.parent.parent)) + os.sep)
             and not any(path == d or path.startswith(d + os.sep) for d in (str(ROOT).lower(), str(STD).lower()))):
         state["offline_path_checks"] += 1
@@ -127,7 +136,8 @@ def install_guard():
         def local_only(p, *args, _orig=orig, _call=call, **kwargs):
             if isinstance(p, (str, bytes, os.PathLike)):
                 raw = os.fsdecode(p).removeprefix("\\\\?\\")
-                if raw.startswith(("//", "\\\\")) or (raw[1:2] == ":" and raw[0].lower() != "c"):
+                if raw.startswith(("//", "\\\\")) or (raw[1:2] == ":" and raw[0].lower() != "c"
+                        and not local_checkout(ntpath.normcase(ntpath.abspath(raw)))):
                     state["offline_path_checks"] += 1
                     if _call == "realpath":
                         if kwargs.get("strict") and ntpath.dirname(raw) != raw:
@@ -293,7 +303,9 @@ def measure(operation, row, key):
         with cProfile.Profile() as profile:
             yield
         data = []
-        for (path, line, fn), (direct, calls, own, total, _) in pstats.Stats(profile).stats.items():
+        stats = pstats.Stats(profile).stats
+        callers = []
+        for (path, line, fn), (direct, calls, own, total, parents) in stats.items():
             leaf = Path(path).name
             if not (leaf.startswith(("HMB", "_hmb")) or leaf in {"copy.py", "values.py", "codegen.py",
                     "saving.py", "running.py", "commands.py", "encoder.py", "decoder.py", "parameter_manager.py"}):
@@ -301,8 +313,14 @@ def measure(operation, row, key):
             if leaf == Path(__file__).name or not re.fullmatch(r"[<>\w.-]+", fn):
                 continue
             data.append([leaf, line, fn, calls, round(own * 1000, 1), round(total * 1000, 1)])
+            if fn in {"_parse_mapping", "_normalize_state", "_json_text", "_current_state",
+                      "_widget_assignment_digest", "_normalize_asset", "_hmb_shot_manager_export"}:
+                for (caller, lineno, func), (_, count, _, elapsed) in parents.items():
+                    if elapsed >= 0.01 and re.fullmatch(r"[<>\w.-]+", func):
+                        callers.append([leaf, fn, Path(caller).name, lineno, func, count, round(elapsed*1000, 2)])
         row.setdefault("profiler", {})[operation] = dict(
-            own=sorted(data, key=lambda x: -x[4])[:10], total=sorted(data, key=lambda x: -x[5])[:10])
+            own=sorted(data, key=lambda x: -x[4])[:15], total=sorted(data, key=lambda x: -x[5])[:20],
+            callers=sorted(callers, key=lambda x: -x[-1])[:30])
     return collect()
 
 
@@ -431,15 +449,85 @@ def live_structure(engine, flow):
                 nodes=digest(json.dumps(nodes).encode()), wires=digest(json.dumps(wires).encode()))
 
 
+async def visit_tabs(engine, tabs):
+    """Replay the editor's graph reads. Measure SDK and wire format, excluding painting."""
+    from griptape_nodes.retained_mode.events import converters
+    from griptape_nodes.retained_mode.events.base_events import EventResultSuccess
+    from griptape_nodes.retained_mode.events.flow_events import (
+        GetTopLevelFlowRequest, ListFlowsInFlowRequest, ListNodesInFlowRequest)
+    from griptape_nodes.retained_mode.events.node_events import GetAllNodeInfoRequest, GetNodeMetadataRequest
+
+    for turn in range(6):
+        for key, owner, expected in tabs:
+            state["context"] = [PHASE, key, "switch"]
+            reading = state["cases"][key].setdefault("visits", [])
+            totals = collections.defaultdict(float)
+            by_type = collections.Counter()
+
+            async def read(req, cls=None):
+                req.broadcast_result = False
+                t = now()
+                result = await engine.ahandle_request(req)
+                totals["sdk_ms"] += (now() - t) * 1000
+                check(result.succeeded(), "tab_read")
+                t = now()
+                msg = EventResultSuccess(request=req, result=result, request_id="a"*32,
+                                         open_workflow_id=owner.workflow_id)
+                payload = converters.client.dumps(msg)
+                totals["json_ms"] += (now() - t) * 1000
+                size = len(payload.encode("utf8"))
+                totals["bytes"] += size
+                if cls and re.fullmatch(r"HMB[A-Za-z0-9_]{1,65}", cls):
+                    by_type[cls] += size
+                return result
+
+            with engine.bind_workflow(owner):
+                flow = engine.context_manager.get_current_flow()
+                check(flow is expected, "wrong_flow")
+                nodes = {n.name: type(n).__name__ for n in flow.nodes.values()}
+                started_read = now()
+                top = await read(GetTopLevelFlowRequest())
+                check(top.flow_name == flow.name, "wrong_tab")
+                listing = await read(ListNodesInFlowRequest(flow_name=flow.name))
+                await read(ListFlowsInFlowRequest(parent_flow_name=flow.name))
+                check(set(listing.node_names) == set(nodes), "tab_nodes")
+                for request in (GetNodeMetadataRequest, GetAllNodeInfoRequest):
+                    for name in listing.node_names:
+                        await read(request(node_name=name), nodes[name])
+                totals["total_ms"] = ms(started_read)
+                check(live_structure(engine, flow) == state["cases"][key]["attempts"][0]["live"], "graph_changed")
+                reading.append(dict(round=turn, counts=dict(by_type), **{k: round(v, 2) for k, v in totals.items()}))
+                await asyncio.sleep(0)
+
+
+async def close_checked(engine, owner, row):
+    from griptape_nodes.retained_mode.events.context_events import CloseWorkflowRequest
+    req = CloseWorkflowRequest(workflow_id=owner.workflow_id)
+    req.broadcast_result = False
+    result = await engine.ahandle_request(req)
+    if not result.succeeded():
+        text = str(result.result_details).lower()
+        row["close_error"] = [word for word in ("saving", "busy", "running", "workflow", "pending",
+            "modified", "unsaved", "dirty", "timeout", "locked", "invalid", "connected", "active",
+            "migration", "blocked", "missing", "execution", "not found", "already", "protected",
+            "cannot close", "in progress", "waiting", "permission", "error", "cancel", "hmb") if word in text]
+        row["close_type"] = type(result).__name__
+        check(False, "close_failed")
+
+
 async def exercise(engine, phase, out):
     import HMB_Seedance_Execution_Mode_Host_Regression as host
-    from griptape_nodes.retained_mode.events.context_events import CloseWorkflowRequest
     from griptape_nodes.retained_mode.events.flow_events import SerializeFlowToCommandsRequest
     from griptape_nodes.retained_mode.events.workflow_events import (
         RunWorkflowWithCurrentStateRequest, SaveWorkflowFileFromSerializedFlowRequest)
     from griptape_nodes.retained_mode.managers.workflow import running
     engine.event_manager.initialize_queue()
     with ExitStack() as guards:
+        if MODE == "tabs":
+            # -B suppresses writes but still consumes .pyc files. Give both
+            # checkouts a cold module cache for the library and lazy nodes.
+            sys.pycache_prefix = str(WORK / "empty-pyc")
+            state["cold_module_cache"] = True
         migration = register(engine, host, guards)
         state["sdk_start_ms"] = ms(started)
         if MODE == "assets":
@@ -460,6 +548,7 @@ async def exercise(engine, phase, out):
                 host.record(key)
             return
         previous = json.loads((WORK.parent / "open/status.json").read_bytes()) if phase == "reopen" else None
+        tabs = []
         for index, key in enumerate(SAMPLES):
             state["context"] = [phase, key, "setup"]
             case = state["cases"][key] = dict(attempts=[], cold_sdk=index == 0)
@@ -473,7 +562,7 @@ async def exercise(engine, phase, out):
             else:
                 data = original
             dest.write_bytes(data)
-            cycles = (4 if MODE in ("timing", "candidate") else 2) if phase == "open" else 1
+            cycles = (4 if MODE in ("timing", "candidate") else 2) if phase == "open" and MODE != "tabs" else 1
             for cycle in range(cycles):
                 if MODE in ("timing", "candidate", "persist") or PICKER_AB:
                     second = time.time() % 60
@@ -502,14 +591,18 @@ async def exercise(engine, phase, out):
                 owner = engine.open_workflows.get(result.workflow_id)
                 with engine.bind_workflow(owner):
                     flow = engine.context_manager.get_current_flow()
-                    await asyncio.sleep(.02)
-                    for _ in range(200):
-                        if not migration.flow_migration_pending(engine, flow.name):
-                            break
-                        await asyncio.sleep(0.025)
+                    with measure("restore", row, key):
+                        await asyncio.sleep(.02)
+                        # A save may include nested flows. The SDK protects global load,
+                        # save and close while any of them are still being restored.
+                        deadline = now() + 45
+                        while (migration.pending_flow_names(engine) or migration.flow_migration_inflight(engine)):
+                            check(now() < deadline, "migration_timeout")
+                            await asyncio.sleep(0.025)
                     row["ready_ms"] = ms(t)
                     row["wall_ready"] = time.time()
                     await asyncio.sleep(.12)
+                    row["flows_restoring"] = len(migration.pending_flow_names(engine))
                     row["migration_blocked"] = bool(migration.flow_migration_pending(engine, flow.name)
                                                     or migration.flow_migration_blocked(engine, flow.name))
                     migration_result = migration.last_migration_result(engine, flow.name) or {}
@@ -521,6 +614,9 @@ async def exercise(engine, phase, out):
                         row["migration"].update(imported_rows=len(transfer["keys"]),
                                                 detached_to_only=len(transfer["only_nodes"]))
                     row["live"] = live_structure(engine, flow)
+                    if MODE == "tabs":
+                        tabs.append((key, owner, flow))
+                        continue
                     if phase == "open" and cycle == cycles - 1:
                         state["context"] = [phase, key, "serialize"]
                         t = now()
@@ -563,7 +659,7 @@ async def exercise(engine, phase, out):
                         start + 11 <= row.get("wall_saved", row["wall_ready"]) and start + 15 >= row["wall_start"]
                         for start in range(int(row["wall_start"]) // 60 * 60, int(time.time()) + 1, 60))
                     await asyncio.sleep(.10)
-                    await host.asend(engine, CloseWorkflowRequest(workflow_id=owner.workflow_id))
+                    await close_checked(engine, owner, row)
                 await asyncio.sleep(.10)
                 check(engine.open_workflows.find(owner.workflow_id) is None and dest.read_bytes() == data, "close")
             baseline = previous["cases"][key]["attempts"][0]["live"] if previous else case["attempts"][0]["live"]
@@ -578,6 +674,14 @@ async def exercise(engine, phase, out):
                               and all(not counts[2] for k, counts in case.get("preservation", {}).items() if k in strict))
             print(key, phase, case["status"], flush=True)
             host.record(key)
+        if MODE == "tabs":
+            check(len(tabs) == len(SAMPLES), "tab_count")
+            await visit_tabs(engine, tabs)
+            for key, owner, _ in reversed(tabs):
+                state["context"] = [phase, key, "close"]
+                with engine.bind_workflow(owner):
+                    await close_checked(engine, owner, state["cases"][key]["attempts"][0])
+                check(engine.open_workflows.find(owner.workflow_id) is None, "close")
     state["context"] = [phase, "done"]
 
 

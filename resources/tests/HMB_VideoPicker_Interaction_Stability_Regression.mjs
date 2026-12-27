@@ -42,6 +42,44 @@ function stateWithOrder(order = ["video-a", "video-b"]) {
   };
 }
 
+// Count work instead of timing CI machines. A compact mount indexes the
+// catalog once for all rows. Repeated renders must still see current edits.
+const instrumented = source
+  .replace("function normalize(value) {", "function normalize(value) { counts.normalizations++;")
+  .replace("function hmbVideoPickerCatalogByUid(state) {", "function hmbVideoPickerCatalogByUid(state) { counts.indexes++;");
+const counted = await import(
+  `data:text/javascript;base64,${Buffer.from(
+    "export const counts = {normalizations: 0, indexes: 0};\n" + instrumented,
+  ).toString("base64")}`
+);
+const fiveShots = stateWithOrder();
+fiveShots.picker_shots = Array.from({length: 5}, (_, i) => ({
+  ...fiveShots.picker_shots[0],
+  workspace_uuid: shotUuid.slice(0, -1) + i,
+  number: i + 1,
+  name: "Shot " + (i + 1),
+  video_asset_uids: ["a-" + i, "b-" + i],
+  selected_video_uids: ["a-" + i],
+  preview_video_uid: "a-" + i,
+}));
+fiveShots.channel_uuid = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+fiveShots.shot_publisher_instance_uuid = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+fiveShots.shot_selections = fiveShots.picker_shots.map(row => ({
+  shot_uuid: row.workspace_uuid, number: row.number, name: row.name,
+}));
+for (const row of fiveShots.picker_shots) row.bound_shot_uuid = row.workspace_uuid;
+fiveShots.shot_uuid = fiveShots.active_picker_shot_uuid = fiveShots.picker_shots[0].workspace_uuid;
+fiveShots.videos = fiveShots.picker_shots.flatMap(row => row.video_asset_uids.map(video));
+const firstRender = counted.hmbRenderVideoPickerShotWorkspace(fiveShots);
+assert.equal((firstRender.tabs.match(/data-picker-shot-row=/g) || []).length, 5);
+assert.deepEqual(counted.counts, {normalizations: 1, indexes: 1});
+fiveShots.videos[0].label = "Changed on the same object";
+const updatedRender = counted.hmbRenderVideoPickerShotWorkspace(fiveShots);
+assert.match(updatedRender.tabs, /Changed on the same object/);
+assert.deepEqual(counted.counts, {normalizations: 2, indexes: 2});
+counted.hmbRenderVideoPickerShotWorkspace(fiveShots, undefined, false, "expanded");
+assert.deepEqual(counted.counts, {normalizations: 3, indexes: 2});
+
 // A decoded frame plus an interrupted or policy-blocked play() is not a broken
 // MP4. Only the native media error path may show the red load-failure overlay.
 assert.equal(

@@ -242,6 +242,10 @@ def _hmb_native_editor_sources(engine: Any, library_data: Any) -> tuple[Path, Pa
 # Active HTML and JavaScript pairs accepted from reviewed wheel adapters.
 # Older overlays are upgrade inputs validated by the patcher.
 _HMB_EDITOR_0130_OUTPUTS = {
+    ("d5a435317c52f2eac0dfc1f080dbff7d7aa2d0eddf333c8b388d50243b77a6bd",
+     "e8b066fa68b3103c891fc023def5c548c8dc208546b71446ca0a2ce159a9dcf0"),  # 0.136.0
+    ("ef3b6c2e44105724ee2888200350e86be54c4efa826b2d89be88edbfea01e17c",
+     "3a858931ae824247f3edd7aa337ff645bbb23429aacc46315bce159545e53fd2"),  # 0.135.0
     ("ba597f222815ffce377f59a5072b4bbf0e539ccc9ee4799ac2a5720d75145676",
      "ce0c0778a2bef8af6a68faa66401ca352b390d3b06a8c6a21f0ed893eb577960"),  # 0.136.0
     ("37714038c6fa86bfda0c05896c1cd4af86742d6aa6790d8faa83bb75668e592e",

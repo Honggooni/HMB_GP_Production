@@ -1788,10 +1788,11 @@ def _normalize_binding_video_slots(value: Any, fallback: Any, count: int, video_
     else:
         raw = []
     target_count = max(1, min(MAX_COLOR_PICKS, int(count or len(raw) or 1)))
-    fallback_slot = _normalize_marker_video(fallback, video_count)
     out = [_normalize_marker_video(item, video_count) for item in raw[:target_count]]
+    if not out:
+        out.append(_normalize_marker_video(fallback, video_count))
     while len(out) < target_count:
-        out.append(out[-1] if out else fallback_slot)
+        out.append(out[-1])
     return out[:MAX_COLOR_PICKS]
 
 
@@ -2442,6 +2443,8 @@ def _image_binding_entries(item: Dict[str, Any], video_count: int = MAX_VIDEOS) 
     return entries
 
 def _normalize_marker_video(value: Any, video_count: int = 1) -> int:
+    if type(value) is int and type(video_count) is int and 1 <= value <= MAX_VIDEOS and value <= video_count:
+        return value
     max_video = max(1, min(MAX_VIDEOS, int(video_count or 1)))
     try:
         parsed = int(round(float(value)))
@@ -2624,6 +2627,23 @@ def _normalize_ui(state: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+# Only reuse the fixed, ordered palette. Edited, reordered and legacy rows
+# must still follow their own duplicate and whitespace rules.
+_DEFAULT_REGISTRATION_COLORS = list(dict.fromkeys(
+    color.strip() for color in (*_hmb.ACTOR_COLOR_PICK_CHOICES, *_hmb.OBJECT_COLOR_PICK_CHOICES)
+    if color.strip()
+))
+
+
+def _prompt_asset_colors(colors: Any, *, unique: bool) -> list[str]:
+    if type(colors) is list and colors == _DEFAULT_REGISTRATION_COLORS:
+        return _DEFAULT_REGISTRATION_COLORS.copy()
+    if not isinstance(colors, (list, tuple)):
+        return []
+    cleaned = [text for color in colors if (text := _clean_string(color))]
+    return list(dict.fromkeys(cleaned)) if unique else cleaned
+
+
 def _normalize_asset_registration(value: Any) -> Dict[str, Any]:
     """Keep the registered source description distinct from Shot authoring."""
     if not isinstance(value, dict) or not _clean_string(value.get("image_name")):
@@ -2636,10 +2656,7 @@ def _normalize_asset_registration(value: Any) -> Dict[str, Any]:
         )
     }
     colors = value.get("color_pick_candidates")
-    registration["color_pick_candidates"] = (
-        list(dict.fromkeys(_clean_string(color) for color in colors if _clean_string(color)))
-        if isinstance(colors, (tuple, list)) else []
-    )
+    registration["color_pick_candidates"] = _prompt_asset_colors(colors, unique=True)
     for axis in ("width", "height"):
         dimension = value.get(axis)
         if type(dimension) is int and dimension > 0:
@@ -2688,11 +2705,7 @@ def _normalize_image_item(item: Dict[str, Any], slot: int) -> Dict[str, Any]:
     out["asset_scope_candidate"] = _clean_string(item.get("asset_scope_candidate"))
     raw_asset_colors = item.get("asset_color_pick_candidates")
     if isinstance(raw_asset_colors, (list, tuple)):
-        out["asset_color_pick_candidates"] = [
-            _clean_string(value)
-            for value in raw_asset_colors
-            if _clean_string(value)
-        ]
+        out["asset_color_pick_candidates"] = _prompt_asset_colors(raw_asset_colors, unique=False)
     out["asset_default_target"] = _clean_string(item.get("asset_default_target"))
     out["asset_managed"] = bool(item.get("asset_managed"))
     asset_source_kind = _clean_string(item.get("asset_source_kind")).casefold()
@@ -13233,6 +13246,7 @@ class HMBPromptLibrary(DataNode):
                     reader = getattr(node, "_hmb_prompt_view_epoch", None)
                     result.append(reader(channel, shot) if callable(reader) else None)
                 return tuple(result)
+            projection_base = None
             for selected in catalog:
                 key = _prompt_document_key(selected)
                 try:
@@ -13247,7 +13261,16 @@ class HMBPromptLibrary(DataNode):
                             and cached.get("_view_source_epochs") == display_epochs(reads, channel, shot)
                             and current_prompt_sources(reads, channel, shot)):
                         continue
-                    state = _select_prompt_shot_document(copy.deepcopy(current), selected)
+                    # All pages in this pass start from the same editor. Normalize
+                    # its projection once, then isolate every mutable page and
+                    # validate its own source bindings as before.
+                    if current.get("multi_shot_enabled") is True:
+                        if projection_base is None:
+                            projection_base = _normalize_state(copy.deepcopy(current))
+                        state = _project_normalized_prompt_shot(
+                            copy.deepcopy(projection_base), _normalize_shot_selection(selected))
+                    else:
+                        state = _select_prompt_shot_document(copy.deepcopy(current), selected)
                     view = self._new_shot_view()
                     # Prepared pages use the same registered source proofs as
                     # execution snapshots. The clone cannot consume the live

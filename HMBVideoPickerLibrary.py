@@ -8013,11 +8013,10 @@ def _normalize_video_items(
             )
         )
         item["frame_metadata"] = _video_frame_metadata(item, marker_slot)
-        frame_domain = _video_frame_domain(item["frame_metadata"])
-        item["timing_cues"] = _normalize_timing_cues(
-            raw.get("timing_cues"),
-            item["markers"],
-            frame_domain,
+        raw_cues = raw.get("timing_cues")
+        item["timing_cues"] = (
+            _normalize_timing_cues(raw_cues, item["markers"], _video_frame_domain(item["frame_metadata"]))
+            if isinstance(raw_cues, list) and raw_cues else []
         )
         raw_selection_order = _positive_int(raw.get("selection_order"))
         if has_catalog_selection:
@@ -8069,16 +8068,14 @@ def _normalize_video_items(
         item["video_slot"] = order
         item.pop("_legacy_catalog_row", None)
         item.pop("_legacy_selection_slot", None)
-        item["frame_metadata"] = _video_frame_metadata(
-            item,
-            order or _positive_int(item.get("legacy_video_slot")) or 1,
-        )
-        frame_domain = _video_frame_domain(item["frame_metadata"])
-        item["timing_cues"] = _normalize_timing_cues(
-            item.get("timing_cues"),
-            item.get("markers") if isinstance(item.get("markers"), list) else [],
-            frame_domain,
-        )
+        # Ordering only changes the slot in the freshly built frame metadata.
+        # Keep the second cue validation for legacy/colliding emitter IDs.
+        metadata_slot = order or _positive_int(item.get("legacy_video_slot")) or 1
+        item["frame_metadata"]["video_slot"] = f"@video{metadata_slot}"
+        if item["timing_cues"]:
+            item["timing_cues"] = _normalize_timing_cues(
+                item["timing_cues"], item["markers"], _video_frame_domain(item["frame_metadata"]),
+            )
     return records
 
 
@@ -10907,8 +10904,20 @@ def _configure_picker_widget_parameter(parameter: Any) -> None:
         _diagnostic_exception("Picker state UI option configuration failed", exc)
 
 
+def _picker_native_echo(node: Any) -> Optional[Dict[str, Any]]:
+    """Recognize only an exact native copy, never a stale or serialized revision."""
+    authoritative = getattr(node, "_hmb_authoritative_state", None)
+    values = getattr(node, "parameter_values", None)
+    if (isinstance(authoritative, dict) and isinstance(values, dict)
+            and values.get(WIDGET_STATE_PARAMETER) == authoritative):
+        return authoritative
+    return None
+
+
 def _migrate_picker_widget_value(node: Any, parameter: Any) -> None:
     """Normalize legacy JSON-string state to Griptape's native dict contract."""
+    if _picker_native_echo(node) is not None:
+        return
     try:
         raw_value = node.get_parameter_value(WIDGET_STATE_PARAMETER)
     except Exception:
@@ -11446,9 +11455,9 @@ def _safe_remove_private_tree(path: Path) -> None:
         shutil.rmtree(safe_path)
 
 
-def _external_media_url(path: Path) -> str:
+def _external_media_url(path: Path, *, already_resolved: bool = False) -> str:
     """Return the Griptape static-server URL used by browser video elements."""
-    resolved = _resolve_picker_read_path(path)
+    resolved = path if already_resolved else _resolve_picker_read_path(path)
     try:
         from griptape_nodes.retained_mode.griptape_nodes import GriptapeNodes  # type: ignore
 
@@ -11897,7 +11906,9 @@ def _refresh_saved_video_media_urls(
     def restored_media_url(path: Path) -> str:
         key = str(path)
         if key not in url_cache:
-            url_cache[key] = _external_media_url(path)
+            # The readability probe resolved this exact path for this restore.
+            # Still read the current server origin and file version every time.
+            url_cache[key] = _external_media_url(path, already_resolved=True)
         return url_cache[key]
 
     def restore_original_preview(preview: Dict[str, Any]) -> Optional[bool]:
@@ -15498,13 +15509,11 @@ class HMBVideoPickerLibrary(DataNode):
 
     def _picker_state(self) -> Dict[str, Any]:
         """Return the newest committed state without reviving stale widget caches."""
-        authoritative = getattr(self, "_hmb_authoritative_state", None)
         # Avoid resolving every nested media field via the host on an exact
         # echo. Hydration and differing revisions still use the native getter.
-        values = getattr(self, "parameter_values", None)
-        if (isinstance(authoritative, dict) and isinstance(values, dict)
-                and values.get(WIDGET_STATE_PARAMETER) == authoritative):
-            return _parse_state(authoritative)
+        echo = _picker_native_echo(self)
+        if echo is not None:
+            return _parse_state(echo)
         raw = _picker_state_object(_raw_parameter_value(self, WIDGET_STATE_PARAMETER))
         # A native getter may have received a newer revision during resolution.
         authoritative = getattr(self, "_hmb_authoritative_state", None)
@@ -22632,11 +22641,11 @@ class HMBVideoPickerLibrary(DataNode):
         """Restore only the saved state; never auto-reset it during reconnect."""
         try:
             if adopt_serialized:
-                serialized_state = _raw_parameter_value(
-                    self,
-                    WIDGET_STATE_PARAMETER,
+                # Decode once for both geometry and media. The media refresh
+                # normalizes the state before reading any video references.
+                serialized_state = _picker_state_object(
+                    _raw_parameter_value(self, WIDGET_STATE_PARAMETER)
                 )
-                raw_state = _parse_state(serialized_state)
                 clear_process_thumbnail_urls = not bool(
                     getattr(
                         self,
@@ -22645,7 +22654,7 @@ class HMBVideoPickerLibrary(DataNode):
                     )
                 )
                 raw_state, media_urls_refreshed = _refresh_saved_video_media_urls(
-                    raw_state,
+                    serialized_state,
                     clear_process_thumbnail_urls=clear_process_thumbnail_urls,
                 )
                 expanded_node_size = _reconciled_picker_expanded_state_size(
@@ -22738,9 +22747,13 @@ class HMBVideoPickerLibrary(DataNode):
                 if needs_publication:
                     self._write_state(raw_state)
             self._ensure_parameters()
-            state = self._apply_selected_view_fields(self._picker_state())
+            # Adopt any newer host revision before scheduling thumbnail work.
+            # A queued publication reads fresh state and needs no projection here.
+            state = None if adopt_serialized and _picker_native_echo(self) is not None else self._picker_state()
             if not adopt_serialized or not self._queue_restored_output_sync():
-                self._sync_outputs_from_state(state)
+                if state is None:
+                    state = self._picker_state()
+                self._sync_outputs_from_state(self._apply_selected_view_fields(state))
             if adopt_serialized:
                 # Never decode up to 50 restored videos on the retained-mode
                 # hydration path. The daemon performs a single batched state

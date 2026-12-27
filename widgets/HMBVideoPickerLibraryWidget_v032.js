@@ -10643,8 +10643,8 @@ function hmbVideoPickerCompactVideoHtml(state, row, video, tr, locked = false, s
     </article>`;
 }
 
-function hmbVideoPickerCompactVideosHtml(state, row, tr, locked = false) {
-  const videos = hmbVideoPickerWorkspaceVideos(state, row);
+function hmbVideoPickerCompactVideosHtml(state, row, tr, locked = false, catalogByUid = undefined) {
+  const videos = hmbVideoPickerWorkspaceVideos(state, row, catalogByUid);
   const loading = hmbPickerPendingImports(state, row.workspace_uuid)
     .map((job) => hmbPickerImportCardHtml(job, state.language, true)).join("");
   if (!videos.length && !loading) return `<span class="compact-shot-empty">${escapeHtml(tr.emptyVideoHistory || "No videos")}</span>`;
@@ -11344,7 +11344,7 @@ function hmbPatchPickerVerifiedBadges(container, previous, next) {
     row.querySelector("[data-picker-shot-activate]")?.setAttribute("aria-label", label);
   }
 }
-function hmbVideoPickerCompactShotPanelHtml(state, row, tr, locked = false) {
+function hmbVideoPickerCompactShotPanelHtml(state, row, tr, locked = false, catalogByUid = undefined) {
   const reading = hmbPickerShotReadBusy(state);
   locked = locked || reading || pickerShotStatus(state, row);
   const palette = hmbPickerShotPalette(row.number);
@@ -11356,7 +11356,7 @@ function hmbVideoPickerCompactShotPanelHtml(state, row, tr, locked = false) {
   const selectedCount = Math.min(row.selected_video_uids.length, HMB_PICKER_MAX_REPRESENTATIVE_VIDEOS);
   return `<article class="compact-shot-row ${active ? "active" : ""} ${hasCards ? "" : "empty"}" data-picker-shot-bound="${!!state.channel_uuid}" data-render-locked="${!!pickerShotStatus(state, row)}" data-picker-shot-row="${escapeHtml(row.workspace_uuid)}" data-shot-number="${row.number}" data-picker-shot-layout="compact" aria-current="${active ? "true" : "false"}" style="--local-shot-accent:${palette.accent};--local-shot-deep:${palette.deep};--shot-accent:${palette.accent};--shot-rgb:${palette.rgb.join(",")}">
       <header class="compact-shot-head"><button type="button" class="picker-shot-number" data-picker-shot-activate="${escapeHtml(row.workspace_uuid)}" ${pickerShotNumberAttributes(state, row)} aria-pressed="${active ? "true" : "false"}" ${reading ? "disabled" : ""}>${String(row.number).padStart(2, "0")}</button><b class="picker-shot-name-label" data-picker-shot-name>${escapeHtml(row.name)}</b><span data-picker-shot-badges>${pickerShotBadge(state, row)}</span><span class="compact-shot-status">VIDEOS ${assetCount}/10 · USE ${selectedCount}</span><em class="picker-shot-video-count">${assetCount}/${HMB_PICKER_MAX_ASSETS_PER_SHOT}</em><button type="button" class="picker-shot-rename compact-shot-rename" data-picker-shot-rename="${escapeHtml(row.workspace_uuid)}" aria-label="${escapeHtml(`Rename ${row.name}`)}" ${locked ? "disabled" : ""}>✎</button><button type="button" class="compact-shot-load import-video-button" data-picker-shot-load="${escapeHtml(row.workspace_uuid)}" ${locked || reservedCount >= HMB_PICKER_MAX_ASSETS_PER_SHOT ? "disabled" : ""}>${escapeHtml(tr.load || tr.importVideoAsset || "LOAD")}</button></header>
-      <div class="compact-shot-assets nowheel ${hasCards ? "" : "empty"}" data-compact-shot-assets="${escapeHtml(row.workspace_uuid)}">${hmbVideoPickerCompactVideosHtml(state, row, tr, locked)}</div>
+      <div class="compact-shot-assets nowheel ${hasCards ? "" : "empty"}" data-compact-shot-assets="${escapeHtml(row.workspace_uuid)}">${hmbVideoPickerCompactVideosHtml(state, row, tr, locked, catalogByUid)}</div>
     </article>`;
 }
 
@@ -11374,11 +11374,11 @@ function hmbPickerVacantTabHtml(number, language) {
   return `<button type="button" class="picker-shot-tab" data-picker-vacant="${number}" lang="${language === "en" ? "en" : "ko"}" disabled title="${label}" aria-label="${label}"><span class="picker-shot-number">${value}</span></button>`;
 }
 
-function hmbVideoPickerShotTabsHtml(stateValue, tr, locked = false, mode = "compact") {
-  const state = normalize(stateValue);
+function hmbVideoPickerShotTabsHtml(state, tr, locked = false, mode = "compact") {
+  const catalogByUid = mode === "expanded" ? null : hmbVideoPickerCatalogByUid(state);
   const tabs = state.picker_shots.map((row) => mode === "expanded"
     ? hmbVideoPickerExpandedShotButtonHtml(state, row, tr, locked)
-    : hmbVideoPickerCompactShotPanelHtml(state, row, tr, locked));
+    : hmbVideoPickerCompactShotPanelHtml(state, row, tr, locked, catalogByUid));
   if (mode === "expanded") {
     while (tabs.length < HMB_SHOT_ROUTING_MAX_SHOTS) tabs.push(hmbPickerVacantTabHtml(tabs.length + 1, state.language));
   }
@@ -11393,8 +11393,8 @@ function hmbVideoPickerShotActionMarkup(stateValue, tr, locked = false, mode = "
   return "";
 }
 
-export function hmbRenderVideoPickerShotWorkspace(stateValue, tr = TEXT.ko, locked = false, mode = "compact") {
-  const state = normalize(stateValue);
+export function hmbRenderVideoPickerShotWorkspace(stateValue, tr = TEXT.ko, locked = false, mode = "compact", normalized = null) {
+  const state = normalized === HMB_PICKER_NORMALIZED_PREVIEW ? stateValue : normalize(stateValue);
   const layout = mode === "expanded" ? "expanded" : "compact";
   return {
     tabs: `<div class="picker-shot-tabs${layout === "compact" ? " library-compact-summary video-picker-compact-summary" : ""}" data-picker-shot-tabs data-picker-shot-layout="${layout}">${hmbVideoPickerShotTabsHtml(state, tr, locked, layout)}</div>`,
@@ -11436,7 +11436,7 @@ export function hmbPatchVideoPickerShotWorkspace(
         const template = ownerDocument.createElement("template");
         template.innerHTML = mode === "expanded"
           ? hmbVideoPickerExpandedShotButtonHtml(state, shot, tr, locked)
-          : hmbVideoPickerCompactShotPanelHtml(state, shot, tr, locked);
+          : hmbVideoPickerCompactShotPanelHtml(state, shot, tr, locked, catalogByUid);
         row = template.content?.firstElementChild || template.firstElementChild || null;
         if (!row) return;
         tabs.appendChild?.(row);
@@ -14271,17 +14271,21 @@ function hmbNativeUiImplementation(container, props) {
   };
   const activityLogMarkup = hmbActivityLogHtml(activityRows, tr);
   const videoAssetMarkup = videoAssetCardsHtml(state, tr, initialLocked);
+  // Both layouts are read-only projections of the same mount snapshot.
+  const shotWorkspaceState = normalize(container.__hmbAuthoritativePickerState);
   const expandedPickerShotWorkspaceMarkup = hmbRenderVideoPickerShotWorkspace(
-    state,
+    shotWorkspaceState,
     tr,
     initialLocked,
     "expanded",
+    HMB_PICKER_NORMALIZED_PREVIEW,
   );
   const compactPickerShotWorkspaceMarkup = hmbRenderVideoPickerShotWorkspace(
-    state,
+    shotWorkspaceState,
     tr,
     initialLocked,
     "compact",
+    HMB_PICKER_NORMALIZED_PREVIEW,
   );
   const fixedTopActiveShot = hmbActivePickerWorkspace(state);
   const fixedTopSelectedCount = Math.min(

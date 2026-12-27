@@ -108,7 +108,18 @@ function hmb130HeaderArtwork(nodeName, library) {
       const artwork = window.__hmbRodongMartHeaderArt;
       if (!artwork) return;
       card ??= artwork.next();
-      return artwork.mount(header, card, true);
+      // React can replace the stock header with a widget header in the same
+      // commit. Keep its card choice, but skip the synchronous style read for
+      // a retired placeholder. The integrated header still mounts immediately.
+      if (!header.isConnected || !header.hasAttribute("data-node-header")) return artwork.mount(header, card, true);
+      let retired = false, dispose;
+      queueMicrotask(() => {
+        if (!retired && header.isConnected) dispose = artwork.mount(header, card, true);
+      });
+      return () => {
+        retired = true;
+        dispose?.();
+      };
     };
   }, [nodeName, library]);
 }

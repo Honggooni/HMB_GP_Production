@@ -9,7 +9,7 @@ The default target is the Local installation and the SDK selected by Start-HMB.
 Use --source for the repository candidate, or --current-desktop for the stock
 SDK verified against the cached official Stable package during an upgrade.
 
-Use layout for data-only checks, functional for SDK save/reopen, timing and
+Use tabs for repeated graph reads with multiple saves open, layout for data-only checks, functional for SDK save/reopen, timing and
 persist for warm load and save costs, assets and candidate for the palette
 experiment, and picker_ab for paired command and full-file byte equivalence.
 Optional HMB_AUDIT_PROJECT_SHARE denotes the verified network root mapped to
@@ -37,7 +37,7 @@ LIBRARIES = {"Griptape Nodes Library", "HMB_GP_Production"}
 STANDARD = {"LoadImage", "LoadVideo", "SeedreamImageGeneration"}
 NODES = STANDARD | {"HMBImageAssetLibrary", "HMBVideoPickerLibrary", "HMBPromptLibrary",
                      "HMBAgentLibrary", "HMBSeedanceGeneration", "HMBImageGeneration",
-                     "HMBSoundLibrary", "HMBColorLUTLibrary"}
+                     "HMBSoundLibrary", "HMBColorLUTLibrary", "HMBAnalysisAgent"}
 REQUESTS = {"CreateNodeRequest", "CreateFlowRequest", "CreateConnectionRequest",
             "RegisterLibraryFromFileRequest", "SetParameterValueRequest", "SetLockNodeStateRequest",
             "AlterParameterDetailsRequest", "AlterParameterGroupDetailsRequest", "AddParameterToNodeRequest"}
@@ -286,7 +286,7 @@ def sdk_check(folder, samples, mode, *, source=False, current=False):
     report = dict(**identity, isolation="declarative-sdk-replay",
                   direct_save_execution=False, current_session=False, phases=[])
     report[target] = before
-    phases = ("open",) if mode == "assets" else ("open", "reopen")
+    phases = ("open",) if mode in ("assets", "tabs") else ("open", "reopen")
     for phase in phases:
         dest = folder / phase
         dest.mkdir()
@@ -332,7 +332,7 @@ def sdk_check(folder, samples, mode, *, source=False, current=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=["layout", "pilot", "functional", "profile", "timing", "assets", "candidate", "persist", "picker", "picker_ab"])
+    parser.add_argument("mode", choices=["layout", "pilot", "functional", "profile", "timing", "tabs", "assets", "candidate", "persist", "picker", "picker_ab"])
     parser.add_argument("--source", action="store_true", help="Exercise the checkout instead of the installed Local library")
     parser.add_argument("--current-desktop", action="store_true", help="Use the official current SDK instead of the private launcher host")
     args = parser.parse_args()

@@ -32,7 +32,7 @@ def send(node, operation, settings=None, wait=True):
 
 
 with patch.object(picker, "_request_parameter_value", return_value=False), \
-     patch.object(picker, "_external_media_url", side_effect=lambda path: Path(path).as_uri()), \
+     patch.object(picker, "_external_media_url", side_effect=lambda path, *, already_resolved=False: Path(path).as_uri()), \
      patch.object(picker, "_video_asset_thumbnail_url", return_value=("", "")), \
      tempfile.TemporaryDirectory(prefix="hmb-concat-result-shot-") as temporary:
     # Match the canonical paths returned by the media service on Windows CI.

@@ -39,6 +39,17 @@ for base in (previous, mapped):
     assert module._relocate_image_project_path(base + "/Ai_Ct_image") == new
 for path in (old + "_archive/Hero.png", "//artist-server/custom-projects", "//artist-server/v/projects/Ai_Ct_image/Other_Show", previous + "_archive/Other", r"D:\MyProject", "https://example.com/hero.png"):
     assert module._relocate_image_project_path(path) == path
+# Repeated tab hydration shares only immutable, short P: path conversions.
+module._mapped_image_path.cache_clear()
+canonical = show + "/CH/hero.png"
+for _ in range(3):
+    assert module._relocate_image_project_path(canonical) == canonical
+    for bypass in ("", canonical + "?url=123", canonical + "#123", canonical + "a" * 560,
+                   "blob:test", "data:image/png;base64,test", "https://example.com/test"):
+        assert module._relocate_image_project_path(bypass) == bypass
+assert module._mapped_image_path.cache_info().hits == 2
+assert module._mapped_image_path.cache_info().currsize == 1
+assert module._relocate_image_project_path(canonical + "/../x") == canonical + "/../x"
 assert module._project_root_text(Path(old + "/superwings12")) == show
 assert module._project_root_text(json.dumps({"path": old})) == new
 assert module._project_root_text("file://fin-rcomp1/Composite_Team/projects_AI/superwings12") == show

@@ -109,7 +109,7 @@ with tempfile.TemporaryDirectory(prefix="hmb-picker-save-") as temporary:
     original_url = picker._external_media_url
     original_request = picker._request_parameter_value
     picker._external_media_url = (
-        lambda path: f"http://127.0.0.1:7777/external/{Path(path).name}"
+        lambda path, *, already_resolved=False: f"http://127.0.0.1:7777/external/{Path(path).name}"
     )
     picker._request_parameter_value = lambda *_args, **_kwargs: True
     try:
@@ -133,6 +133,63 @@ with tempfile.TemporaryDirectory(prefix="hmb-picker-save-") as temporary:
     ]
     assert restored_state["saved_video_restore_count"] == 1
 
+    # A queued reconcile reads the latest state on the following tick. A
+    # discarded synchronous projection must not walk the full catalog first.
+    with (
+        patch.object(restored, "_queue_restored_output_sync", return_value=True) as queue,
+        patch.object(restored, "_apply_selected_view_fields", wraps=restored._apply_selected_view_fields) as project,
+        patch.object(restored, "_sync_outputs_from_state") as publish,
+        patch.object(restored, "_schedule_missing_video_thumbnail_recovery") as thumbnails,
+        patch.object(picker, "_external_media_url", return_value=restored_video["video_url"]),
+        patch.object(picker, "_request_parameter_value", return_value=True),
+    ):
+        restored._restore_dynamic_state(adopt_serialized=True)
+        queue.assert_called_once()
+        project.assert_not_called()
+        publish.assert_not_called()
+        thumbnails.assert_called_once()
+        queue.return_value = False
+        restored._restore_dynamic_state(adopt_serialized=True)
+        project.assert_called_once()
+        publish.assert_called_once()
+        assert video_by_uid(publish.call_args.args[0], "saved-video-uid")["video_url"] == restored_video["video_url"]
+
+    # Only an exact native echo may skip host resolution. A legacy JSON
+    # string still passes through the host and is converted to a native dict.
+    with (
+        patch.object(restored, "get_parameter_value") as getter,
+        patch.object(restored, "set_parameter_value") as setter,
+        patch.object(restored, "parameter_values", {picker.WIDGET_STATE_PARAMETER: copy.deepcopy(restored._hmb_authoritative_state)}),
+    ):
+        picker._migrate_picker_widget_value(restored, parameter)
+        getter.assert_not_called()
+        setter.assert_not_called()
+        getter.return_value = json.dumps(serialized)
+        restored.parameter_values[picker.WIDGET_STATE_PARAMETER] = getter.return_value
+        picker._migrate_picker_widget_value(restored, parameter)
+        getter.assert_called_once_with(picker.WIDGET_STATE_PARAMETER)
+        setter.assert_called_once_with(picker.WIDGET_STATE_PARAMETER, picker._parse_state(serialized))
+
+    # A revision arriving during wiring must still be adopted before the
+    # asynchronous thumbnail worker reads the authoritative catalog.
+    def newer_revision():
+        value = copy.deepcopy(restored._hmb_authoritative_state)
+        value["state_revision"] += 1
+        value["videos"][0]["label"] = "newer during restore"
+        restored.parameter_values[picker.WIDGET_STATE_PARAMETER] = value
+
+    with (
+        patch.object(restored, "_ensure_parameters", side_effect=newer_revision),
+        patch.object(restored, "_queue_restored_output_sync", return_value=True),
+        patch.object(restored, "_schedule_missing_video_thumbnail_recovery") as thumbnails,
+        patch.object(restored, "get_parameter_value", side_effect=lambda k: restored.parameter_values.get(k)),
+        patch.object(picker, "_external_media_url", return_value=restored_video["video_url"]),
+        patch.object(picker, "_request_parameter_value", return_value=True),
+    ):
+        restored._restore_dynamic_state(adopt_serialized=True)
+        thumbnails.assert_called_once()
+        assert restored._hmb_authoritative_state["videos"][0]["label"] == "newer during restore"
+
     # Reproduce Griptape's real saved-workflow sequence. SaveWorkflow supplies
     # the value through initial_setup, then may call all three hydration hooks.
     # Every hook must adopt the serialized catalog idempotently; none may
@@ -143,7 +200,7 @@ with tempfile.TemporaryDirectory(prefix="hmb-picker-save-") as temporary:
     original_url = picker._external_media_url
     original_request = picker._request_parameter_value
     picker._external_media_url = (
-        lambda path: f"http://127.0.0.1:7788/external/{Path(path).name}"
+        lambda path, *, already_resolved=False: f"http://127.0.0.1:7788/external/{Path(path).name}"
     )
     picker._request_parameter_value = lambda *_args, **_kwargs: True
     try:

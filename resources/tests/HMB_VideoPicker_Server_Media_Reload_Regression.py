@@ -64,7 +64,7 @@ baseline_modules = {name: sys.modules.get(name) for name in module_names}
 original_external_media_url = picker._external_media_url
 
 
-def external_media_url_with_fake_server(path) -> str:
+def external_media_url_with_fake_server(path, *, already_resolved=False) -> str:
     """Inject only the static manager for the duration of one URL build."""
 
     saved_modules = {name: sys.modules.get(name) for name in module_names}
@@ -82,7 +82,7 @@ def external_media_url_with_fake_server(path) -> str:
         # Exercise the Windows-only UNC branch even in portable CI. The path
         # double prevents pathlib from touching a network or local filesystem.
         picker.os.name = "nt"
-        return original_external_media_url(path)
+        return original_external_media_url(path, already_resolved=already_resolved)
     finally:
         picker.os.name = previous_os_name
         for name, saved in saved_modules.items():
@@ -324,7 +324,7 @@ def resolve_project_original(value, **_kwargs):
 
 with (
     patch.object(picker, "_resolve_readable_video_reference", side_effect=resolve_project_original),
-    patch.object(picker, "_external_media_url", side_effect=lambda path: f"http://localhost:9777/external/{path.as_posix()}"),
+    patch.object(picker, "_external_media_url", side_effect=lambda path, *, already_resolved=False: f"http://localhost:9777/external/{path.as_posix()}"),
 ):
     # The output accepted during hydration must be the same source as the player.
     payload, ready_media = picker._build_synchronized_video_outputs(before, enforce_media_availability=True)

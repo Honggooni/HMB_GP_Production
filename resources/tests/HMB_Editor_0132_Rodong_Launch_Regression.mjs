@@ -26,6 +26,43 @@ if(['0135','0136'].includes(profile.editor)){
   // Exercise the patched history accessors with isolated storage. The iframe
   // below still runs the full unmodified candidate.
   const source=fs.readFileSync(overlayPath,'utf8');
+  // Only the initial empty list may hide retired HMB nodes. A later
+  // deletion or preview must not disable rendering in this same canvas.
+  const opening=source.indexOf('const HmbOpeningEmpty =');
+  const guard=source.indexOf('function useHmbRetiredNode(',opening);
+  const stop=source.indexOf('\n}',guard)+2;
+  assert.ok(opening>=0 && guard>opening && stop>guard);
+  assert.ok(source.includes(inline?'hmbRenderCanvas(qne,{ref:Kt,':'hmbRenderCanvas(gse,{ref:er,'));
+  assert.ok(source.includes('dynamic]:e=>useHmbRetiredNode(e.data)?null:'));
+  let state, loading=false;
+  const react={createContext:value=>({value,Provider:{}}),useState:init=>[state===undefined?(state=init()):state],useContext:()=>loading};
+  const element=(type,props,key)=>({type,props,key});
+  const {render,retired}=runInNewContext(source.slice(opening,stop)+';({render:hmbRenderCanvas,retired:useHmbRetiredNode})',{
+    [inline?'hmbReact136':'Y']:react,[inline?'hmbJsx136':'Z']:{jsx:element,jsxs:element},
+    hmb130Library:data=>data.library,
+  });
+  const hmb={library:'HMB_GP_Production'};
+  const canvas=(nodes,expected)=>{
+    const Flow={}, props={nodes,ref:{},children:[]};
+    const wrapped=render(Flow,props,'test');
+    const {value,children}=wrapped.type(wrapped.props).props;
+    assert.equal(children.type,Flow);
+    assert.equal(children.props,props);
+    assert.equal(children.key,'test');
+    loading=value;
+    assert.equal(retired(hmb),expected);
+    assert.equal(retired({library:'other'}),false);
+  };
+  const empty=[];
+  assert.equal(retired(hmb),false);
+  canvas(empty,true);
+  canvas(empty,true);
+  canvas([hmb],false);
+  canvas([],false);
+  canvas([hmb],false);
+  state=undefined;
+  canvas([hmb],false);
+  canvas([],false);
   const start=source.indexOf('function hmbTemporaryQaDirectory(');
   const end=source.indexOf(inline?'function fSn({workspaceOnly:':'function rin({workspaceOnly:',start);
   assert.ok(start>=0 && end>start,'Missing file dialog history adapter');

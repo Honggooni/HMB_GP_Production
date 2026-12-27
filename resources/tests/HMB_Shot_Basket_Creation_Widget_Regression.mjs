@@ -110,6 +110,49 @@ try {
       header.remove();
     }
   });
+  // Exercise the native header lifecycle with the real artwork implementation.
+  const adapter = fs.readFileSync(new URL('../editor/hmb-rodong-editor-0130.js',import.meta.url),'utf8');
+  const start = adapter.indexOf('function hmb130HeaderArtwork(');
+  const end = adapter.indexOf('function hmb130ConnectionRequest(', start);
+  assert.ok(start >= 0 && end > start);
+  await page.addScriptTag({content:`window.testHeaderHook = (Y => {
+    ${adapter.slice(start,end)}
+    return hmb130HeaderArtwork;
+  })({useMemo:make => make()});`});
+  await page.evaluate(async () => {
+    const node = document.createElement('div');
+    node.dataset.nodeHeader = 'colorful';
+    document.body.append(node);
+    const mount = window.testHeaderHook('Fixture', 'HMB_GP_Production');
+    const retire = mount(node);
+    if (node.childElementCount) throw Error('Transient node decoration forced a synchronous mount');
+    retire();
+    await Promise.resolve();
+    if (node.childElementCount) throw Error('Retired placeholder created a late decoration');
+
+    const dispose = mount(node);
+    await Promise.resolve();
+    const decoration = node.firstElementChild;
+    const id = decoration?.dataset.hmbMartHeaderArtwork;
+    if (!id || getComputedStyle(node).position !== 'relative' || getComputedStyle(node).isolation !== 'isolate')
+      throw Error('Persistent node header was not decorated before paint');
+    node.replaceChildren(document.createElement('button'));
+    await Promise.resolve();
+    if (decoration !== node.lastElementChild || node.childElementCount !== 2)
+      throw Error('In-place header refresh lost its controls or artwork');
+    dispose();
+    if (decoration.isConnected || getComputedStyle(node).position !== 'static')
+      throw Error('Node decoration survived cleanup');
+
+    const surface = document.createElement('header');
+    surface.style.position = 'sticky';
+    node.replaceWith(surface);
+    const remove = mount(surface);
+    if (surface.firstElementChild?.dataset.hmbMartHeaderArtwork !== id || getComputedStyle(surface).position !== 'sticky')
+      throw Error('Integrated header mount changed timing, position or artwork');
+    remove();
+    surface.remove();
+  });
   await page.evaluate(async () => {
     const host = document.querySelector('#basket');
     const context = {ready:true,empty:true,flowName:'main',workflowName:'Launcher test'};

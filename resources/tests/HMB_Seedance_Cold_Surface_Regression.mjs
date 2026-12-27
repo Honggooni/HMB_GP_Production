@@ -21,7 +21,7 @@ try{
   window.route={schema:'hmb-seedance-remote-prompt-route',version:1,connected:true,source_node_name:'HMB Agent',target_node_name:'HMB Seedance Generation',source_parameter:'output',target_parameter:'prompt'};
   window.catalog={schema:'hmb-shot-routing-catalog',version:1,publisher_instance_uuid:ids[0],channel_uuid:ids[1],generation:1,metadata_sha256:'a'.repeat(64),shots:[1,2,3,4,5].map(n=>({shot_uuid:ids[n+1],number:n,name:'Shot '+n,revision:1}))};
   window.state=(n=1)=>({schema:'hmb-seedance-shot-ui',schema_version:2,shot_catalog:clone(catalog),shot:{channel_uuid:n?ids[1]:'',shot_uuid:n?ids[n+1]:'',number:n||1,name:n?'Shot '+n:'Only'},execution_mode:n?'shot':'only',requested_mode:n?'shot':'only',execution_mode_revision:1,execution_mode_state_revision:1,execution_mode_instance:'a'.repeat(32),remote_prompt_route:n?route:{connected:false}});
-  window.make=(depth=2,edges=true,value=state())=>{
+  window.make=(depth=2,edges=true,value=state(),disabled=false)=>{
    const viewport=document.createElement('div');viewport.className='react-flow__viewport';
    const nodes=document.createElement('div');nodes.className='react-flow__nodes';viewport.append(nodes);
    const node=document.createElement('div');node.className='react-flow__node';nodes.append(node);
@@ -32,7 +32,7 @@ try{
     const edge=document.createElement('div');edge.className='react-flow__edge';edge.setAttribute('data-id',prefix+'HMB Agent-output-HMB Seedance Generation-prompt-1');edge.setAttribute('aria-label','Edge from HMB Agent to HMB Seedance Generation');layer.append(edge);
     const other=edge.cloneNode();other.setAttribute('data-id','HMB Agent-agent-HMB Seedance Generation-prompt-1');layer.append(other);f.layer=layer;f.edge=edge;f.other=other;};
    if(edges)f.addEdges();
-   f.props=value=>({value,onChange(next){f.writes.push(clone(next));}});
+   f.props=value=>({value,...(disabled?{disabled}:{}),onChange(next){f.writes.push(clone(next));}});
    f.controller=w.default(header,f.props(value));f.update=value=>f.controller.update(f.props(value));
    f.cleanup=()=>{f.controller.cleanup();viewport.remove();};return f;
   };
@@ -61,6 +61,41 @@ try{
    const before=select.selectedOptions[0].textContent;f.update({...state(0),execution_mode_state_revision:2});
    const r={before,after:select.selectedOptions[0].textContent,options:select.options.length,sameSelector:select===f.header.querySelector('.hmb-seedance-shot__select'),writes:f.writes.length};f.cleanup();return r;});
   assert.equal(r.before,'Only');assert.equal(r.after,'Only');assert.equal(r.options,6);assert.equal(r.sameSelector,true);assert.equal(r.writes,0);return r;
+ });
+ await check('one_snapshot_per_paint_and_live_disabled_actions',async()=>{
+  const r=await page.evaluate(()=>{
+   const value=state(3);
+   value.shot_manager={revision:1,rows:catalog.shots.map(row=>({...row,display_page:{model_id:'Seedance 2.6',duration:10}}))};
+   const raw=JSON.stringify(value), parse=JSON.parse;
+   let reads=0, f;
+   JSON.parse=function(text,...args){if(text===raw)reads++;return parse(text,...args);};
+   try{
+    f=make(2,false,raw,true);
+    const coldReads=reads, runs=[...f.header.querySelectorAll('[data-generator-run]')];
+    const disabled=runs.every(button=>button.disabled);
+    const controls=['data-hmb-seedance-preview-action','data-hmb-seedance-finalize-draft','data-gallery-jump','data-generator-run']
+     .map(name=>{const button=document.createElement('button');button.setAttribute(name,'');return button;});
+    const allowed=()=>controls.map(button=>f.header.__hmbNativeUiContract.allowed(button));
+    const before=allowed();
+    f.update(value);
+    value.generation={schema:'hmb-seedance-generation-preview',version:1,phase:'failed',action:'refresh_existing'};
+    value.draft={cancel_available:true};
+    value.shot_manager.revision=2;
+    value.shot_manager.rows[1].running=true;
+    let catalogReads=0;
+    Object.defineProperty(value,'shot_catalog',{get(){catalogReads++;return catalog;}});
+    f.update(value);
+    const updatedReads=catalogReads, after=allowed();
+    f.update(raw);
+    const active=f.header.querySelectorAll('[data-generator-status]')[1].textContent;
+    return {coldReads,updatedReads,runCount:runs.length,disabled,before,after,active,writes:f.writes.length};
+   }finally{JSON.parse=parse;f?.cleanup();}
+  });
+  assert.ok(r.coldReads>0&&r.coldReads<=3,JSON.stringify(r));
+  assert.ok(r.updatedReads>0&&r.updatedReads<=3,JSON.stringify(r));
+  assert.equal(r.runCount,5);assert.equal(r.disabled,true);
+  assert.deepEqual(r.before,[false,false,true,false]);assert.deepEqual(r.after,[true,true,true,false]);
+  assert.equal(r.active,'생성 중');assert.equal(r.writes,0);return r;
  });
  await check('single_choice_ack_and_repeated_shot_switch',async()=>{
   const r=await page.evaluate(()=>{const f=make(2,false,state(0)),select=f.header.querySelector('.hmb-seedance-shot__select');let rev=1,all=true;

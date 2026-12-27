@@ -576,7 +576,10 @@ function generatorDisplayPage(row, shot) {
 }
 
 export function hmbSeedanceShotState(props) {
-  const source = hmbSeedanceShotSource(props);
+  return hmbSeedanceStateFromSource(hmbSeedanceShotSource(props));
+}
+
+function hmbSeedanceStateFromSource(source) {
   const catalog = hmbSeedanceShotCatalog(source.shot_catalog);
   const requested = source.shot && typeof source.shot === "object" ? source.shot : {};
   const requestedChannel = uuid(requested.channel_uuid);
@@ -894,8 +897,8 @@ function hmbSeedanceSetStatus(container, message = "", detail = "") {
 const HMB_SEEDANCE_SHOT_CODE_RUN_ERROR = "프로젝트 · 샷 선택을 눌러 CGT 샷을 선택하세요.";
 const HMB_SEEDANCE_SHOT_CODE_RUN_NOTICES = new WeakMap();
 
-function hmbSeedanceProductionShotRunToken(props) {
-  const token = hmbSeedanceShotSource(props).production_shot_code_run_error;
+function hmbSeedanceProductionShotRunToken(source) {
+  const token = source.production_shot_code_run_error;
   return typeof token === "string" && /^[0-9a-f]{32}$/.test(token) ? token : "";
 }
 
@@ -1324,12 +1327,12 @@ function hmbSeedanceOnlyShotWidget(container, initialProps) {
   }};
 }
 
-function hmbSeedanceSyncProductionShotRunError(container, state, props) {
+function hmbSeedanceSyncProductionShotRunError(container, state, source) {
   const scope = hmbSeedanceProductionShotScope(state);
   const missingCode = state.execution_mode === "only" && !state.production_shot_code;
   const active = container.__hmbSeedanceProductionShotRunNotice;
   if (active && (!missingCode || active.scope !== scope)) active.close();
-  const token = hmbSeedanceProductionShotRunToken(props);
+  const token = hmbSeedanceProductionShotRunToken(source);
   if (!token || token === container.__hmbSeedanceProductionShotRunToken) return;
   container.__hmbSeedanceProductionShotRunToken = token;
   if (!missingCode || !state.execution_mode_instance || !container.isConnected
@@ -2277,7 +2280,13 @@ function hmbSeedanceBrokerSettingsWidget(container, props) {
     });
     observer.observe(nodeRoot, { childList: true, subtree: true });
   };
-  syncButton();
+  // Measuring model padding between native widget mounts forces the editor
+  // to lay out an incomplete node. Use the existing pre-paint synchronization
+  // for the first mount too, including the loader's immediate update.
+  if (container.closest?.("[data-stack-row],.absolute.pointer-events-none")) {
+    nodeRoot = hmbSeedanceNodeRoot(container);
+    scheduleSync();
+  } else syncButton();
   observeRoot();
   const cleanup = () => {
     disposed = true;
@@ -2293,7 +2302,10 @@ function hmbSeedanceBrokerSettingsWidget(container, props) {
       latestProps = nextProps || {};
       syncDialogDisabled?.();
       hmbSeedanceMakeCommandContainerInert(container);
-      syncButton();
+      // Keep the latest props and root, but don't measure the same row
+      // early while its first button installation is already queued.
+      if (syncQueued && !modelRow) nodeRoot = hmbSeedanceNodeRoot(container);
+      else syncButton();
       observeRoot();
     },
   };
@@ -3519,6 +3531,9 @@ function syncGalleryPreview(container, generation = null, draft = null) {
   if (previous?.node === node && previous.header === header
       && header.__hmbGalleryPreview === previous.preview && previous.key === key) {
     previous.preview.retrieve = retrieve;
+    // Before a gallery has painted there is no owner to rebind. The gallery
+    // resolves the current header synchronously on its first render.
+    if (!Object.hasOwn(node, "__hmbGalleryPreviewOwner")) return;
     // The first visible header may change without either header changing
     // visibility. Compare against the owner actually painted by the gallery.
     const owner = visibleGalleryPreview(node)?.owner;
@@ -3538,7 +3553,9 @@ function syncGalleryPreview(container, generation = null, draft = null) {
   };
   container.__hmbSeedanceGalleryPreview = {node, win, header, preview, key};
   header.__hmbGalleryPreview = preview;
-  node.__hmbGalleryPreviewOwner = visibleGalleryPreview(node)?.owner;
+  // The event is synchronous. Let the gallery that actually paints the
+  // action record its owner, avoiding a forced style pass on every header
+  // mount (including when WidgetLoader has not mounted the gallery yet).
   node.dispatchEvent(new win.Event("hmb-gallery-preview"));
 }
 
@@ -3882,10 +3899,11 @@ function syncShotHeader(container, root, state) {
   }
 }
 
-function refresh(container, props) {
+function refresh(container, props, resolved) {
   const root = container?.querySelector?.(".hmb-seedance-shot");
   if (!root) return false;
-  const state = hmbSeedanceShotState(props);
+  const source = resolved?.source ?? hmbSeedanceShotSource(props);
+  const state = resolved?.state ?? hmbSeedanceStateFromSource(source);
   if (!container.__hmbGeneratorRows) syncShotHeader(container, root, state);
   syncLockedParameterRows(container, state);
   const select = root.querySelector?.(".hmb-seedance-shot__select");
@@ -3894,7 +3912,7 @@ function refresh(container, props) {
     const title = hmbSeedanceShotComplete(state) ? "렌더 완료" : "";
     if (select.title !== title) select.title = title;
   }
-  hmbSeedanceSyncProductionShotRunError(container, state, props);
+  hmbSeedanceSyncProductionShotRunError(container, state, source);
   hmbSeedanceSyncModelResetPrompt(container, state, props);
   hmbSeedanceSyncDraftAction(container, state);
   container.__hmbSeedanceDraftStatusWatch?.update(state);
@@ -3953,14 +3971,17 @@ function hmbSeedanceClearShotSelection(container, clearQueue = false) {
   if (clearQueue) delete container.__hmbSeedanceQueuedShot;
 }
 
-function hmbSeedanceResolveShotEcho(container, incomingProps) {
+function hmbSeedanceResolveShotEcho(container, incomingProps, source = hmbSeedanceShotSource(incomingProps)) {
   const pending = container.__hmbSeedancePendingShot;
   const retainedProps = container.__hmbSeedanceLatestProps;
   const reject = () => ({ props: retainedProps, stale: true });
-  const schema = hmbSeedanceShotSource(incomingProps).schema;
+  const schema = source.schema;
   if (schema === HMB_GENERATOR_ROW_ACTION) return { ...reject(), rowEcho: true };
   if (schema === HMB_SEEDANCE_MODEL_RESET_ACTION) return reject();
-  const incoming = hmbSeedanceShotState(incomingProps);
+  // Share this normalized snapshot only with the current synchronous paint.
+  // Rejected echoes must still read the retained selection, never the rejected one.
+  const incoming = hmbSeedanceStateFromSource(source);
+  const accepted = { props: incomingProps, stale: false, source, state: incoming };
   const instance = incoming.execution_mode_instance;
   const baseline = container.__hmbSeedanceModeBaseline;
   if (baseline && (!instance || container.__hmbSeedanceRetiredModeInstances?.has(instance))) return reject();
@@ -4006,11 +4027,11 @@ function hmbSeedanceResolveShotEcho(container, incomingProps) {
       // invalidate a rejected transport promise as well as the pending label.
       if (targetMatches || incoming.execution_mode_revision > pending.expectedRevision) {
         hmbSeedanceClearShotSelection(container);
-        return { props: incomingProps, stale: false };
+        return accepted;
       }
     }
   }
-  if (!pending || incomingProps === retainedProps || pending.expectedInstance) return { props: incomingProps, stale: false };
+  if (!pending || incomingProps === retainedProps || pending.expectedInstance) return accepted;
   const retained = hmbSeedanceShotState(retainedProps);
   const catalogOlder = incoming.shot_catalog.channel_uuid === retained.shot_catalog.channel_uuid
     && Number(incoming.shot_catalog.generation || 0) < Number(retained.shot_catalog.generation || 0);
@@ -4018,14 +4039,14 @@ function hmbSeedanceResolveShotEcho(container, incomingProps) {
   const incomingKey = hmbSeedanceShotKey(incoming);
   if (incomingKey === pending.targetKey) {
     delete container.__hmbSeedancePendingShot;
-    return { props: incomingProps, stale: false };
+    return accepted;
   }
   const targetAvailable = pending.targetKey === HMB_SHOT_ONLY_KEY || (catalog.shots || []).some(
     (shot) => `${catalog.channel_uuid}\u001f${shot.shot_uuid}` === pending.targetKey,
   );
   if (!targetAvailable || !pending.blockedKeys.has(incomingKey)) {
     delete container.__hmbSeedancePendingShot;
-    return { props: incomingProps, stale: false };
+    return accepted;
   }
   return {
     props: { ...incomingProps, value: retained, parameterValue: retained, defaultValue: retained },
@@ -4120,7 +4141,7 @@ function hmbSeedanceGalleryUrl(value, thumbnail = false) {
 const HMB_GALLERY_STAR = `<svg width="24" height="24" viewBox="0 0 24 24" aria-hidden="true">
   <path d="M12 2.8 14.8 8.9 21.5 9.7 16.6 14.4 17.8 21.1 12 17.9 6.2 21.1 7.4 14.4 2.5 9.7 9.2 8.9Z" stroke="currentColor" stroke-linejoin="round"/>
 </svg>`;
-const HMB_GALLERY_MARKUP = `<style>
+const HMB_GALLERY_STYLE = `
   :is(.hmb-video-gallery,.hmb-gallery-output-bar) button:enabled:active{outline:2px solid #ffaccf;outline-offset:-3px}
   .hmb-video-gallery,.hmb-video-gallery *{box-sizing:border-box}
   .hmb-video-gallery{width:100%;height:100%;min-width:0;min-height:0;container-type:inline-size;padding:10px;display:grid;grid-template-rows:26px minmax(0,1fr);gap:7px;color:#e6edf7;border:1px solid #754363;border-radius:9px;background:linear-gradient(150deg,#1d1727,#0c1220 65%);font:400 13px/1.35 "HMB Hangul UI","Malgun Gothic",system-ui,sans-serif;font-synthesis:none}
@@ -4294,7 +4315,8 @@ const HMB_GALLERY_MARKUP = `<style>
   :is(.hmb-video-gallery,.hmb-gallery-output-bar) [data-gallery-expand]{flex:none;height:26px;padding:0 9px;font-size:12px;background:#39233b;border-color:#875275}
   .hmb-video-gallery [data-gallery-board] [data-gallery-expand]{background:#753053;border-color:#f484b6}
   .hmb-video-gallery dialog[open]{visibility:visible;pointer-events:auto}
-</style>
+`;
+const HMB_GALLERY_MARKUP = `
 <header><strong>생성 영상</strong><span role="status"></span><span data-gallery-count>로컬 0개</span>
   <button type="button" data-gallery-shift="-1" aria-label="앞쪽 영상 보기" disabled>‹</button>
   <button type="button" data-gallery-shift="1" aria-label="뒤쪽 영상 보기" disabled>›</button>
@@ -4337,6 +4359,27 @@ const HMB_GALLERY_MARKUP = `<style>
   <footer><button type="button" data-gallery-submit hidden>로동보고 제출</button></footer>
 </dialog>`;
 
+// The hidden sizing copy and every live Generator use exactly the same
+// gallery rules. Installing a sheet at each mount invalidates all other
+// galleries during a tab switch. Keep isolated roots self-contained.
+function hmbGalleryMarkup(container) {
+  const doc = container.ownerDocument;
+  if (doc?.head && container.getRootNode?.() === doc) {
+    const id = "hmb-seedance-gallery-style";
+    let sheet = doc.getElementById(id);
+    if (!sheet) {
+      sheet = doc.createElement("style");
+      sheet.id = id;
+      sheet.textContent = HMB_GALLERY_STYLE;
+      doc.head.append(sheet);
+    }
+    if (sheet.parentNode === doc.head && sheet.textContent === HMB_GALLERY_STYLE && !sheet.disabled) {
+      return HMB_GALLERY_MARKUP;
+    }
+  }
+  return `<style>${HMB_GALLERY_STYLE}</style>${HMB_GALLERY_MARKUP}`;
+}
+
 function hmbSeedanceGalleryWidget(container, initialProps) {
   const previous = container.__hmbSeedanceGallery;
   if (previous?.root.parentNode === container) {
@@ -4348,7 +4391,7 @@ function hmbSeedanceGalleryWidget(container, initialProps) {
   const root = doc.createElement("section");
   root.className = "hmb-video-gallery nodrag nopan";
   root.setAttribute("aria-label", "생성 영상 모아보기");
-  root.innerHTML = HMB_GALLERY_MARKUP;
+  root.innerHTML = hmbGalleryMarkup(container);
   container.replaceChildren(root);
   const q = selector => root.querySelector(selector);
   const rail = q("[data-gallery-rail]"), status = q("[role=status]");
@@ -4718,7 +4761,9 @@ function hmbSeedanceGalleryWidget(container, initialProps) {
     if (isExpanded()) notify();
     else syncActivity();
   }) : null;
+  let initialActivityPending = false;
   const syncActivity = () => {
+    initialActivityPending = false;
     const switching = stack?.closest('[data-hmb-generator-stack="switching"]') || null;
     if (revealObserver && switching !== revealStack) {
       // A fresh visible update in the same turn already handles the reveal.
@@ -5422,6 +5467,7 @@ function hmbSeedanceGalleryWidget(container, initialProps) {
       selectedId = "";
       boardTop = rail.scrollTop = 0;
     }
+    const initialLoad = revision < 0;
     runtime = value.runtime_id;
     revision = value.revision;
     Object.assign(peer, {slot,channel,scope,scoped});
@@ -5441,7 +5487,7 @@ function hmbSeedanceGalleryWidget(container, initialProps) {
     if (!pendingPreviewId) currentActivity = emptyDefault ? null : value.activity;
     peer.activity = currentActivity;
     if (scoped && channel) rememberPoster(peer);
-    renderRows(newResult ? latestId : scopeChanged ? peer.rows[0]?.id : "");
+    renderRows(newResult ? latestId : scopeChanged ? peer.rows[0]?.id : "", initialLoad);
     // renderRows already synchronized the player. Only a pending command
     // can change the controls again while consuming this result.
     const awaitingReply = pending || overdueReport;
@@ -5459,7 +5505,7 @@ function hmbSeedanceGalleryWidget(container, initialProps) {
     notifyPeers();
     syncBoardShots();
   };
-  const renderRows = (preferredId = "") => {
+  const renderRows = (preferredId = "", initialLoad = false) => {
     const oldIndex = items.findIndex(item => item.id === activeId);
     items = galleryRows();
     const retained = new Set();
@@ -5505,7 +5551,16 @@ function hmbSeedanceGalleryWidget(container, initialProps) {
     dockHeading();
     setElementText(count, "로컬 " + items.length + "개");
     setElementFlag(rail, "hidden", !items.length);
-    syncActivity();
+    // With no media or live work, a new native gallery can resolve the
+    // visible header for saved recovery after sibling mounts and before the
+    // first paint. New activity, media, switching and the board stay synchronous.
+    const nativeRow = initialLoad && (stack || root.closest(".absolute.pointer-events-none"));
+    const savedOnly = !currentActivity || (currentActivity.saved_wait === true && currentActivity.live !== true);
+    if (nativeRow && !items.length && savedOnly && !expanded
+        && !nativeRow.closest('[data-hmb-generator-stack="switching"]') && node?.querySelector(".hmb-seedance-shot")) {
+      initialActivityPending = true;
+      win.queueMicrotask(() => { if (initialActivityPending && !disposed) syncActivity(); });
+    } else syncActivity();
     fit();
     if (dragging && !playableFrame()) endFrameDrag();
     if (board.open) {
@@ -6226,12 +6281,13 @@ function hmbSeedanceDispatchRejected(result) {
 
 function hmbNativeUiImplementation(container, props) {
   if (!container) return { cleanup() {}, update() {} };
-  if (props?.parameterName === "HMB_SEEDANCE_GALLERY"
-      || container.closest?.('[data-parameter-name="HMB_SEEDANCE_GALLERY"]')
-      || [HMB_SEEDANCE_GALLERY_SCHEMA, HMB_SEEDANCE_GALLERY_ACTION].includes(hmbSeedanceShotSource(props).schema)) {
+  const gallery = props?.parameterName === "HMB_SEEDANCE_GALLERY"
+      || container.closest?.('[data-parameter-name="HMB_SEEDANCE_GALLERY"]');
+  const source = gallery ? null : hmbSeedanceShotSource(props);
+  if (gallery || [HMB_SEEDANCE_GALLERY_SCHEMA, HMB_SEEDANCE_GALLERY_ACTION].includes(source.schema)) {
     return hmbSeedanceGalleryWidget(container, props);
   }
-  if (hmbSeedanceShotSource(props).schema === HMB_SEEDANCE_ONLY_SHOT_SCHEMA) {
+  if (source.schema === HMB_SEEDANCE_ONLY_SHOT_SCHEMA) {
     return hmbSeedanceOnlyShotWidget(container, props);
   }
   if (hmbSeedancePreflightContainer(container, props)) return hmbSeedanceRetiredPreflight(container);
@@ -6243,14 +6299,14 @@ function hmbNativeUiImplementation(container, props) {
   }
   delete container.__hmbSeedancePreviewDisposed;
   const latest = props || container.__hmbSeedanceLatestProps || {};
-  const resolved = hmbSeedanceResolveShotEcho(container, latest);
+  const resolved = hmbSeedanceResolveShotEcho(container, latest, latest === props ? source : undefined);
   container.__hmbSeedanceLatestProps = resolved.props;
   const previousCleanup = container.__hmbSeedanceCleanup;
   // A factory call with new props is an authoritative lifecycle refresh, just
   // like update(). Invalidate any optimistic promise before accepting it so a
   // late rejection cannot roll the refreshed selector back.
   if (typeof previousCleanup === "function" && !resolved.stale) hmbSeedanceNextChangeOwner(container);
-  if (typeof previousCleanup === "function" && refresh(container, resolved.props)) {
+  if (typeof previousCleanup === "function" && refresh(container, resolved.props, resolved)) {
     return {
       cleanup: container.__hmbSeedanceCleanupProxy,
       update(nextProps) {
@@ -6260,7 +6316,7 @@ function hmbNativeUiImplementation(container, props) {
         if (next.rowEcho) return;
         if (!next.stale) hmbSeedanceNextChangeOwner(container);
         container.__hmbSeedanceLatestProps = next.props;
-        if (!refresh(container, next.props)) {
+        if (!refresh(container, next.props, next)) {
           HMBSeedanceGenerationWidget(container, next.props);
         }
       },
@@ -6273,8 +6329,9 @@ function hmbNativeUiImplementation(container, props) {
       if (typeof cleanup === "function") cleanup();
     };
   }
-  const initialState = hmbSeedanceShotState(resolved.props);
-  container.__hmbSeedanceProductionShotRunToken = hmbSeedanceProductionShotRunToken(resolved.props);
+  const initialSource = resolved.source ?? hmbSeedanceShotSource(resolved.props);
+  const initialState = resolved.state ?? hmbSeedanceStateFromSource(initialSource);
+  container.__hmbSeedanceProductionShotRunToken = hmbSeedanceProductionShotRunToken(initialSource);
   container.innerHTML = render(initialState);
   syncLockedParameterRows(container, initialState);
   // Publish the selected row, controls and actual slot height together. The
@@ -6503,7 +6560,7 @@ function hmbNativeUiImplementation(container, props) {
       if (next.rowEcho) return;
       if (!next.stale) hmbSeedanceNextChangeOwner(container);
       container.__hmbSeedanceLatestProps = next.props;
-      if (!refresh(container, next.props)) {
+      if (!refresh(container, next.props, next)) {
         HMBSeedanceGenerationWidget(container, next.props);
       }
     },
@@ -6666,9 +6723,11 @@ function hmbNativeStockSafetyImplementation(container, props) {
     if (el?.closest?.(".hmb-video-gallery")) {
       return !!el.matches?.("[data-gallery-open],[data-gallery-nav],[data-gallery-close],[data-gallery-expand],[data-gallery-shift],[data-gallery-sequence]");
     }
-    const state = hmbSeedanceShotState(props);
-    return hmbNativeHeaderTarget(target) || Boolean(el?.matches?.("[data-hmb-seedance-preview-action]") && state.generation.action === "refresh_existing")
-      || Boolean(el?.matches?.("[data-hmb-seedance-finalize-draft]") && state.draft.cancel_available)
+    // The disabled adapter visits every control. Only recovery and draft
+    // cancellation depend on the current shot data.
+    return hmbNativeHeaderTarget(target)
+      || Boolean(el?.matches?.("[data-hmb-seedance-preview-action]") && hmbSeedanceShotState(props).generation.action === "refresh_existing")
+      || Boolean(el?.matches?.("[data-hmb-seedance-finalize-draft]") && hmbSeedanceShotState(props).draft.cancel_available)
       || Boolean(el?.matches?.("[data-gallery-jump]"));
   } });
 }

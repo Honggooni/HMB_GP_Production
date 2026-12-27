@@ -358,6 +358,14 @@ def build(stock: bytes, *, header_source: Path = HEADER_SOURCE, helper: str | No
     return editor.replace(token, base64.b64encode(payload), 1)
 
 
+def previous_header(adapter: str) -> str:
+    """Keep the synchronous mount in frozen editor builds byte-for-byte."""
+    marker = "      card ??= artwork.next();\n"
+    start = adapter.index(marker, adapter.index("function hmb130HeaderArtwork(")) + len(marker)
+    end = adapter.index("\n    };\n  }, [nodeName, library]);", start)
+    return adapter[:start] + "      return artwork.mount(header, card, true);" + adapter[end:]
+
+
 def _build_editor(stock: bytes, *, header_source: Path, helper: str | None) -> bytes:
     digest = sha256(stock).hexdigest()
     if digest not in (STOCK_SHA256, EDITOR_1302_STOCK, EDITOR_1303.stock_digest,
@@ -420,6 +428,9 @@ def _build_editor(stock: bytes, *, header_source: Path, helper: str | None) -> b
         artwork = (EDITOR / f"hmb-rodong-mart-{suffix}.webp").read_bytes()
         basket = replace_once(basket, placeholder, "data:image/webp;base64," + base64.b64encode(artwork).decode("ascii"))
     adapter = (EDITOR / "hmb-rodong-editor-0130.js").read_text(encoding="utf-8")
+    if digest not in (EDITOR_1350.stock_digest, EDITOR_1360.stock_digest):
+        adapter = previous_header(adapter)
+
     def patch(content, old, new):
         if bindings:
             old, new = editor_patch_fragment(old, bindings), editor_patch_fragment(new, bindings)
@@ -793,6 +804,35 @@ def integrate_viewport_zoom_hint(source: str, *, editor_1350: bool, editor_1360=
     return replace_once(source, "{" + motion + ",className:", "{" + motion + ",onMove:hmbViewportMove,className:")
 
 
+def integrate_initial_canvas(source: str, components: str, *, editor_1360: bool) -> tuple[str, str]:
+    """Skip only stale HMB mounts in the initial empty list of a new workflow."""
+    # Preserve the identities of nodeTypes and React Flow's shared store.
+    # The context wraps only the main controlled canvas, never a subflow.
+    if editor_1360:
+        canvas, factory, dynamic = "qne,{ref:Kt,", "(0,Y.jsxs)", "xt=(0,x.useMemo)(()=>({[r3.dynamic]:e=>"
+    else:
+        canvas, factory, dynamic = "gse,{ref:er,", "(0,Z.jsxs)", "xt=(0,Y.useMemo)(()=>({[Lh.dynamic]:e=>"
+    source = replace_once(source, factory + "(" + canvas, "hmbRenderCanvas(" + canvas)
+    source = replace_once(source, dynamic, dynamic + "useHmbRetiredNode(e.data)?null:")
+    return source, components + """
+// A keyed canvas initially has an empty controlled list. The enclosing
+// React Flow store can still render the previous tab's nodes until its
+// effects run. Avoid mounting those obsolete HMB widgets against the new
+// workflow. Keep all real nodes, previews and later edits on the stock path.
+const HmbOpeningEmpty = Y.createContext(false);
+function HmbCanvasStart({nodes, children}) {
+  const [initialEmpty] = Y.useState(() => nodes?.length === 0 ? nodes : null);
+  return Z.jsx(HmbOpeningEmpty.Provider, {value: initialEmpty !== null && nodes === initialEmpty && !nodes.length, children});
+}
+function hmbRenderCanvas(Flow, props, key) {
+  return Z.jsx(HmbCanvasStart, {nodes: props.nodes, children: Z.jsxs(Flow, props, key)});
+}
+function useHmbRetiredNode(data) {
+  return Y.useContext(HmbOpeningEmpty) && hmb130Library(data) === "HMB_GP_Production";
+}
+"""
+
+
 def integrate_hmb_resize_outline(components: str) -> str:
     """Retain one hidden outline per viewport on the reviewed media-resize path.
 
@@ -1041,6 +1081,7 @@ def build_0133(source: str, components: str, basket: str, transport: str, *, edi
         source = integrate_file_dialog_history_0135(source, editor_1360=editor_1360)
         basket = integrate_basket_reentry_0135(basket)
         components = integrate_header_first_paint(components)
+        source, components = integrate_initial_canvas(source, components, editor_1360=editor_1360)
         components = replace_once(components, "HMBColorLUTLibrary:[1220,1160]", "HMBColorLUTLibrary:[1240,960]")
     # Reuse zoom rasters once several dashboards share the overview. A
     # single node or pair gains little. Count node siblings only, even

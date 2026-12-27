@@ -953,6 +953,10 @@ def _read_original_preview_file(source, driver, reads=None, key=None):
         path, stamp, preview = cached
         if identity(path.stat()) != stamp:
             reads.pop(key, None)
+            if reads.get("hydrating"):
+                # The file was replaced during restore. Resolve the new original
+                # with both provenance checks, just as on an uncached read.
+                return _read_original_preview_file(source, driver, reads, key)
             return {}
         preview = dict(preview)
     else:
@@ -7628,6 +7632,8 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                 return {}  # A cloud/custom driver must never receive this file.
             reads = getattr(getattr(self, "_hmb_row_preview_reads", None), "values", None)
             key = (id(artifact), source, id(driver), driver.base_url)
+            if reads is not None and reads.get("hydrating"):
+                key += (str(driver.workspace_directory),)
             ready = reads.get("prepared") if reads is not None else None
             if ready and key == ready[0]:
                 preview = dict(ready[1])
@@ -9257,13 +9263,30 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             "changed": 0,
         }
 
+    @contextmanager
+    def _hydrating_preview_reads(self):
+        """Share verified preview metadata only within one synchronous SDK callback."""
+        local = getattr(self, "_hmb_row_preview_reads", None)
+        if local is None:
+            local = self._hmb_row_preview_reads = threading.local()
+        # Row opens and asynchronous row completions own their own read scope.
+        if getattr(local, "values", None) is not None or getattr(self, "_hmb_row_opening", False):
+            yield
+            return
+        local.values = {"hydrating": True}
+        try:
+            yield
+        finally:
+            local.values = None
+
     def _restore_idle_generation_preview(self) -> None:
         # Only runs directly on this node, without a mounted Shot worker.
         # Late host callbacks can replay an older durable checkpoint. Keep the
         # live clock and phase until the operation releases them. Explicit
         # same-task recovery and duplicate-submit checks still restore directly.
         if not self._render_edit_operation_active():
-            self._restore_generation_recovery_preview()
+            with self._hydrating_preview_reads():
+                self._restore_generation_recovery_preview()
 
     def _hmb_post_registration_shot_discovery(self) -> None:
         """Adopt an already-hydrated Shot/Agent chain after node registration.
@@ -9288,8 +9311,9 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         self._update_parameter_visibility(preserve_saved_auto=True)
         if self._uses_local_kling():
             self._sync_kling_audio_controls(kling=True, reveal=True)
-        self._sync_seedance_shot_widget(emit_change=True)
-        self._hmb_post_hydration_state_restore()
+        with self._hydrating_preview_reads():
+            self._sync_seedance_shot_widget(emit_change=True)
+            self._hmb_post_hydration_state_restore()
         self.emit_parameter_changes()
 
     def _hmb_post_hydration_state_restore(self) -> None:

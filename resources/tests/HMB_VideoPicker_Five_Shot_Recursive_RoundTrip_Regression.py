@@ -372,7 +372,7 @@ def run_hook_order_round_trips(
 
 with tempfile.TemporaryDirectory(prefix="hmb-picker-five-shot-recursive-") as temporary:
     media_root = Path(temporary)
-    stable_url = lambda path: f"http://127.0.0.1:8787/external/{Path(path).name}"
+    stable_url = lambda path, *, already_resolved=False: f"http://127.0.0.1:8787/external/{Path(path).name}"
     original_external_media_url = picker._external_media_url
     original_request_parameter_value = picker._request_parameter_value
     picker._external_media_url = stable_url

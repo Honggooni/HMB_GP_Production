@@ -200,6 +200,67 @@ class SavedTaskRefreshTests(unittest.TestCase):
         self.assertEqual(node._generation_recovery_state()['stage'], 'remote_succeeded')
         self.assertEqual(node.bridge.posts, [])
 
+    def test_one_local_preview_read_per_synchronous_restore(self):
+        node = fixture.Node(shot=False)
+        path = (Path(node.base.name) / 'saved.mov').resolve()
+        path.write_bytes(MOV)
+        original = t.VideoUrlArtifact(value=str(path), name=path.name)
+        node.parameter_output_values.update(VIDEO_OUT=original, video_url=original, generation_id=JOB)
+        node.parameter_values['model_id'] = t.MODEL_NAME_SEEDANCE_2_6
+        node.parameter_values[t.SEEDANCE_RECOVERY_PARAMETER] = t._seedance_recovery_value(dict(
+            task_id=JOB, task_identity='broker_task', stage='local_succeeded', status='succeeded',
+            model_id=t.SEEDANCE_2_6_MODEL_ID))
+
+        class LocalDriver:
+            base_url = 'http://127.0.0.1:8124/workspace'
+            workspace_directory = path.parent
+
+            def create_signed_download_url(self, file):
+                return f'{self.base_url}/{file.name}?v={file.stat().st_size}'
+
+        driver = LocalDriver()
+        node.engine = SimpleNamespace(static_files_manager=SimpleNamespace(storage_driver=driver))
+        self.boundaries.enter_context(mock.patch.dict(sys.modules, {
+            'griptape_nodes.drivers.storage.local_storage_driver': SimpleNamespace(LocalStorageDriver=LocalDriver)}))
+        self.boundaries.enter_context(mock.patch.object(t, 'File', side_effect=lambda src: SimpleNamespace(
+            resolve=lambda: SimpleNamespace(location=src))))
+        for name in ('_reconcile_shared_shot_routing', '_restore_seedance_shot_route',
+                     '_restore_local_video_gallery', '_schedule_saved_loader_previews',
+                     '_hmb_refresh_prompt_sound_audio', '_resume_local_kling_reports'):
+            self.boundaries.enter_context(mock.patch.object(node, name))
+        with mock.patch.object(t, 'local_original_preview_url', wraps=t.local_original_preview_url) as mint:
+            for callback in ('_hmb_restore_current_ui', '_hmb_post_registration_shot_discovery',
+                             '_hmb_post_hydration_state_restore', 'after_deserialize', 'after_load', 'on_loaded'):
+                with self.subTest(callback=callback):
+                    mint.reset_mock()
+                    node._hmb_generation_recovery_restore_fingerprint = None
+                    getattr(node, callback)()
+                    mint.assert_called_once()
+                    self.assertIsNone(node._hmb_row_preview_reads.values)
+                    self.assertIs(node.parameter_output_values['VIDEO_OUT'], original)
+                    self.assertEqual(node.parameter_output_values['generation_id'], JOB)
+                    self.assertEqual(node._hmb_generation_preview_state['phase'], 'succeeded')
+                    self.assertEqual(node.parameter_output_values['video_url'].value,
+                                     driver.create_signed_download_url(path))
+            # A second publication must recheck the file, driver and workspace
+            # even when nested callbacks run in the same synchronous restore.
+            mint.reset_mock()
+            with node._hydrating_preview_reads():
+                first = node._local_original_generation_preview()
+                path.write_bytes(MOV + b'replacement')
+                second = node._local_original_generation_preview()
+                self.assertNotEqual(first['url'], second['url'])
+                driver.base_url = 'http://127.0.0.1:9912/workspace'
+                self.assertTrue(node._local_original_generation_preview()['url'].startswith(driver.base_url))
+                driver.workspace_directory = path.parent.parent
+                self.assertEqual(node._local_original_generation_preview(), {})
+                self.assertEqual(mint.call_count, 4)
+            with mock.patch.object(node, '_sync_seedance_shot_widget', side_effect=RuntimeError('interrupted')):
+                with self.assertRaisesRegex(RuntimeError, 'interrupted'):
+                    node._hmb_restore_current_ui()
+            self.assertIsNone(node._hmb_row_preview_reads.values)
+            self.assertFalse(node.bridge.posts)
+
     def test_only_late_host_callbacks_preserve_live_preview_and_allow_cold_restore(self):
         callbacks = ('_hmb_restore_current_ui', '_hmb_post_registration_shot_discovery',
                      '_hmb_post_hydration_state_restore', 'after_deserialize', 'after_load', 'on_loaded')

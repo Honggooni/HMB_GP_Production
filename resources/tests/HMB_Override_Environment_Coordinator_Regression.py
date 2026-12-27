@@ -519,15 +519,19 @@ class NativeEditorCoordinator(unittest.TestCase):
              '2a3dce07157ed8f534f9e6e1a6a988d5b3babd70df9284a4ff83b5b3237bdb7e'),
             ('EDITOR_1350', '9e22bd5692844729dd58ace07694e00c6e1e2c6f3b0abbb04d2679cd73d66c12',
              'b14bd4ebe92f533c976351582a64815077e957212301c5a4d912f4ce62efbcc4'),
+            ('EDITOR_1360', 'ba597f222815ffce377f59a5072b4bbf0e539ccc9ee4799ac2a5720d75145676',
+             'ce0c0778a2bef8af6a68faa66401ca352b390d3b06a8c6a21f0ed893eb577960'),
+            ('EDITOR_1350', '37714038c6fa86bfda0c05896c1cd4af86742d6aa6790d8faa83bb75668e592e',
+             '275eaeace74db9cea743f634d551f3d359d3d368ad397edbcd44996327ca7edc'),
         )
         current_entry_sha256 = {
-            'EDITOR_1360': 'ba597f222815ffce377f59a5072b4bbf0e539ccc9ee4799ac2a5720d75145676',
-            'EDITOR_1350': '37714038c6fa86bfda0c05896c1cd4af86742d6aa6790d8faa83bb75668e592e',
+            'EDITOR_1360': 'd5a435317c52f2eac0dfc1f080dbff7d7aa2d0eddf333c8b388d50243b77a6bd',
+            'EDITOR_1350': 'ef3b6c2e44105724ee2888200350e86be54c4efa826b2d89be88edbfea01e17c',
         }
         self.assertEqual(adapter['EDITOR_1360'].overlay_digest,
-            'ce0c0778a2bef8af6a68faa66401ca352b390d3b06a8c6a21f0ed893eb577960')
+            'e8b066fa68b3103c891fc023def5c548c8dc208546b71446ca0a2ce159a9dcf0')
         self.assertEqual(adapter['EDITOR_1350'].overlay_digest,
-            '275eaeace74db9cea743f634d551f3d359d3d368ad397edbcd44996327ca7edc')
+            '3a858931ae824247f3edd7aa337ff645bbb23429aacc46315bce159545e53fd2')
         expected = historical + tuple((name, entry, adapter[name].overlay_digest)
                                       for name, entry in current_entry_sha256.items())
         self.assertEqual(self.ns['_HMB_EDITOR_0130_OUTPUTS'],
