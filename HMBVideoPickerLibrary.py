@@ -14833,7 +14833,9 @@ def _picker_project_macro(path: Path, workflow: Any) -> Optional[str]:
     )
     if not path.is_file():
         return None
-    request = AttemptMapAbsolutePathToProjectRequest(absolute_path=path.resolve(), broadcast_result=False)
+    # The SDK compares project directory prefixes lexically. Resolving a
+    # mapped drive here would turn it into a UNC path outside that namespace.
+    request = AttemptMapAbsolutePathToProjectRequest(absolute_path=path.absolute(), broadcast_result=False)
     try:
         from griptape_nodes.files.workflow_requests import handle_request_in
     except ImportError:
@@ -14856,7 +14858,7 @@ def _copy_video_to_griptape_project(
     """Return a project artifact and optionally enroll its files in rollback."""
     workflow = getattr(node, "workflow", None)
     try:
-        macro_path = _picker_project_macro(path, workflow)
+        macro_path = _picker_project_macro(_resolve_picker_read_path(path), workflow)
     except ImportError:
         value = str(_resolve_picker_read_path(path))
         return _video_artifact_value(value), value
@@ -14902,7 +14904,10 @@ def _copy_video_to_griptape_project(
         node_name=node_name,
         parameter_name=parameter_name,
     )
-    planned_target = Path(project_destination.resolve()).resolve()
+    # Retain the SDK spelling for project operations. Rollback and collision
+    # checks still use the physical paths, including any CREATE_NEW suffix.
+    sdk_target = Path(project_destination.resolve()).absolute()
+    planned_target = sdk_target.resolve()
     pending_records.append(
         _snapshot_publish_target(
             planned_target,
@@ -14960,8 +14965,9 @@ def _copy_video_to_griptape_project(
         # In a folder named e.g. "show {A}", File.resolve() would expand the
         # literal braces again. Accept its location only in the planned folder.
         location = getattr(saved_file, "location", None)
-        if (isinstance(location, str) and "{" in str(planned_target.parent)
-                and Path(location).is_absolute() and Path(location).parent == planned_target.parent):
+        if (isinstance(location, str) and "{" in location
+                and Path(location).is_absolute()
+                and Path(location).parent in (planned_target.parent, sdk_target.parent)):
             actual_target = Path(location).resolve()
         else:
             actual_target = Path(saved_file.resolve()).resolve()
@@ -14993,8 +14999,11 @@ def _copy_video_to_griptape_project(
                 "Griptape project copy result does not match the requested video."
             )
 
+        project_media = sdk_target.with_name(actual_target.name)
+        if project_media.resolve(strict=True) != actual_target:
+            raise RuntimeError("Griptape project path no longer points to the validated video.")
         actual_metadata = Path(
-            _call_picker_sidecar_api(_resolve_sidecar_path, actual_target, workflow=workflow)
+            _call_picker_sidecar_api(_resolve_sidecar_path, project_media, workflow=workflow)
         ).resolve()
         if _scene_path_key(actual_metadata) == _scene_path_key(actual_target):
             raise RuntimeError(
@@ -15009,7 +15018,7 @@ def _copy_video_to_griptape_project(
         )
         if actual_metadata.exists():
             actual_metadata.unlink()
-        _call_picker_sidecar_api(write_sidecar, actual_target, sidecar_content, workflow=workflow)
+        _call_picker_sidecar_api(write_sidecar, project_media, sidecar_content, workflow=workflow)
         if not actual_metadata.is_file():
             raise RuntimeError(
                 "Griptape project metadata sidecar was not created."
@@ -15021,7 +15030,9 @@ def _copy_video_to_griptape_project(
                 "Griptape project metadata sidecar is not a valid JSON object."
             ) from exc
 
-        macro_path = _picker_project_macro(actual_target, workflow)
+        macro_path = _picker_project_macro(project_media, workflow)
+        if macro_path is None and project_media != actual_target:
+            macro_path = _picker_project_macro(actual_target, workflow)
         if macro_path is None:
             raise RuntimeError(
                 "Griptape could not map its project copy back to a project macro."

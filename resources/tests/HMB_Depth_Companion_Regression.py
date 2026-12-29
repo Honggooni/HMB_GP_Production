@@ -2901,6 +2901,59 @@ try:
         assert project_target.read_bytes() == b"old-project-video"
         assert metadata_target.read_bytes() == b"old-project-metadata"
 
+        # Model a mapped project drive without a network share or symlink
+        # privileges. Two spellings name the same file, but the SDK accepts
+        # only the exact directory it supplied to the destination.
+        from unittest.mock import patch
+
+        alias = project_target.parent / ".." / project_target.parent.name
+        alias_events = types.ModuleType("griptape_nodes.retained_mode.events.project_events")
+        alias_events.AttemptMapAbsolutePathToProjectRequest = types.SimpleNamespace
+        alias_events.AttemptMapAbsolutePathToProjectResultSuccess = types.SimpleNamespace
+        alias_bus = types.ModuleType("griptape_nodes.files.workflow_requests")
+        owner = object()
+        alias_node = types.SimpleNamespace(name="MappedDrivePicker", workflow=owner)
+        alias_sidecars = []
+
+        def map_from_alias(workflow, request):
+            assert workflow is owner
+            value = request.absolute_path
+            ref = "{inputs}/" + value.name if value.parent == alias else None
+            return types.SimpleNamespace(mapped_path=ref)
+
+        def resolve_in_alias(media_path):
+            alias_sidecars.append(media_path)
+            return fake_resolve_sidecar_path(media_path)
+
+        def write_in_alias(media_path, content):
+            alias_sidecars.append(media_path)
+            fake_write_sidecar(media_path, content)
+
+        alias_bus.handle_request_in = map_from_alias
+        sidecars = fake_modules["griptape_nodes.retained_mode.file_metadata.sidecar_metadata"]
+        with (patch.dict(sys.modules, {alias_events.__name__: alias_events, alias_bus.__name__: alias_bus}),
+              patch.object(picker, "_picker_project_macro", saved_project_macro),
+              patch.object(FakeProjectFileDestination, "resolve", lambda self: str(alias / project_target.name)),
+              patch.object(sidecars, "_resolve_sidecar_path", resolve_in_alias),
+              patch.object(sidecars, "write_sidecar", write_in_alias)):
+            for slot, actual in ((1, project_target), (2, project_target.with_name("video_1.mp4"))):
+                policy = FakeExistingFilePolicy.OVERWRITE if slot == 1 else FakeExistingFilePolicy.CREATE_NEW
+                control.update(actual=actual, policy=policy)
+                records = []
+                artifact, reference = picker._copy_video_to_griptape_project(
+                    alias_node, source, slot, transaction_records=records,
+                    backup_folder=root / f"alias-backup-{slot}",
+                )
+                assert reference == artifact.value == "{inputs}/" + actual.name
+                assert alias_sidecars[-2:] == [alias / actual.name] * 2
+                assert actual.read_bytes() == source.read_bytes()
+                picker.HMBVideoPickerLibrary._restore_playblast_bundle(records)
+                assert project_target.read_bytes() == b"old-project-video"
+                assert metadata_target.read_bytes() == b"old-project-metadata"
+                if slot == 2:
+                    assert not actual.exists() and not metadata_path_for(actual).exists()
+        control.update(actual=project_target, policy=FakeExistingFilePolicy.OVERWRITE)
+
         # Current hosts require an Engine for both metadata operations. Keep the
         # same copy/rollback checks with positional and keyword-only signatures.
         current_engine = object()
@@ -3280,7 +3333,9 @@ assert "FileDestination.write_bytes(" in project_copy_source
 assert project_copy_source.index(
     "_created_publish_target_record("
 ) < project_copy_source.index(
-    "_call_picker_sidecar_api(_resolve_sidecar_path, actual_target, workflow=workflow)"
+    "project_media.resolve(strict=True) != actual_target"
+) < project_copy_source.index(
+    "_call_picker_sidecar_api(_resolve_sidecar_path, project_media, workflow=workflow)"
 )
 
 for artifact_records in (
