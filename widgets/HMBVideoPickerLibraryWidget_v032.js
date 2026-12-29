@@ -3948,8 +3948,8 @@ function hmbMaskCopyBusy(state, container) {
     || !!container?.__hmbPickerOperationSubmissionPending || !!container?.__hmbOriginalCommandPending;
 }
 
-function hmbMaskCopyScene(state, row) {
-  if (!row || pickerShotStatus(state, row)) return null;
+function hmbMaskCopyScene(state, row, { asSource = false } = {}) {
+  if (!row || (!asSource && pickerShotStatus(state, row))) return null;
   const scene = row.workspace_uuid === state.picker_scene_owner_uuid
     ? state : state.picker_scene_states?.[row.workspace_uuid];
   const receipt = state.read_requests_by_shot?.[row.workspace_uuid];
@@ -3988,7 +3988,7 @@ export function hmbPickerMaskCopyPreview(state, sourceId, targetIds, overwrite =
   const result = { targets: [], skipped: 0, conflicts: 0, count: 0 };
   const rowFor = id => state.picker_shots.find(row => row.workspace_uuid === id);
   const sourceRow = rowFor(sourceId);
-  const source = hmbMaskCopyScene(state, sourceRow);
+  const source = hmbMaskCopyScene(state, sourceRow, { asSource:true });
   if (!source || hmbMaskCopyBusy(state)) return result;
   const snapshot = (row, scene) => ({
     workspace_uuid: row.workspace_uuid, bound_shot_uuid: clean(row.bound_shot_uuid), scene_path: scene.scene_path,
@@ -15462,8 +15462,16 @@ function hmbNativeUiImplementation(container, props) {
     const resolvedActionId = clean(actionId)
       || `${clean(action) || "command"}-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
     const commandPayload = hmbPickerCommandPayload(liveState, payload);
-    const target = liveState.picker_shots.find(row => row.workspace_uuid === (commandPayload.picker_shot_uuid || liveState.active_picker_shot_uuid));
-    if (pickerShotStatus(liveState, target) && !["cancel_generate","cancel_pending","cancel_operation","stop_read","open_log_folder"].includes(action)) {
+    const rowFor = id => liveState.picker_shots.find(row => row.workspace_uuid === id);
+    const target = rowFor(commandPayload.picker_shot_uuid || liveState.active_picker_shot_uuid);
+    // Mask copy carries the read-only source in picker_shot_uuid. Recheck
+    // the actual destinations after flushing any queued widget edits.
+    const blocked = action === "copy_mask_colors"
+      ? !target || target.workspace_uuid !== commandPayload.source?.workspace_uuid
+        || !commandPayload.targets?.length || commandPayload.targets.some(item =>
+          item.workspace_uuid === target.workspace_uuid || !hmbMaskCopyScene(liveState, rowFor(item.workspace_uuid)))
+      : pickerShotStatus(liveState, target) && !["cancel_generate","cancel_pending","cancel_operation","stop_read","open_log_folder"].includes(action);
+    if (blocked) {
       return {command:null, delivered:false, duplicate:true, deliveryPromise:null};
     }
     const command = {
@@ -16635,16 +16643,18 @@ function hmbNativeUiImplementation(container, props) {
       const rows = live.picker_shots;
       const key = JSON.stringify([busy, live.active_picker_shot_uuid, live.channel_uuid, rows.map(row =>
         [row.workspace_uuid, row.bound_shot_uuid, row.number, row.name, pickerShotStatus(live, row),
-         hmbMaskCopyScene(live, row)?.scene_path])]);
+         hmbMaskCopyScene(live, row, { asSource:true })?.scene_path])]);
       if (key !== layoutKey || reset) {
-        const ready = rows.filter(row => hmbMaskCopyScene(live, row));
+        const ready = rows.filter(row => hmbMaskCopyScene(live, row, { asSource:true }));
+        const hasTarget = from => ready.some(row => row !== from && !pickerShotStatus(live, row));
         const selected = ready.find(row => row.workspace_uuid === sourceId)
-          || ready.find(row => row.workspace_uuid === live.active_picker_shot_uuid) || ready[0];
+          || ready.find(row => row.workspace_uuid === live.active_picker_shot_uuid && hasTarget(row))
+          || ready.find(hasTarget) || ready[0];
         layoutKey = key;
         closeMenu();
         overwrite.checked = false;
-        overwrite.disabled = busy || ready.length < 2;
-        source.disabled = busy || ready.length < 2;
+        overwrite.disabled = busy || !hasTarget(selected);
+        source.disabled = busy || !ready.some(hasTarget);
         source.value = selected?.workspace_uuid || "";
         source.textContent = selected ? label(selected) : (en ? "Read a shot first" : "먼저 샷을 읽어 주세요");
         menu.innerHTML = ready.map(row => `<button type="button" data-copy-option="${escapeHtml(row.workspace_uuid)}"

@@ -4324,6 +4324,22 @@ def _original_file_texture_record(file_node):
     }
 
 
+def _original_direct_transparency_record(material):
+    """Read an authored transparency input, never a shader's computed output."""
+    direct = _original_attr_record(material, _ORIGINAL_DIRECT_TRANSPARENCY_ATTRIBUTES)
+    if _original_record_has_signal(direct):
+        return direct
+    # A surfaceShader can have a ramp or file wired directly into
+    # outTransparency, independent of an external node driving outColor.
+    # Preserve that live branch without treating it as inverted opacity.
+    plug = material + ".outTransparency"
+    if _original_plug_exists(plug) and _incoming_source_plugs(plug):
+        wired = _original_attr_record(material, ("outTransparency",))
+        if _original_record_sources(wired):
+            return wired
+    return direct
+
+
 def _original_material_authority_records(material, source_plug=""):
     """Select the exact color/cutout/emission records used by Original."""
     color_attributes = _ORIGINAL_COLOR_INPUT_ATTRIBUTES
@@ -4340,10 +4356,7 @@ def _original_material_authority_records(material, source_plug=""):
     if not color_record:
         color_record = _original_output_color_record(material, source_plug)
 
-    transparency_record = _original_attr_record(
-        material,
-        _ORIGINAL_DIRECT_TRANSPARENCY_ATTRIBUTES,
-    )
+    transparency_record = _original_direct_transparency_record(material)
     if not transparency_record or not (
         transparency_record.get("source")
         or any(transparency_record.get("component_sources") or [])
@@ -5638,7 +5651,7 @@ class _OriginalLambertOverrideController(object):
         if not source or not _original_upstream_plugin_nodes(source):
             return source
         material = source.partition(".")[0]
-        direct = _original_attr_record(material, _ORIGINAL_DIRECT_TRANSPARENCY_ATTRIBUTES)
+        direct = _original_direct_transparency_record(material)
         opacity = _original_attr_record(material, _ORIGINAL_OPACITY_ATTRIBUTES)
         invert = bool(opacity and not _original_record_has_signal(direct))
         record = opacity if invert else direct
@@ -5679,7 +5692,7 @@ class _OriginalLambertOverrideController(object):
             color, shader + ".color", (0.5, 0.5, 0.5),
         )
         texture_count = int(color_mode == "texture")
-        transparency = _original_attr_record(material, _ORIGINAL_DIRECT_TRANSPARENCY_ATTRIBUTES)
+        transparency = _original_direct_transparency_record(material)
         invert_opacity = False
         if not _original_record_has_signal(transparency):
             opacity = _original_attr_record(material, _ORIGINAL_OPACITY_ATTRIBUTES)
@@ -17915,6 +17928,17 @@ def _restore_capture_render_layer(context):
         actual = _clean(
             cmds.editRenderLayerGlobals(query=True, currentRenderLayer=True)
         )
+        # Render Setup can silently redirect a classic scene's layer back
+        # to the default. Retry only an existing, unmanaged legacy layer.
+        if (actual == "defaultRenderLayer" and previous != actual
+                and setup is None and cmds.objExists(previous)
+                and cmds.nodeType(previous) == "renderLayer"):
+            from maya.app.renderSetup.model import legacyRenderLayer
+            if legacyRenderLayer.renderSetupLayer(previous) is None:
+                legacyRenderLayer.makeVisible(previous)
+                actual = _clean(
+                    cmds.editRenderLayerGlobals(query=True, currentRenderLayer=True)
+                )
         if actual != previous:
             raise RuntimeError(
                 "Expected legacy layer {0}, read back {1}.".format(previous, actual)

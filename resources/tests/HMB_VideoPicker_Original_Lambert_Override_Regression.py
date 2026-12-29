@@ -318,6 +318,9 @@ class FakeMaterialCmds(types.ModuleType):
             value = self.connections.get(str(target))
             return [value] if value else []
         prefix = str(target) + "."
+        if _kwargs.get("connections"):
+            return [plug for dest, src in sorted(self.connections.items())
+                    if dest.startswith(prefix) for plug in (dest, src)]
         return sorted(
             source_plug
             for destination_plug, source_plug in self.connections.items()
@@ -532,6 +535,45 @@ class FakeMaterialCmds(types.ModuleType):
         for target, source in list(self.connections.items()):
             if target.startswith(node + ".") or source.startswith(node + "."):
                 self.connections.pop(target, None)
+
+
+def check_wired_surface_cutout():
+    # External color correction must not obscure a native, animated alpha ramp.
+    for provider in ("unknown", "RedshiftColorCorrection"):
+        fake = FakeMaterialCmds()
+        fake.node_types.update({"Card": "surfaceShader", "Tint": provider,
+                                "Coverage": "ramp", "Placement": "place2dTexture"})
+        fake.connections.update({"Card.outColor": "Tint.outColor",
+                                 "Card.outTransparency": "Coverage.outColor",
+                                 "Coverage.uvCoord": "Placement.outUV"})
+        fake.attr_types.update({"Card.outColor": "float3", "Card.outTransparency": "float3",
+                                "Coverage.outColor": "float3", "Placement.outUV": "float2"})
+        fake.values["Card.outTransparency"] = [(0.0, 0.0, 0.0)]
+        with mock.patch.object(runner, "cmds", fake):
+            controller = runner._OriginalLambertOverrideController({}, material_pass_only=True)
+            before = dict(fake.connections)
+            alpha = runner._material_cutout_evidence("Card")
+            assert alpha["source_plug"] == "Card.outTransparency"
+            native = controller._native_coverage_source(alpha["source_plug"])
+            assert native != alpha["source_plug"] and not runner._original_upstream_plugin_nodes(native)
+            assert fake.connections[native.partition(".")[0] + ".transparency"] == "Coverage.outColor"
+            assert fake.connections["Coverage.uvCoord"] == "Placement.outUV"
+            controller.finish()
+            assert fake.connections == before
+            # An evaluated output with no input wire cannot replace authored coverage.
+            del fake.connections["Card.outTransparency"]
+            fake.values["Card.outTransparency"] = [(0.5, 0.5, 0.5)]
+            assert not runner._original_direct_transparency_record("Card")
+            try:
+                runner._OriginalLambertOverrideController({}, material_pass_only=True)._native_coverage_source(
+                    "Card.outTransparency")
+            except RuntimeError as exc:
+                assert "Cannot read authored cutout alpha" in str(exc)
+            else:
+                raise AssertionError("Computed transparency was treated as an authored input")
+
+
+check_wired_surface_cutout()
 
 
 def original_connections(fake: FakeMaterialCmds) -> dict[str, str]:

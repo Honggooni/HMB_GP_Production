@@ -16,6 +16,7 @@ import tempfile
 import time
 import types
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 RUNNER_PATH = ROOT / "resources/maya/HMB_Maya_Background_Preview.py"
@@ -142,6 +143,44 @@ except RuntimeError as exc:
 else:
     raise AssertionError("A failed layer restoration must not publish success.")
 assert context["report"]["restore_ok"] is False
+
+# A classic .mb can open on an unmanaged render layer even in Render Setup
+# mode. The public switch then silently redirects to the default layer.
+class RedirectedLayerCmds(LayerCmds):
+    def objExists(self, name):
+        return name == "Original" or super().objExists(name)
+
+    def editRenderLayerGlobals(self, query=False, currentRenderLayer=None):
+        if currentRenderLayer == "Original":
+            currentRenderLayer = "defaultRenderLayer"
+        return super().editRenderLayerGlobals(query, currentRenderLayer)
+
+
+for managed, effective in ((False, True), (False, False), (True, True)):
+    runner.cmds = commands = RedirectedLayerCmds()
+    context = runner._apply_capture_render_layer()
+    retries = []
+
+    def make_visible(layer):
+        retries.append(layer)
+        if effective:
+            commands.current = layer
+
+    model = types.ModuleType("maya.app.renderSetup.model")
+    model.legacyRenderLayer = types.SimpleNamespace(
+        renderSetupLayer=lambda _: "managed" if managed else None,
+        makeVisible=make_visible,
+    )
+    with patch.dict(sys.modules, {model.__name__: model}):
+        try:
+            runner._restore_capture_render_layer(context)
+        except RuntimeError as exc:
+            assert "Expected legacy layer Original" in str(exc)
+        else:
+            assert commands.current == "Original"
+    assert retries == ([] if managed else ["Original"])
+    assert context["report"]["restore_ok"] == (effective and not managed)
+    assert context["report"]["restored"] == (effective and not managed)
 runner.cmds = original_cmds
 
 with tempfile.TemporaryDirectory(prefix="hmb_layer_output_") as temporary:

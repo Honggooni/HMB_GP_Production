@@ -7616,7 +7616,7 @@ def _apply_picker_mask_copy(node, state: Dict[str, Any], payload: Dict[str, Any]
     scenes = state.get("picker_scene_states", {})
     visited = set()
 
-    def validated_scene(spec):
+    def validated_scene(spec, *, read_only=False):
         if not isinstance(spec, dict):
             raise ValueError(stale)
         uid = _uuid_text(spec.get("workspace_uuid"))
@@ -7640,15 +7640,18 @@ def _apply_picker_mask_copy(node, state: Dict[str, Any], payload: Dict[str, Any]
                for path in (scene.get("scene_draft_path"), scene.get("scene_request_path"),
                             metadata.get("scene_path"), (receipt or {}).get("scene_path"))):
             raise ValueError(stale)
-        channel = state.get("channel_uuid")
-        _shot_routing.assert_shot_editable(
-            node, channel or node._hmb_picker_publisher_uuid,
-            shot.get("bound_shot_uuid") if channel else uid,
-        )
+        # Generator owns writes only. The source is read from the validated
+        # snapshot and cannot reappear as a destination (visited).
+        if not read_only:
+            channel = state.get("channel_uuid")
+            _shot_routing.assert_shot_editable(
+                node, channel or node._hmb_picker_publisher_uuid,
+                shot.get("bound_shot_uuid") if channel else uid,
+            )
         visited.add(uid)
         return uid, scene
 
-    source_id, source = validated_scene(payload.get("source"))
+    source_id, source = validated_scene(payload.get("source"), read_only=True)
     targets = payload.get("targets")
     if (payload.get("picker_shot_uuid") != source_id or not isinstance(targets, list)
             or not 0 < len(targets) < SHOT_ROUTING_MAX_SHOTS):

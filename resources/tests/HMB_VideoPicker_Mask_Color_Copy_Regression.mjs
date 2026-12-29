@@ -69,7 +69,10 @@ for (const status of ["queued", "running", "failed", "cancelled"]) {
 assert.equal(preview({...state, read_requests_by_shot:{[ids[0]]:{status:"complete",scene_path:scenes[0].scene_path}}}).count, 11);
 assert.equal(preview({...state, read_requests_by_shot:{[ids[0]]:{status:"complete",scene_path:"C:/other.ma"}}}).count, 0);
 assert.equal(preview({...state, read_requests_by_shot:{[ids[1]]:{status:"complete",scene_path:"C:/other.ma"}}}).count, 7);
-assert.equal(preview({...state, shot_edit_locks:[{channel_uuid:state.channel_uuid, shot_uuid:ids[2]}]}).count, 7);
+const lock = shot_uuid => ({channel_uuid:state.channel_uuid, shot_uuid});
+assert.deepEqual(preview({...state, shot_edit_locks:[lock(ids[0])]}), reviewed);
+assert.equal(preview({...state, shot_edit_locks:[lock(ids[0]), lock(ids[2])]}).count, 7);
+assert.equal(preview({...state, shot_edit_locks:ids.map(lock)}, true).count, 0);
 assert.equal(preview({...state, scene_draft_path:"C:/changed.ma"}).count, 7);
 assert.equal(JSON.stringify(state), original);
 
@@ -129,8 +132,23 @@ with_copy = copy.deepcopy(start)
 assert p._apply_picker_mask_copy(node, with_copy, overwrite["payload"]) == 14
 hero = with_copy["slot_assignments"][0]["bindings"][0]
 assert hero["color"] == "Red" and hero["reference_file"] == "1.ma" and hero["maya_uuid"].startswith("id-1-")
-result = send(cmd, "copy")
-assert "11" in result["message"], result["message"]
+# Render ownership permits reading the source, never writing a locked target.
+from unittest.mock import patch
+def render_lock(uid):
+    return {"channel_uuid":start["channel_uuid"], "shot_uuid":uid}
+locks = [render_lock(ids[0])]
+with patch.object(p._shot_routing, "shot_edit_locks", return_value=locks):
+    locks.append(render_lock(ids[4]))
+    unchanged(cmd, "last-target-locked")
+    unchanged(overwrite, "last-target-locked-overwrite")
+    locks.pop()
+    stale = copy.deepcopy(cmd)
+    stale["payload"]["targets"][0]["pairs"][0]["source_uuid"] = "stale"
+    unchanged(stale, "locked-source-stale")
+    result = send(cmd, "copy")
+    assert "11" in result["message"], result["message"]
+    assert result["videos"] == start["videos"]
+    assert result["picker_shots"][0] == start["picker_shots"][0]
 assert result["active_picker_shot_uuid"] == ids[1]
 assert result["slot_assignments"] == result["picker_scene_states"][ids[1]]["slot_assignments"]
 for uid in (ids[0], ids[3]):
@@ -237,7 +255,25 @@ try {
   await chooseSource(ids[0]);
   assert.ok(await target(ids[1]).isEnabled());
   assert.equal(await targets.locator("button:enabled").count(), 1);
-  await publishRead(12, false, {});
+  const publishLocks = (revision, locked, receipts = {}) => page.evaluate(value => window.controller.update({value}), {
+    ...state, state_revision:revision, state_published_at_ms:Date.now()+revision,
+    picker_shot_status_revision:revision, shot_edit_locks:locked.map(lock), verified_shots:[], read_requests_by_shot:receipts,
+  });
+  await publishLocks(12, ids);
+  assert.ok(await source.isDisabled());
+  assert.equal(await targets.locator("button:enabled").count(), 0);
+  // Only Shot 2 is writable. Shot 1 must still be a usable source.
+  await publishLocks(13, [ids[0]], {...failed,[ids[1]]:{status:"complete",scene_path:scenes[1].scene_path}});
+  assert.ok(await source.isEnabled());
+  await chooseSource(ids[0]);
+  await target(ids[1]).click();
+  assert.ok(await apply.isEnabled());
+  await publishLocks(14, [ids[0],ids[1]]);
+  assert.ok(await target(ids[1]).isDisabled());
+  assert.ok(await apply.isDisabled());
+  await chooseSource(ids[2]);
+  assert.ok(await target(ids[0]).isDisabled());
+  await publishLocks(15, []);
   await chooseSource(ids[0]);
   assert.equal(await targets.locator("input, select").count(), 0);
   assert.equal(await targets.locator("button").count(), 5);
@@ -319,6 +355,8 @@ try {
   assert.ok(await source.isDisabled());
   assert.equal(await overwrite.isChecked(), false);
   await file.evaluate((el, value) => { el.value = value; el.dispatchEvent(new Event("input", {bubbles:true})); }, initialFile);
+  // Keep the source locked through the actual bridge dispatch.
+  await publishLocks(16, [ids[0]]);
   await chooseSource(ids[0]);
   assert.equal(await selected.count(), 0);
   for (const row of reviewed.targets) await target(row.workspace_uuid).click();
@@ -333,6 +371,8 @@ try {
   const messages = await page.evaluate(() => window.commands);
   assert.equal(messages.length, 1);
   assert.equal(messages[0].action, "copy_mask_colors");
+  assert.equal(messages[0].payload.picker_shot_uuid, ids[0]);
+  assert.deepEqual(messages[0].payload.source, reviewed.source);
   assert.deepEqual(messages[0].payload.targets, reviewed.targets);
   assert.ok(await source.isDisabled());
   assert.ok(await apply.isDisabled());
