@@ -18,7 +18,10 @@ try{
  await page.route('**/*',route=>{receipt.external_requests++;return route.abort();});
  await page.setContent('<!doctype html><style>body{margin:20px}.react-flow__node{width:700px}.field{height:36px}</style><section id="sdk" class="react-flow__node"><div id="header" data-parameter-name="HMB_AGENT_UI"></div></section><section id="other" class="react-flow__node"><div id="other-header" data-parameter-name="HMB_AGENT_UI"></div></section>');
  await page.evaluate(async code=>{
-  window.widget=await import(`data:text/javascript;base64,${btoa(unescape(encodeURIComponent(code)))}`);
+  const url=`data:text/javascript;base64,${btoa(unescape(encodeURIComponent(code)))}`;
+  window.widget=await import(url);
+  // Desktop may import each parameter in a separate WidgetLoader.
+  window.rowModules=await Promise.all([1,2,3,4,5].map(n=>import(url+'#row'+n)));
   window.sdk=document.querySelector('#sdk');window.header=document.querySelector('#header');window.otherHeader=document.querySelector('#other-header');
   window.catalog={schema:'hmb-shot-routing-catalog',version:1,publisher_instance_uuid:'private-publisher',channel_uuid:'shared-channel',generation:1,metadata_sha256:'a'.repeat(64),shots:[1,2,3,4,5].map(number=>({shot_uuid:`shot-${number}`,number,name:`Authored asset ${number}`,revision:1}))};
   window.selected=1;window.acks={};window.calls=[];window.requests=[];
@@ -31,24 +34,34 @@ try{
   window.rows=catalog.shots.map(shot=>{const row=document.createElement('div');row.id=`row${shot.number}`;row.setAttribute('data-parameter-name',`HMB_AGENT_SHOT_ROW_${shot.number}`);sdk.append(row);return row;});
   window.fields=Array.from({length:22},(_,i)=>{const field=document.createElement('div');field.id=`native-${i}`;field.className='field';field.setAttribute('data-parameter-name',`native-${i}`);field.textContent=`Native parameter ${i}`;return field;});
   fields[0].innerHTML='<input id="native-input" value="Preserved native input">';
-  sdk.append(...fields);window.handles=rows.map((row,i)=>widget.default(row,rowProps(i+1)));
+  sdk.append(...fields);window.handles=rows.map((row,i)=>rowModules[i].default(row,rowProps(i+1)));
   window.reorder=()=>{sdk.append(header,...rows.slice(0,selected),...fields,...rows.slice(selected));};reorder();
   window.ack=index=>{const {next,resolve}=requests[index];selected=next.shot.number;acks[selected]=next.action.request_id;handles.forEach((handle,i)=>handle.update(rowProps(i+1)));headerHandle.update(headerProps(selected));reorder();resolve();};
   window.originalHeader=header.querySelector('.hmb-agent-dashboard');window.originalLabel=originalHeader.querySelector('.agent-heading b');window.originalRows=rows.map(row=>row.firstElementChild);window.originalFields=[...fields];window.originalInput=document.querySelector('#native-input');
   window.snapshot=()=>({title:originalLabel.textContent,theme:originalHeader.getAttribute('data-shot-number'),accent:getComputedStyle(originalHeader).getPropertyValue('--hmb-shot-accent').trim(),header_top:originalHeader.getBoundingClientRect().top,header_height:originalHeader.getBoundingClientRect().height,node_height:sdk.getBoundingClientRect().height,other_theme:otherHeader.querySelector('.hmb-agent-dashboard').getAttribute('data-shot-number')});
  },source);
- const initial=await page.evaluate(()=>snapshot());
+ const initial=await page.evaluate(()=>{window.initialRow=rowProps(1);return snapshot();});
  const immediate=await page.evaluate(()=>{rows[3].querySelector('.agent-shot-tab').click();return snapshot();});
  assert.equal(immediate.theme,'4');assert.equal(immediate.accent,'#8B5CF6');assert.equal(immediate.title,initial.title);assert.equal(immediate.header_top,initial.header_top);assert.equal(immediate.header_height,64);assert.equal(immediate.node_height,initial.node_height);assert.equal(immediate.other_theme,'5');
  await page.waitForFunction(()=>calls.length===1);
- await page.evaluate(()=>{headerHandle.update(headerProps(1));otherHandle.update(headerProps(5));});
+ await page.evaluate(()=>{headerHandle.update({...headerProps(1),disabled:true});otherHandle.update(headerProps(5));});
+ assert.deepEqual(await page.evaluate(()=>rows.flatMap((row,i)=>row.querySelector('[aria-pressed=true]')?[i+1]:[])),[4]);
  assert.equal(await page.evaluate(()=>snapshot().theme),'4');
  receipt.cases.push('Selecting Shot 4 immediately changes only the fixed AG header color; stale header props and a different node with the same channel cannot undo or adopt it');
  await page.evaluate(()=>ack(0));
  const ordered=await page.evaluate(()=>({ids:Array.from(sdk.children).map(item=>item.id),snapshot:snapshot(),header:header.querySelector('.hmb-agent-dashboard')===originalHeader,input:document.querySelector('#native-input')===originalInput}));
  assert.deepEqual(ordered.ids,['header','row1','row2','row3','row4',...Array.from({length:22},(_,i)=>`native-${i}`),'row5']);assert.equal(ordered.header,true);assert.equal(ordered.input,true);assert.equal(ordered.snapshot.node_height,initial.node_height);
- await page.evaluate(()=>headerHandle.update(headerProps(1)));
- assert.equal(await page.evaluate(()=>snapshot().theme),'4');
+ const initialReplay=await page.evaluate(async()=>{
+  headerHandle.update(headerProps(1));
+  handles[0].update(initialRow);
+  await new Promise(requestAnimationFrame);
+  const active=rows.flatMap((row,i)=>row.querySelector('[aria-pressed=true]')?[i+1]:[]);
+  const theme=snapshot().theme;
+  handles[0].update(rowProps(1));
+  return {active,theme};
+ });
+ assert.deepEqual(initialReplay,{active:[4],theme:'4'});
+ receipt.cases.push('Independent widget imports share selection through the initial row echo with no request ID.');
  receipt.cases.push('Canonical SDK order remains header, Shots 1–4, one original native form, Shot 5; late header-only props cannot flash the confirmed color backwards');
  const stable=await page.evaluate(async()=>{
   headerHandle.update(headerProps(selected));handles.forEach((handle,i)=>handle.update(rowProps(i+1)));await Promise.resolve();
@@ -90,11 +103,21 @@ try{
    sample();
    handles[previous-1].update(rowProps(previous));
    headerHandle.update(headerProps(selected));reorder();request.resolve();
+   // A previously selected row can arrive again after its deselection. Its
+   // per-shot request ID survives deselection (or is empty on the initial row).
+   stale.value.shot_edit_locks=[stale.value.shot];
+   handles[previous-1].update(stale);
+   await new Promise(requestAnimationFrame);
+   sample();
+   if(rows[previous-1].querySelector('.agent-shot-row').dataset.renderLocked!=='true')
+    throw new Error('Selection filtering discarded a render lock');
+   handles[previous-1].update(rowProps(previous));
+   handles[n-1].update(rowProps(n));sample();
   }
   peerHandle.cleanup();peer.remove();
   return {writes:calls.length-before,snapshots};
  });
- assert.deepEqual(outOfOrder,{writes:2,snapshots:[1,1,1,4,4,4].map(n=>[[n],'true',String(n)])});
+ assert.deepEqual(outOfOrder,{writes:2,snapshots:[1,1,1,1,1,4,4,4,4,4].map(n=>[[n],'true',String(n)])});
  receipt.cases.push('Selection ACK before the previous row clears keeps one page per Agent, including when another Agent shares the channel');
  const styles=await page.evaluate(async code=>{
   // A separate import models a second WidgetLoader. Its row must also work
@@ -172,7 +195,7 @@ try{
   const props=n=>({value:{...rowValue(n),selected:current===n,expanded:current===n,request_id:'',
     display_page:{prompt:'Prompt '+n}},onChange:next=>{request=next;},
     onLiveChange:page=>{input.value=page.prompt??('Prompt '+current);}});
-  const main=widget.default(top,headerProps(1)),controls=tabs.map((tab,i)=>widget.default(tab,props(i+1)));
+  const main=widget.default(top,headerProps(1)),controls=tabs.map((tab,i)=>rowModules[i].default(tab,props(i+1)));
   const copies=mirrors.map((mirror,i)=>widget.default(mirror,props(i+1)));
   const inspect=n=>[form.getBoundingClientRect().top===tabs[n-1].getBoundingClientRect().bottom,
     input.value,form.previousElementSibling===tabs[current-1],input===form.querySelector('input'),
@@ -221,10 +244,13 @@ try{
   const releases=[],samples=[],ids={};
   const clean=()=>[...stack.children].every(el=>!el.style.order&&!el.style.marginBlockEnd);
   const paint=()=>{field.value=live??text(committed);};
+  const position=n=>{
+   tabs[n-1].after(body,output);
+   for(const el of stack.children)el.style.marginBottom=el===stack.lastElementChild?'0px':'4px';
+  };
   const commit=()=>{
    committed=current;
-   tabs[current-1].after(body,output);
-   for(const el of stack.children)el.style.marginBottom=el===stack.lastElementChild?'0px':'4px';
+   position(current);
    paint();
   };
   stack.append(...tabs);commit();
@@ -237,6 +263,7 @@ try{
    output.getBoundingClientRect().top-stack.getBoundingClientRect().top,
    body.getBoundingClientRect().top-tabs[n-1].getBoundingClientRect().bottom];
   for(const n of [2,3,4,5,1,5,4,2]){
+   const previous=current;
    click(n);const preview=inspect(n);
    current=n;ids[n]=request.action.request_id;
    controls.forEach((h,i)=>h.update(props(i+1)));
@@ -244,7 +271,11 @@ try{
    await new Promise(requestAnimationFrame);
    const ack=inspect(n);
    commit();await Promise.resolve();
-   samples.push({n,preview,ack,final:inspect(n),clean:clean()});
+   const first=inspect(n);
+   position(previous);await new Promise(requestAnimationFrame);
+   const replay=inspect(n);
+   position(current);await new Promise(requestAnimationFrame);
+   samples.push({n,preview,ack,first,replay,final:inspect(n),clean:clean()});
   }
   click(5);
   const denied=props(5);
@@ -257,14 +288,15 @@ try{
   return {samples,releases,rollback,disposed};
  });
  const expectedOutput=n=>[n===3?'':'Result '+n,true,134,n*46+194,4];
- for(const {n,preview,ack,final,clean} of outputSwitch.samples){
-  for(const sample of [preview,ack,final])assert.deepEqual(sample,expectedOutput(n));
+ for(const {n,preview,ack,first,replay,final,clean} of outputSwitch.samples){
+  for(const sample of [preview,ack,first,replay,final])assert.deepEqual(sample,expectedOutput(n));
   assert.ok(clean);
  }
  assert.deepEqual(outputSwitch.releases,Array(10).fill(true),'release each preview once after restoring SDK spacing');
  assert.deepEqual(outputSwitch.rollback,expectedOutput(2));
  assert.deepEqual(outputSwitch.disposed,expectedOutput(2));
  receipt.cases.push('FINAL TEXT retains the exact output and geometry across preview, earlier row ACK and native commit, including the last tab and an empty result.');
+ receipt.cases.push('Native order replay does not shift the editor across eight switches in both directions, including Shot 05.');
  const checkNativePair=async publication=>{
   const fractional=publication==='fractional';
   const delayed=publication.startsWith('delay-') ? publication.slice(6) : '';
@@ -391,7 +423,9 @@ try{
   }
   // An SDK echo restores the old output for a frame after the initial match.
   native[1].value=text(3,1);await frame();
-  native[1].value=text(2,1);await frame();projected.push(inspect());
+  // The old structural order can echo separately from the text, too.
+  current=2;position();native[1].value=text(2,1);await frame();sample();projected.push(inspect());
+  current=3;position();await frame();sample();
   native[1].value=text(3,1);await frame();await frame();await frame();
   sample();const committed=inspect();
   tabs[1].querySelector('.agent-shot-tab').click();

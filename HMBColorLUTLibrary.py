@@ -2636,6 +2636,11 @@ class HMBColorLUTLibrary(DataNode):
                             (export_context and _confirmed_publication(export_context,
                                 _read_upload_receipt(export_context["receipt_id"])))):
                         view["published_shot"] = {"channel_uuid": context["channel_uuid"], "shot_uuid": context["shot_uuid"]}
+                    # Only the local source check is shared by all export destinations.
+                    # An original's server eligibility need not match an edited MOV or My Box.
+                    if local_error:
+                        view["source_blocked"] = True
+                        LOGGER.warning("Color LUT upload stopped before encoding (source eligibility)")
                     if context.get("upload_destination_issue") and not (complete or pending):
                         view.update(enabled=False, phase="unavailable", reason=context["upload_destination_issue"])
                     changed = (view != self._web_upload or bool(context) != bool(old_context.get("bridge"))
@@ -3215,7 +3220,7 @@ class HMBColorLUTLibrary(DataNode):
         self._web_upload_worker.start()
         self._publish()
 
-    def _status(self, phase: str, message: str = "", progress: float = 0) -> None:
+    def _status(self, phase: str, message: str = "", progress: float = 0, *, upload_stage: str = "") -> None:
         with self._lock:
             if self._hmb_color_lut_state["language"] == "ko":
                 message = {"Loading video…": "영상을 불러오는 중…", "Processing original source…": "원본 영상 처리 중…",
@@ -3223,7 +3228,12 @@ class HMBColorLUTLibrary(DataNode):
                     "Preset deleted.": "프리셋을 삭제했습니다.",
                     "A local operation is already running.": "로컬 작업이 이미 진행 중입니다."}.get(message, message)
             status = {"phase": phase, "message": message, "progress": progress}
-            if status == self._hmb_color_lut_state["status"]:
+            if upload_stage:
+                # Two different clicks can fail for the same reason. Acknowledge
+                # each revision so the second click cannot stay pending in the UI.
+                status["upload_stage"] = upload_stage
+                LOGGER.warning("Color LUT upload stopped before encoding (%s)", upload_stage)
+            elif status == self._hmb_color_lut_state["status"]:
                 return
             self._hmb_color_lut_state["status"] = status
         self._publish()
@@ -4117,6 +4127,8 @@ class HMBColorLUTLibrary(DataNode):
                 self._upload_picker_id = picker_id
                 self._upload_picker_open = True
                 if opening:
+                    if state["status"].get("upload_stage"):
+                        state["status"] = {"phase": "idle", "message": "", "progress": 0}
                     self._web_upload_probe_key = ""
                     if self._web_upload["phase"] not in {"uploading", "unknown", "absent", "media_retry", "complete"}:
                         self._web_upload = {"enabled": False, "phase": "idle", "reason": ""}
@@ -4166,8 +4178,13 @@ class HMBColorLUTLibrary(DataNode):
             if action in {"export_upload", "upload_web"}:
                 readiness = self._upload_projection()
                 if readiness.get("phase") in {"checking", "delayed", "offline", "auth_required"} or (
-                        self._upload_picker_open and readiness.get("phase") == "idle"):
-                    self._status("error", readiness.get("reason") or _UPLOAD_CHECKING)
+                        self._upload_picker_open and (readiness.get("phase") == "idle" or readiness.get("source_blocked"))):
+                    # A confirmation can race the probe's reply. Keep the draft
+                    # unchanged and make the rejection visible even to a newer widget.
+                    revision = authored.get("revision") if isinstance(authored, Mapping) else None
+                    if type(revision) is int and 0 <= revision < 2**53 - 1:
+                        self._hmb_color_lut_state["revision"] = max(captured["revision"], revision) + 1
+                    self._status("error", readiness.get("reason") or _UPLOAD_CHECKING, upload_stage="eligibility")
                     return
                 self._close_upload_picker(submitting=True)
             if action == "select_upload_group" and any(
@@ -4354,7 +4371,7 @@ class HMBColorLUTLibrary(DataNode):
                     captured["cut_render"]=self._hmb_color_lut_state["cut_render"]=spec
                     self._remember_selection()
                 except ValueError as exc:
-                    self._status("error",str(exc))
+                    self._status("error", str(exc), upload_stage="selection" if action == "export_upload" else "")
                     return
             if action=="browse_video" and value.get("gallery") is True:
                 captured["_add_gallery"]=True
@@ -4366,7 +4383,7 @@ class HMBColorLUTLibrary(DataNode):
                     try:
                         captured["_sound_snapshot"] = self._capture_sound_snapshot(captured)
                     except Exception as exc:
-                        self._status("error", str(exc))
+                        self._status("error", str(exc), upload_stage="audio" if action == "export_upload" else "")
                         return
                 if action == "export_upload":
                     retry = captured.get("result", {}).get("review_media_retry", {})
@@ -4379,7 +4396,7 @@ class HMBColorLUTLibrary(DataNode):
                         if CODEC_EXTENSIONS[captured["output"]["codec"]] != ".mov":
                             raise ValueError(_MOV_UPLOAD_NOTICE)
                     except Exception as exc:
-                        self._status("error", str(exc))
+                        self._status("error", str(exc), upload_stage="source")
                         return
                     captured["_upload_chain"] = {"stamp": self._export_operation_stamp(captured),
                         "source_token": self._source_token, "route_epoch": self._web_upload_epoch}
@@ -4388,7 +4405,8 @@ class HMBColorLUTLibrary(DataNode):
                 try:
                     captured["data_directory"] = str(_workflow_data_directory())
                 except Exception as exc:
-                    self._status("error", f"Unable to resolve the workflow data folder: {exc}")
+                    self._status("error", f"Unable to resolve the workflow data folder: {exc}",
+                                 upload_stage="workflow" if action == "export_upload" else "")
                     return
                 if action == "export" and not local_only:
                     try:

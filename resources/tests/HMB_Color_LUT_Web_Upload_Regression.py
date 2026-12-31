@@ -463,6 +463,62 @@ class ColorLUTUploadRegression(unittest.TestCase):
                 get.assert_not_called()
                 self.assertEqual(self.node._upload_projection()["phase"], "idle")
 
+    def test_source_rejected_in_picker_never_commits_cut_or_dispatches(self):
+        state = self.node._hmb_color_lut_state
+        target._cut_update(state, target._cut_entry(state["source"], state["shot"]), primary=True)
+        with mock.patch.object(self.node, "_schedule_manual_projects"), \
+             mock.patch.object(self.generator, "_hmb_generated_video_source_snapshot", return_value={}), \
+             mock.patch.object(self.node, "_run_command") as encode, \
+             mock.patch.object(self.node, "_upload_request") as send:
+            self.node._command(dict(id="open", action="refresh_upload_projects", picker_open=True, picker_id="draft"))
+            self.fixture.drain()
+            view = self.node._upload_projection()
+            self.assertEqual(view["phase"], "unavailable")
+            self.assertIn("Generator", view["reason"])
+            # A delayed click from the prior ready display must fail before the edit is applied.
+            self.node._command(dict(id="confirm", action="export_upload", picker_id="draft", cut_scope="all",
+                                    cut_name="rejected", state=copy.deepcopy(state)))
+            self.fixture.drain()
+            self.assertFalse(state.get("cut_render"))
+            self.assertEqual(state["status"]["message"], view["reason"])
+            self.assertEqual(state["status"]["upload_stage"], "eligibility")
+            self.assertTrue(self.node.publish_update_to_parameter.call_args.args[1]["web_upload"]["source_blocked"])
+            encode.assert_not_called()
+            send.assert_not_called()
+        with mock.patch.object(self.node, "_schedule_manual_projects"), mock.patch.object(self.node, "_upload_request") as send:
+            self.node._command(dict(id="retry", action="refresh_upload_projects", picker_open=True, picker_id="next"))
+            self.fixture.drain()
+            published = self.node.publish_update_to_parameter.call_args.args[1]
+            self.assertEqual(published["web_upload"]["phase"], "ready")
+            self.assertNotIn("source_blocked", published["web_upload"])
+            self.assertNotIn("upload_stage", published["status"])
+            send.assert_not_called()
+
+    def test_repeat_error_after_confirmation_always_reports_current_revision(self):
+        state = self.node._hmb_color_lut_state
+        target._cut_update(state, target._cut_entry(state["source"], state["shot"]), primary=True)
+        self.assertFalse(state["audio_mix"]["enabled"])
+        with mock.patch.object(self.node, "_run_command") as encode, \
+             mock.patch.object(self.node, "_upload_request") as send:
+            for i in range(2):
+                self.ready()
+                self.node.publish_update_to_parameter.reset_mock()
+                authored = copy.deepcopy(state)
+                authored["revision"] += 1
+                with mock.patch.object(self.generator, "_hmb_generated_video_source_snapshot", return_value={}):
+                    self.node._command(dict(id=f"changed-{i}", action="export_upload", cut_scope="all",
+                                            cut_name="current", state=authored))
+                self.fixture.drain()
+                self.node.publish_update_to_parameter.assert_called()
+                published = self.node.publish_update_to_parameter.call_args.args[1]
+                self.assertGreaterEqual(published["revision"], authored["revision"])
+                self.assertEqual(published["status"]["phase"], "error")
+                self.assertIn("Generator", published["status"]["message"])
+                self.assertEqual(published["status"]["upload_stage"], "source")
+                self.assertNotIn("upload_operation", published)
+            encode.assert_not_called()
+            send.assert_not_called()
+
     def test_auth_refusal_blocks_confirmation_before_encode_and_allows_reopen(self):
         from _hmb_broker_transport import _BrokerAuthenticationError
         state = self.node._hmb_color_lut_state

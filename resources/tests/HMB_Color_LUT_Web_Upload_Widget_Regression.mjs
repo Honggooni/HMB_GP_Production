@@ -474,7 +474,15 @@ try {
     await send.dispatchEvent("click");
     assert.equal(await writes(), beforeProbe);
   }
-  await setState(bound, 235);
+  const invalidSource = "현재 보정 영상의 Generator·Task·샷 정보가 일치하지 않습니다.";
+  await setState({...bound, web_upload:{enabled:false,phase:"unavailable",source_blocked:true,reason:invalidSource}}, 235);
+  assert.ok(await send.isDisabled(), "A rejected source must not close the picker or start encoding");
+  assert.equal(await picker.locator("[role=status]").textContent(), invalidSource);
+  assert.equal(await probeNotice.textContent(), invalidSource);
+  await send.dispatchEvent("click");
+  assert.equal(await picker.locator("output").textContent(), draftName);
+  assert.equal(await writes(), beforeProbe);
+  await setState(bound, 236);
   assert.equal(await probeNotice.textContent(), "");
   assert.equal(await picker.locator("[role=status]").textContent(), "");
   assert.ok(await send.isEnabled());
@@ -484,6 +492,19 @@ try {
   assert.equal((await last("export_upload")).cut_name, draftName);
   assert.equal(await actionCount("dismiss_upload_picker"), stops);
   assert.equal(await actionCount("refresh_upload_projects"), beforeIdle + 1, "Updates do not start more checks");
+
+  // The Generator may change after the final click, while the picker is closing.
+  await setState({...bound,status:{phase:"error",message:invalidSource,upload_stage:"source"}}, 237);
+  assert.ok(await outputButton.isEnabled(), "Retry still opens the picker");
+  assert.ok(await probeNotice.isVisible());
+  assert.equal(await probeNotice.textContent(), invalidSource);
+  assert.equal(await probeNotice.getAttribute("data-probe"), "error");
+  await setState({...bound,language:"ko",status:{phase:"error",message:"Unable to resolve the workflow data folder: internal detail",upload_stage:"workflow"}}, 238);
+  assert.match(await probeNotice.textContent(), /워크플로 저장 폴더/);
+  assert.doesNotMatch(await probeNotice.textContent(), /internal detail/);
+  await setState({...bound,status:{phase:"working",message:"원본 영상 처리 중…"}}, 239);
+  assert.equal(await probeNotice.textContent(), "");
+  assert.equal(await writes(), beforeProbe + 1, "Never automatically resend a confirmed request");
 
   await setState({...manual,web_upload:{enabled:false,phase:"delayed",reason:"응답 지연 · 자동 재확인 중"}}, 240);
   await open();

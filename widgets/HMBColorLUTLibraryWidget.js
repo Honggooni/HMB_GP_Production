@@ -134,11 +134,13 @@ export function hmbColorLUTState(input = {}) {
     audio_mix: { enabled: record(s.audio_mix).enabled === true, original_audio: record(s.audio_mix).original_audio === "mute" ? "mute" : "preserve", source: record(s.audio_mix).source === "rendered" ? "rendered" : "current" },
     sound: { connected: record(s.sound).connected === true, revision: clean(record(s.sound).revision, 128) },
     output: { codec: ["hevc10", "prores", "ffv1"].includes(output.codec) ? output.codec : "hevc10", manual_output_enabled: output.manual_output_enabled === true, path: clean(output.path) },
-    status: { phase: clean(status.phase, 40) || "idle", message: clean(status.message), progress: clamp(finite(status.progress)) },
+    status: { phase: clean(status.phase, 40) || "idle", message: clean(status.message), progress: clamp(finite(status.progress)),
+      ...(status.phase === "error" && status.upload_stage ? {upload_stage: clean(status.upload_stage, 32)} : {}) },
     lut_activity: ["checking","uploading","review","publishing"].includes(s.lut_activity) ? s.lut_activity : "",
     upload_operation: clean(s.upload_operation, 192),
     upload_cancelling: s.upload_cancelling === true,
     web_upload: { enabled: upload.enabled === true && Boolean(shot.shot_uuid || manualReady), phase: clean(upload.phase, 32), reason: clean(upload.reason, 512),
+      ...(upload.phase === "unavailable" && upload.source_blocked === true ? {source_blocked:true} : {}),
       ...(shot.shot_uuid && upload.published_shot?.channel_uuid === shot.channel_uuid
         && upload.published_shot?.shot_uuid === shot.shot_uuid && ["complete", "media_retry", "ready"].includes(upload.phase)
         ? {published_shot:{channel_uuid:shot.channel_uuid,shot_uuid:shot.shot_uuid}} : {}) },
@@ -301,10 +303,21 @@ const uploadDestinationHint = (state) => state.manual_project.id
   ? (state.language === "ko" ? "업로드할 에피소드를 선택하세요." : "Select an episode to upload.")
   : textFor(state).outputUploadProject;
 const needsUploadRecovery = state => ["unknown", "media_retry"].includes(state.web_upload.phase);
+const uploadFailureText = (state, stage, message) => {
+  const ko = state.language !== "en";
+  if (message && /[가-힣]/.test(message)) return message;
+  switch (stage) {
+    case "workflow": return ko ? "워크플로 저장 폴더를 확인한 뒤 다시 업로드하세요." : "Check the workflow save folder and retry.";
+    case "audio": return ko ? "Audio Mix의 사운드 연결과 선택한 샷을 확인하세요." : "Check Audio Mix and the selected shot’s sound connection.";
+    case "selection": return ko ? "타임라인과 선택한 출력 범위를 확인하세요." : "Check the timeline and the selected output range.";
+    default: return ko ? "업로드할 원본 영상과 Generator의 완료 샷을 확인하세요." : "Check the source video and the completed Generator shot.";
+  }
+};
 // Eligibility checks are read-only. Keep the picker and the editor usable while waiting.
 const uploadProbeReason = (state, inPicker = false) => {
   const { phase, reason } = state.web_upload;
   const ko = state.language !== "en";
+  if (state.web_upload.source_blocked) return uploadFailureText(state, "source", reason);
   switch (phase) {
     case "idle": return inPicker ? (ko ? "업로드 자격을 확인하는 중입니다." : "Checking upload eligibility…") : "";
     case "checking": return ko ? reason || "업로드 자격을 확인하는 중입니다." : "Checking upload eligibility…";
@@ -466,7 +479,7 @@ export function hmbRenderColorLUTWidget(input = {}) {
 .hmb-color-lut .cl-side [data-upload-reason]:empty{display:none}
 .hmb-color-lut [data-upload-reason][data-probe=checking]{color:#93c5fd}
 .hmb-color-lut [data-upload-reason][data-probe=delayed]{color:#fcd34d}
-.hmb-color-lut [data-upload-reason]:is([data-probe=offline],[data-probe=auth_required]){color:#fda4af}
+.hmb-color-lut [data-upload-reason]:is([data-probe=offline],[data-probe=auth_required],[data-probe=unavailable],[data-probe=error]){color:#fda4af}
 .hmb-color-lut .cl-output [data-export-local]{width:100%}
 .hmb-color-lut .cl-output [data-export-local]:enabled{color:#ffe4f2;background:#692f51;border-color:#d681b0;font-weight:700}
 .hmb-color-lut .cl-side .cl-file-actions button.cl-export:disabled{background:#24252b;border-color:#424550;color:#90929c;box-shadow:none}
@@ -683,8 +696,8 @@ function hmbNativeUiImplementation(container, props = {}) {
     const text = override || localMessage || state.status.message || textFor(state).ready;
     const failed = !override && !localMessage && ["error", "failed"].includes(state.status.phase);
     status.title = failed ? text : !override && localMessage ? localDetail : "";
-    status.textContent = failed && !/[가-힣]/.test(text)
-      ? "컬러 처리를 완료하지 못했습니다. 원본 영상과 출력 위치를 확인하세요." : text;
+    status.textContent = failed && state.status.upload_stage ? uploadFailureText(state, state.status.upload_stage, text)
+      : failed && !/[가-힣]/.test(text) ? "컬러 처리를 완료하지 못했습니다. 원본 영상과 출력 위치를 확인하세요." : text;
   };
   const say = (message, detail = "") => {
     hostPaintKey = null;
@@ -940,8 +953,11 @@ function hmbNativeUiImplementation(container, props = {}) {
     }
     const showReceipt = ["unknown","media_retry","complete","uploading","absent"].includes(state.web_upload.phase);
     const probe = uploadProbeReason(state), notice = q("[data-upload-reason]");
-    notice.setAttribute("data-probe", probe ? state.web_upload.phase : "");
-    notice.textContent = probe || (showReceipt ? state.web_upload.reason : "");
+    const failure = state.status.upload_stage && !busy && !state.upload_operation
+      ? uploadFailureText(state, state.status.upload_stage, state.status.message) : "";
+    notice.setAttribute("data-probe", probe ? state.web_upload.phase : failure ? "error" : "");
+    notice.textContent = probe || failure || (showReceipt ? state.web_upload.reason : "");
+    notice.title = notice.textContent;
     paintActivity();
     paintStatus("");
     const result = q("[data-result]"); result.textContent = t.result; result.hidden = !state.result.url; if (state.result.url && /^(https?:|blob:|\/)/i.test(state.result.url)) result.href = state.result.url; else { result.removeAttribute("href"); result.hidden = true; }

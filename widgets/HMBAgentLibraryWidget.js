@@ -501,12 +501,13 @@ function hmbAgentDashboardRoot(container) {
 function hmbAgentDisplayShotNumber(container, state) {
   const fallback = hmbAgentPaletteShotNumber(state);
   const channel = state?.shot_catalog?.channel_uuid || state?.shot?.channel_uuid;
-  const entry = hmbAgentRowChannels.get(channel);
   const host = hmbAgentNodeRoot(container);
-  if (!entry || !host) return fallback;
+  if (!host) return fallback;
+  const entry = hmbAgentChannels(container,host).get(channel);
+  if (!entry) return fallback;
   const pending = entry.pending;
   if (pending?.kind === "select" && !pending.recovering && hmbAgentNodeRoot(pending.owner) === host) return pending.shotNumber;
-  const confirmed = entry.themes.get(host);
+  const confirmed = entry.theme;
   return confirmed && (state.shot_catalog?.shots || []).some(shot => shot.shot_uuid === confirmed.shotUuid)
     ? confirmed.number : fallback;
 }
@@ -999,9 +1000,14 @@ export function hmbAgentShotRowState(props) {
     status:["preparing","running","succeeded","failed","cancelled"].includes(raw?.status) ? raw.status : ""};
 }
 
-// One Agent manager owns one channel. All five row widgets share this short
-// command lease, so a second Shot/Run cannot overtake a pending native switch.
-const hmbAgentRowChannels = new Map();
+// Desktop can import the header and each row from separate module URLs.
+// Share the pending switch only within this Agent, even on a shared channel.
+const hmbAgentChannelsKey = Symbol.for("hmb.agent.row-channels.v1");
+const hmbAgentDetachedChannels = new Map();
+function hmbAgentChannels(container, node=hmbAgentNodeRoot(container)) {
+  const host = node || container?.parentElement || container?.ownerDocument;
+  return host ? (host[hmbAgentChannelsKey] ??= new Map()) : hmbAgentDetachedChannels;
+}
 
 // The SDK commits the native form's order separately from its live text.
 // While that text is projected, sort only the surrounding header and tabs
@@ -1212,7 +1218,6 @@ function hmbPreviewAgentRowOrder(container, entry) {
     if (oldEnd?.style.marginBottom === "0px" && parseFloat(gap) > 0
         && !oldEnd.style.marginBlockEnd && !newEnd.style.marginBlockEnd) {
       spacing.push([oldEnd,gap],[newEnd,"0px"]);
-      for (const [el,value] of spacing) el.style.marginBlockEnd = value;
     }
   }
   siblings.forEach((el, index) => {
@@ -1221,34 +1226,53 @@ function hmbPreviewAgentRowOrder(container, entry) {
     const order = index < start || (tabs.has(el) && index <= split) ? ""
       : tabs.has(el) ? "2" : el.matches("[aria-hidden=true].grow.shrink-0.basis-0") ? "3" : "1";
     if (!order) return;
-    el.style.order = order;
     changed.push([el,order]);
   });
-  let observer, expiry, onRestored;
+  let observer, expiry, onRestored, projected=false;
+  const project = () => {
+    for (const [el,order] of changed) el.style.order=order;
+    for (const [el,value] of spacing) el.style.marginBlockEnd=value;
+    projected=true;
+  };
+  const revealNative = () => {
+    if (!projected) return;
+    projected=false;
+    for (const [el,order] of changed) if (el.style.order === order) el.style.removeProperty("order");
+    for (const [el,value] of spacing) if (el.style.marginBlockEnd === value) el.style.removeProperty("margin-block-end");
+    const release=onRestored;
+    onRestored=undefined;
+    release?.();
+  };
   const restore = () => {
     if (entry.placement?.restore !== restore) return;
     delete entry.placement;
     observer?.disconnect();
     clearTimeout(expiry);
-    for (const [el,order] of changed) if (el.style.order === order) el.style.removeProperty("order");
-    for (const [el,value] of spacing) if (el.style.marginBlockEnd === value) el.style.removeProperty("margin-block-end");
-    onRestored?.();
+    revealNative();
   };
+  project();
   entry.placement = {owner:container, restore};
   return (committed, afterRestore) => {
     if (handled) return;
     if (entry.placement?.restore !== restore) return immediate(committed, afterRestore);
     handled = true;
     onRestored = afterRestore;
-    // The row ACK may arrive one UI event before the new structural order.
-    // Keep the live position until the SDK commits, with no full-tree scan.
+    // Native row order can briefly replay the previous layout after the ACK.
+    // Release the live values once, then cover only that exact old order, before
+    // paint. A different layout, a new command or teardown ends the observer.
     const Observer = container.ownerDocument?.defaultView?.MutationObserver;
-    if (!committed || !Observer || beforeBody(target)) return restore();
+    if (!committed || !Observer) return restore();
     observer = new Observer(() => {
-      if (target.parentElement !== stack || beforeBody(target)) restore();
+      if (target.parentElement !== stack) return restore();
+      if (beforeBody(target)) return revealNative();
+      if (stack.children.length!==siblings.length ||
+          !siblings.every((el,i)=>stack.children[i]===el)) return restore();
+      if (!projected && !changed.some(([el])=>el.style.order) &&
+          !spacing.some(([el])=>el.style.marginBlockEnd)) project();
     });
     observer.observe(stack,{childList:true});
     expiry = setTimeout(restore,1000);
+    if (beforeBody(target)) revealNative();
   };
 }
 
@@ -1405,24 +1429,66 @@ function hmbAgentShotRowWidget(container, initialProps) {
   }
   let props=initialProps || {};let disposed=false;let channel="";let acceptedAck="";let lastError="";let lastRejected=false;
   const retiredAcks=new Set();
-  const channelEntry=()=>hmbAgentRowChannels.get(channel);
+  const channels=hmbAgentChannels(container);
+  const channelEntry=()=>channels.get(channel);
   const refreshChannel=()=>{const themed=new Set();for(const owner of channelEntry()?.owners || [])owner.refresh(themed);};
+  const releaseTheme=()=>{
+    const entry=channelEntry(),current=entry?.theme;
+    if(current?.deferred?.owner===owner)delete current.deferred;
+    if(current?.owner!==owner)return;
+    delete entry.theme;
+    // A catalog change can send the replacement before it removes the
+    // selected shot. Promote the replacement only if it is still selected.
+    if(current.deferred){
+      entry.theme=current.deferred;
+      current.deferred.owner.refresh();
+    }
+  };
   const unregister=()=>{
     const entry=channelEntry();if(!entry)return;
     if(entry.pending?.owner===container)finish(entry.pending);
     if(entry.placement?.owner===container)entry.placement.restore();
     if(entry?.releaseText?.owner===container)entry.releaseText();
+    releaseTheme();
     entry.owners.delete(owner);
-    if(!entry.owners.size)hmbAgentRowChannels.delete(channel);
+    if(!entry.owners.size)channels.delete(channel);
   };
-  const register=()=>{const next=hmbAgentShotRowState(props).shot.channel_uuid || "";if(next===channel)return;unregister();channel=next;acceptedAck="";retiredAcks.clear();if(channel){if(!hmbAgentRowChannels.has(channel))hmbAgentRowChannels.set(channel,{owners:new Set(),pending:null,themes:new WeakMap()});channelEntry().owners.add(owner);}};
-  const rowHost=target=>hmbAgentNodeRoot(target) || target.parentElement;
-  const rememberTheme=state=>{const host=rowHost(container);if(state.selected && host)channelEntry()?.themes.set(host,{shotUuid:state.shot.shot_uuid,number:state.shot.number});};
+  const register=()=>{
+    const next=hmbAgentShotRowState(props).shot.channel_uuid || "";
+    if(next===channel)return;
+    unregister();
+    channel=next;
+    acceptedAck="";
+    retiredAcks.clear();
+    if(!channel)return;
+    if(!channels.has(channel))channels.set(channel,{owners:new Set(),pending:null});
+    channelEntry().owners.add(owner);
+  };
+  const rememberTheme=(state,previous)=>{
+    const entry=channelEntry();
+    if(!entry)return;
+    const confirmed=entry.theme;
+    if(!state.selected)return releaseTheme();
+    // The host retains each row's last request ID even after deselection.
+    // A replay with that same ID (including an empty initial ID) cannot
+    // supersede another row's confirmed switch. Locks and status still update.
+    const pending=entry.pending;
+    const acknowledged=pending?.owner===container && pending.acceptedIds.has(state.request_id);
+    const sameShot=confirmed?.shotUuid===state.shot.shot_uuid;
+    const theme={owner,shotUuid:state.shot.shot_uuid,number:state.shot.number,
+      acknowledged:acknowledged || (sameShot && confirmed.acknowledged)};
+    if(!sameShot && confirmed?.acknowledged && !acknowledged &&
+        (!previous || previous.request_id===state.request_id)){
+      confirmed.deferred=theme;
+      return;
+    }
+    entry.theme=theme;
+  };
   // The new row's ACK can precede the old row's deselection by one or more
   // frames. Use the same confirmed UUID as this Agent's header in that gap.
   const superseded=state=>{
     if(!state.selected)return false;
-    const confirmed=channelEntry()?.themes.get(rowHost(container));
+    const confirmed=channelEntry()?.theme;
     return Boolean(confirmed && confirmed.shotUuid!==state.shot.shot_uuid);
   };
   const finish=(ticket,error)=>{const entry=channelEntry();if(entry?.pending!==ticket)return;for(const id of ticket.frames)cancelAnimationFrame(id);clearTimeout(ticket.fallback);clearTimeout(ticket.expiry);ticket.liveCleanup?.();ticket.guardCleanup?.();entry.pending=null;if(error && !disposed)lastError=String(error?.message||error);refreshChannel();};
@@ -1447,8 +1513,8 @@ function hmbAgentShotRowWidget(container, initialProps) {
   const refresh=(themed)=>{
     const raw=hmbAgentShotRowState(props);const shot=raw.shot;
     const canonical=superseded(raw) ? {...raw,selected:false,expanded:false} : raw;
-    const ticket=channelEntry()?.pending;const switching=ticket?.kind==="select" && !ticket.recovering
-      && rowHost(ticket.owner)===rowHost(container);
+    const ticket=channelEntry()?.pending;
+    const switching=ticket?.kind==="select" && !ticket.recovering;
     const own=ticket?.owner===container;
     const current=switching ? {...canonical,selected:own,expanded:own && ticket.expanded} : canonical;
     const protectEditor = canonical.selected && canonical.expanded && canonical.render_locked;
@@ -1583,7 +1649,7 @@ function hmbAgentShotRowWidget(container, initialProps) {
     event.stopPropagation();
     if(event.detail>1 || confirmation?.modal.open || resetButton.disabled)return;
     const before=hmbAgentShotRowState(props),shot=before.shot;
-    const active=()=>channelEntry()?.themes.get(rowHost(container))?.shotUuid;
+    const active=()=>channelEntry()?.theme?.shotUuid;
     const selected=active();
     const valid=()=>{
       const current=hmbAgentShotRowState(props);
@@ -1620,9 +1686,10 @@ function hmbAgentShotRowWidget(container, initialProps) {
     // The SDK keeps five row parameter IDs while catalog numbering can move a
     // different UUID into a row. An acknowledgement belongs to that UUID,
     // never to the row's previous occupant or its replacement after deletion.
-    if(!same){acceptedAck="";retiredAcks.clear();if(!rejected){lastError="";lastRejected=false;}}
+    if(!same){releaseTheme();acceptedAck="";retiredAcks.clear();if(!rejected){lastError="";lastRejected=false;}}
     props=next || props;register();
-    if(incoming.selected && (!same || !previous.selected || incoming.shot.number!==previous.shot.number || incoming.request_id!==previous.request_id))rememberTheme(incoming);
+    if(!same || incoming.selected!==previous.selected || incoming.shot.number!==previous.shot.number ||
+        incoming.request_id!==previous.request_id)rememberTheme(incoming,same ? previous : null);
     const ticket=channelEntry()?.pending;
     // The read-only pair may be shown while the SDK is still restoring
     // siblings. Keep the pending editor guard and all action leases intact.
@@ -1807,7 +1874,8 @@ function hmbNativeStockSafetyImplementation(container, props) {
     if (hmbAgentNativeHeaderTarget(target)) return true;
     const button = target?.closest?.(".agent-shot-run");
     if (!button) return false;
-    const state = hmbAgentShotRowState(props), pending = hmbAgentRowChannels.get(state.shot.channel_uuid)?.pending;
+    const channels = hmbAgentChannels(container);
+    const state = hmbAgentShotRowState(props), pending = channels.get(state.shot.channel_uuid)?.pending;
     return ["preparing","running"].includes(state.status) || Boolean(pending?.recovering && pending.owner === container);
   } });
 }
