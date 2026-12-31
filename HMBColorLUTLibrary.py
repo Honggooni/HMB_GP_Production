@@ -658,6 +658,25 @@ def _upload_project(value: Any) -> dict[str, str]:
     return {"id": identity, "name": name}
 
 
+def _bound_upload_project_id(state):
+    """Use the ImageAsset project code for CGT and Only, not the preset UID."""
+    identity = state.get("project_id", "")
+    project = state.get("project") or {}
+    if not identity or project.get("id", identity) != identity:
+        return ""
+    # _reconcile_color_lut_projects keeps the selected ImageAsset project_id
+    # in name when id holds its mount-independent UID or legacy project root.
+    code = project.get("name") if identity.startswith("hmbp2:") or identity == project.get("root") else identity
+    if not isinstance(code, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", code) or code.casefold() == "my-box":
+        return ""
+    from _hmb_project import resolve_routing_project
+    try:
+        return resolve_routing_project(code, default_legacy=False)["project_id"]
+    except ValueError:
+        # The catalog can include new shows ahead of project-specific policy.
+        return code
+
+
 def _writable_upload_groups(rows, projects):
     """Validate the authenticated manual-upload destinations, including their project assignments."""
     if not isinstance(rows, list) or len(rows) > 1000:
@@ -1336,6 +1355,8 @@ class HMBColorLUTLibrary(DataNode):
                     state["lut_activity"] = activity["stage"]
                 project = state["project"]
                 state["project_display_name"] = project_display_name(project.get("id"), project.get("name"))
+                if state["shot"].get("shot_uuid"):
+                    state["upload_bound_project_id"] = _bound_upload_project_id(state)
                 manual = state["manual_project"]
                 state["upload_group"] = dict(self._upload_group)
                 state["upload_group_status"] = self._upload_group_status
@@ -1348,7 +1369,7 @@ class HMBColorLUTLibrary(DataNode):
                     state["upload_group"] = dict(context.get("upload_group", {}))
                     state["upload_group_status"] = context.get("upload_group_status", "")
                 state["upload_projects_notice"] = self._projects_notice
-                episode_project = state["project_id"] if self._bound_destination(state) else manual.get("id")
+                episode_project = state.get("upload_bound_project_id") if self._bound_destination(state) else manual.get("id")
                 episode_key = (self._manual_projects_origin, self._upload_group.get("id", ""), episode_project)
                 state["upload_episodes"] = list(self._episode_codes) if self._episode_key == episode_key else []
                 state["upload_episodes_status"] = self._episodes_status if self._episode_key == episode_key else ""
@@ -1700,7 +1721,7 @@ class HMBColorLUTLibrary(DataNode):
                     # Resolve the ImageAsset ID against this account's write grants.
                     # A missing grant must never fall back to a different project.
                     chosen = self._picker_edit["project_id"]
-                    project = next((p for p in self._manual_projects if p["id"] == chosen == state["project_id"]), {})
+                    project = next((p for p in self._manual_projects if p["id"] == chosen == _bound_upload_project_id(state)), {})
                     if not project:
                         state["manual_episode"] = ""
                     state["manual_project"] = dict(project)
@@ -1728,7 +1749,7 @@ class HMBColorLUTLibrary(DataNode):
             explicit = self._explicit_upload_groups
             generation = self._catalog_generation
             picker_generation = self._upload_picker_generation
-            selected = state["project_id"] if self._bound_destination(state) else state["manual_project"].get("id")
+            selected = _bound_upload_project_id(state) if self._bound_destination(state) else state["manual_project"].get("id")
             allowed = {row["id"] for row in self._manual_projects if row["id"] != "my-box"}
             if not origin or self._upload_group_status == "unavailable":
                 return
@@ -1951,8 +1972,7 @@ class HMBColorLUTLibrary(DataNode):
         from _hmb_shot_routing import _same_flow_nodes
         project = _upload_project(state.get("manual_project"))
         if state.get("_picker_edit") and state["shot"].get("shot_uuid"):
-            if (not project or project["id"] != state.get("project_id") or project["id"] == "my-box"
-                    or state.get("manual_group_id")):
+            if not project or project["id"] != _bound_upload_project_id(state) or state.get("manual_group_id"):
                 raise ValueError("이미지 어셋 프로젝트와 업로드 권한을 확인하세요.")
         flow, nodes = _same_flow_nodes(self)
         source_path, _ = _upload_input(state)
@@ -3671,7 +3691,7 @@ class HMBColorLUTLibrary(DataNode):
             self._cut_worker.start()
 
     def _cut_jobs_key(self, state):
-        project = state.get("project_id") if state["shot"].get("shot_uuid") else state["manual_project"].get("id")
+        project = _bound_upload_project_id(state) if state["shot"].get("shot_uuid") else state["manual_project"].get("id")
         return _selection_key(state), self._upload_picker_id, state.get("manual_group_id"), project
 
     def _cut_read_jobs(self):
@@ -4202,11 +4222,18 @@ class HMBColorLUTLibrary(DataNode):
                             self._close_upload_picker()
                             self._status("error", "출력 대상을 다시 선택하세요.")
                             return
+                        project_id = _bound_upload_project_id(state)
+                        if not project_id:
+                            self._close_upload_picker()
+                            self._status("error", "이미지 어셋의 프로젝트를 확인하세요.", upload_stage="eligibility")
+                            return
                         self._picker_edit = {"scope": scope, "index": index if scope == "clip" else 0,
-                                             "project_id": state["project_id"]}
-                        project = _upload_project(state.get("project"))
-                        state.update(manual_group_id="", manual_group_owner="", manual_episode="",
-                                     manual_project=project if project.get("id") == state["project_id"] else {})
+                                             "project_id": project_id}
+                        # Do not expose a previous Only group or stale grants while
+                        # the current account's project catalog is being loaded.
+                        self._upload_group, self._upload_group_status = {}, ""
+                        self._projects_notice = "loading"
+                        state.update(manual_group_id="", manual_group_owner="", manual_episode="", manual_project={})
                     if state["status"].get("upload_stage"):
                         state["status"] = {"phase": "idle", "message": "", "progress": 0}
                     self._web_upload_probe_key = ""
@@ -4218,7 +4245,7 @@ class HMBColorLUTLibrary(DataNode):
                         self._cut_read_jobs()
                     if not self._picker_edit:
                         self._schedule_upload_probe()
-                self._schedule_manual_projects(force=opening)
+                self._schedule_manual_projects(force=opening or bool(self._picker_edit))
                 return
             if action == "refresh_upload_episodes":
                 if self._upload_picker_open:
@@ -4266,8 +4293,8 @@ class HMBColorLUTLibrary(DataNode):
                 if manual_edit or self._picker_edit:
                     if (not manual_edit or not self._picker_edit or not value.get("picker_id")
                             or not value.get("expected_upload_target") or not value.get("cut_name")
-                            or captured["project_id"] != self._picker_edit["project_id"]
-                            or captured["manual_project"].get("id") != captured["project_id"]
+                            or _bound_upload_project_id(captured) != self._picker_edit["project_id"]
+                            or captured["manual_project"].get("id") != self._picker_edit["project_id"]
                             or captured.get("manual_group_id")
                             or self._upload_group.get("id", "") != self._member_group_id
                             or value.get("cut_scope") != self._picker_edit["scope"]
@@ -4292,7 +4319,19 @@ class HMBColorLUTLibrary(DataNode):
                     worker is not None and worker.is_alive() for worker in (self._worker, self._web_upload_worker)):
                 self._publish()
                 return
-            if "group_id" in value and action in {"select_upload_project", "select_upload_episode"} and value["group_id"] != self._upload_group.get("id", ""):
+            if action == "select_upload_episode" and self._picker_edit:
+                # An episode click can arrive before the first group response.
+                # Binding has no user-selected group. Resolve it from the account.
+                project_id = self._picker_edit["project_id"]
+                if (value.get("project_id") != project_id or _bound_upload_project_id(captured) != project_id
+                        or (value.get("group_id") and value["group_id"] != self._upload_group.get("id"))
+                        or (self._projects_notice != "loading" and captured["manual_project"].get("id") != project_id)):
+                    revision = authored.get("revision") if isinstance(authored, Mapping) else None
+                    if type(revision) is int and 0 <= revision < 2**53 - 1:
+                        self._hmb_color_lut_state["revision"] = max(captured["revision"], revision) + 1
+                    self._status("error", "업로드 대상이 변경되었습니다. 에피소드 목록을 새로고침하세요.")
+                    return
+            elif "group_id" in value and action in {"select_upload_project", "select_upload_episode"} and value["group_id"] != self._upload_group.get("id", ""):
                 self._publish()
                 return
             if (action in {"upload_web", "export_upload"} and isinstance(authored, Mapping)
@@ -4341,7 +4380,7 @@ class HMBColorLUTLibrary(DataNode):
                     self._schedule_upload_probe()
                 return
             if action == "select_upload_episode":
-                project_id = captured["manual_project"].get("id")
+                project_id = self._picker_edit["project_id"] if self._picker_edit else captured["manual_project"].get("id")
                 if (self._bound_destination(captured) or not project_id or project_id == "my-box"
                         or value.get("project_id") != project_id):
                     return
@@ -4353,13 +4392,15 @@ class HMBColorLUTLibrary(DataNode):
                 if not self._capture_picker_edits(authored):
                     return
                 self._hmb_color_lut_state["manual_episode"] = episode
+                if self._picker_edit and captured["status"].get("phase") == "error":
+                    self._hmb_color_lut_state["status"] = {"phase": "idle", "message": "", "progress": 0}
                 self._hmb_color_lut_state["revision"] += 1
                 self._remember_selection()
                 self._web_upload_epoch += 1
                 self._web_upload_context = {}
                 self._web_upload_probe_key = ""
                 self._publish()
-                if picker_generation == self._upload_picker_generation:
+                if picker_generation == self._upload_picker_generation and not (self._picker_edit and self._projects_notice == "loading"):
                     self._schedule_upload_probe()
                 return
             if action == "select_upload_project":
@@ -5195,6 +5236,11 @@ def _lut_cgt_shots(project_id: str, cancel: threading.Event) -> dict[str, Any]:
         snapshot = _hmb_cgt.catalog(project_id, cancel=cancel)
         project = snapshot.get("project") or {}
         tasks = snapshot.get("tasks")
+        reason = {"LOGIN_REQUIRED": "CGT 로그인 필요", "ACCESS_DENIED": "CGT 권한 확인 필요",
+                  "PROJECT_UNAVAILABLE": "CGT 프로젝트 확인 필요", "TIMEOUT": "CGT 응답 시간 초과",
+                  "RATE_LIMITED": "CGT 잠시 후 재시도", "SDK_UNAVAILABLE": "CGT 프로그램 확인 필요"}.get(snapshot.get("status"))
+        if reason:
+            return {**unavailable, "cgt_shots_reason": reason}
         if (cancel.is_set() or snapshot.get("schema") != _hmb_cgt.SCHEMA or snapshot.get("version") != 1
                 or snapshot.get("status") != "ready" or snapshot.get("can_bind") is not True
                 or snapshot.get("tls_verified") is not True or snapshot.get("hostname_verified") is not True

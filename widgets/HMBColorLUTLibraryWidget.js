@@ -114,6 +114,7 @@ export function hmbColorLUTState(input = {}) {
     manual_project_display_name: clean(s.manual_project_display_name, 256),
     manual_project: manualProject, upload_projects: projects,
     ...(shot.shot_uuid && s.upload_picker_manual === true ? {upload_picker_manual:true} : {}),
+    ...(shot.shot_uuid && clean(s.upload_bound_project_id,128) ? {upload_bound_project_id:clean(s.upload_bound_project_id,128)} : {}),
     upload_group: { id: clean(record(s.upload_group).id, 128), name: clean(record(s.upload_group).name, 256) },
     upload_group_status: clean(s.upload_group_status, 32),
     upload_groups: (Array.isArray(s.upload_groups) ? s.upload_groups : []).map(g => ({ id: clean(record(g).id, 128), name: clean(record(g).name, 256) })).filter(g => g.id),
@@ -1071,7 +1072,10 @@ function hmbNativeUiImplementation(container, props = {}) {
       state.web_upload.phase = "uploading";
       state.web_upload.reason = extra.check_only || extra.repair_only ? "업로드 기록 확인 중…" : "웹 업로드 중…";
     }
-    const quiet = action === "cancel" || ["dismiss_upload_picker", "refresh_upload_projects", "refresh_upload_episodes", "refresh_cut_jobs", "refresh_cut_gallery"].includes(action);
+    // The linked episode selection is dialog state, not an authored media edit.
+    // Keep the host revision so a rejection or a catalog echo at that revision is still accepted.
+    const quiet = action === "cancel" || (action === "select_upload_episode" && !!state.shot.shot_uuid && !!extra.picker_id)
+      || ["dismiss_upload_picker", "refresh_upload_projects", "refresh_upload_episodes", "refresh_cut_jobs", "refresh_cut_gallery"].includes(action);
     if (!quiet) {
       if (commitTimer) { win.clearTimeout(commitTimer); commitTimer = 0; }
       pendingEdit = false;
@@ -1094,7 +1098,7 @@ function hmbNativeUiImplementation(container, props = {}) {
         sync();
       }
       if (!current()) return;
-      if (owner && owner === pickerDispose && action.startsWith("select_upload_")) owner.rejectSelection();
+      if (owner && owner === pickerDispose && (action.startsWith("select_upload_") || action === "refresh_upload_projects")) owner.rejectSelection();
       if (owner && owner === pickerDispose && action === "refresh_cut_jobs") owner.updateCatalog([], "unavailable");
       if (priorUpload && !state.lut_activity && state.web_upload.phase === "uploading") {
         state.web_upload = priorUpload;
@@ -1149,7 +1153,10 @@ function hmbNativeUiImplementation(container, props = {}) {
     const pickerId = win.crypto?.randomUUID?.() || `lut-${Date.now()}-${Math.random().toString(36).slice(2)}`;
     const sendPicker = (action, extra) => command(action, {...extra, picker_id:pickerId});
     const manualEdit = !!state.shot.shot_uuid;
-    pickerDispose=hmbOpenLutShotPicker({container,state,shots,manualEdit,usesTimeline:usesTimeline(),onCancel:()=>{dismissPicker();restoreFocus();},onDestination:sendPicker,
+    const openRequest = {picker_open:true,cut_scope:q("[data-cut-scope]").value,cut_index:editor.getIndex(),
+      ...(manualEdit ? {manual_edit:true} : {})};
+    const prepare = () => sendPicker("refresh_upload_projects", openRequest);
+    pickerDispose=hmbOpenLutShotPicker({container,state,shots,manualEdit,onRetryOpen:prepare,usesTimeline:usesTimeline(),onCancel:()=>{dismissPicker();restoreFocus();},onDestination:sendPicker,
       onUpload:selection=>{
         // The explicit confirmation hands the prepared context to export_upload.
         pickerDispose=null;
@@ -1163,8 +1170,7 @@ function hmbNativeUiImplementation(container, props = {}) {
           ...(state.upload_picker_manual ? {manual_edit:true} : {})});
       }});
     pickerDispose.pickerId = pickerId;
-    sendPicker("refresh_upload_projects", {picker_open:true,cut_scope:q("[data-cut-scope]").value,cut_index:editor.getIndex(),
-      ...(manualEdit ? {manual_edit:true} : {})});
+    prepare();
     if (!manualEdit) pickerDispose?.loadJobs();
   };
   const switchContext = (mutate) => {
@@ -1319,10 +1325,10 @@ function hmbNativeUiImplementation(container, props = {}) {
         if (payload?.cgt_shots_picker_id && payload.cgt_shots_picker_id !== pickerDispose.pickerId) return;
         // Griptape can echo its saved parameter after a picker-only publication at
         // the same revision. Missing transient fields do not revoke that mode.
-        if (state.upload_picker_manual && !incoming.upload_picker_manual && incoming.project_id === state.project_id) {
+        if (state.upload_picker_manual && incoming.project_id === state.project_id) {
           incoming.upload_picker_manual = true;
           if (incoming.revision === state.revision) {
-            for (const key of ["manual_project","manual_episode","upload_episodes","upload_episodes_status",
+            for (const key of ["upload_bound_project_id","manual_project","manual_episode","upload_episodes","upload_episodes_status",
                 "upload_projects","upload_group","upload_group_status"]) {
               if (!Object.hasOwn(payload || {}, key)) incoming[key] = state[key];
             }
@@ -1394,7 +1400,7 @@ function hmbNativeUiImplementation(container, props = {}) {
           || (state === incoming && localMessage === textFor(state).pending)) localMessage = "";
       sync(true);
       if (incomingJobs && state === incoming) pickerDispose?.updateCatalog(incomingJobs.cgt_shots || [],
-        incomingJobs.cgt_shots_status, incomingJobs.cgt_episodes);
+        incomingJobs.cgt_shots_status, incomingJobs.cgt_episodes, incomingJobs.cgt_shots_reason);
     },
     cleanup() {
       if (disposed) return;
@@ -1960,7 +1966,7 @@ export default function HMBColorLUTLibraryWidget(container, props) {
   return hmbNativeStockSafetyContract(container, props, hmbNativeStockSafetyImplementation);
 }
 
-export function hmbOpenLutShotPicker({container, state, shots = [], manualEdit = false, usesTimeline = false, onUpload, onCancel, onDestination}) {
+export function hmbOpenLutShotPicker({container, state, shots = [], manualEdit = false, usesTimeline = false, onUpload, onCancel, onDestination, onRetryOpen}) {
   const doc = container.ownerDocument, dialog = doc.createElement("dialog");
   const t = (ko, en) => state.language === "en" ? en : ko;
   const find = selector => dialog.querySelector(selector);
@@ -2025,7 +2031,7 @@ export function hmbOpenLutShotPicker({container, state, shots = [], manualEdit =
   const active = new Set(shots.flatMap(remember));
   catalog.forEach(remember);
   const localChoices = new Map(choices);
-  let jobs = [], jobEpisodes = [], page = 0;
+  let jobs = [], jobEpisodes = [], assignedOnly = false, page = 0;
   const add = (item, parent = null) => {
     if (!item || rows.length >= 5 || selected(item)) return false;
     const free = n => !rows.some(row => row.slot === n);
@@ -2128,7 +2134,7 @@ export function hmbOpenLutShotPicker({container, state, shots = [], manualEdit =
       </div>
     </section>
   </div>
-  <footer><b></b><span role="status"></span><button type="button" data-dismiss>${t("취소", "Cancel")}</button><button type="button" data-upload>${t("업로드", "Upload")}</button></footer>`;
+  <footer><b></b><span role="status"></span><button type="button" data-retry-destination hidden>${t("다시 확인", "Retry")}</button><button type="button" data-dismiss>${t("취소", "Cancel")}</button><button type="button" data-upload>${t("업로드", "Upload")}</button></footer>`;
 
   const project = find("[data-project]"), episode = find("[data-episode]"), group = find("[data-group-select]");
   const manual = find(".manual input"), target = find(".manual select");
@@ -2136,36 +2142,61 @@ export function hmbOpenLutShotPicker({container, state, shots = [], manualEdit =
   const linked = !!state.shot.shot_uuid;
   // Freeze the linked layout before the first paint. The host confirms the
   // delivery protocol separately, so legacy hosts can still use bound naming.
-  const fixedProject = linked && manualEdit ? state.project_id : "";
+  const fixedProject = linked && manualEdit && !!state.project_id;
+  // ImageAsset's hmbp2 routing identity stays on the edited source. The
+  // destination ID belongs to the server and can arrive after the dialog opens.
+  const linkedProjectId = () => {
+    const id = state.upload_bound_project_id || (state.upload_picker_manual && state.manual_project.id) || state.project_id;
+    return /^hmbp2:/i.test(id) ? "" : id;
+  };
   if (fixedProject) {
     dialog.setAttribute("data-linked-project", "");
     const label = find("[data-fixed-project]");
-    label.textContent = label.title = state.project_display_name || state.project.name || fixedProject;
+    label.textContent = label.title = state.project_display_name || state.project.name || linkedProjectId();
     label.hidden = false;
-    option(project, label.textContent, fixedProject);
+    option(project, label.textContent, linkedProjectId());
     project.hidden = project.disabled = group.disabled = true;
   }
   const bound = !fixedProject && !manualDestination(state);
   const awaitingHost = () => fixedProject && !state.upload_picker_manual;
   let episodeOptions = "", queuedEpisode = null;
-  const projectId = () => fixedProject || (bound ? state.project_id : state.manual_project.id || "");
+  const projectId = () => fixedProject ? linkedProjectId() : bound ? state.project_id : state.manual_project.id || "";
   let privateCopy = false, pending = null, locked = false, lastFilters = "", selectionError = "";
-  const personal = () => fixedProject ? fixedProject === "my-box" : privateCopy || privateDestination(state);
-  const key = () => fixedProject || (personal() ? "my-box" : JSON.stringify([bound ? "bound" : state.upload_group.id, projectId()]));
+  const personal = () => fixedProject ? projectId() === "my-box" : privateCopy || privateDestination(state);
+  const key = () => fixedProject ? state.project_id : (personal() ? "my-box" : JSON.stringify([bound ? "bound" : state.upload_group.id, projectId()]));
   // The bound picker_open command also starts CGT. Keep "All" across host updates.
   let lastLookup = linked ? key() : "", boundEpisode = episodeOf(state.shot.name);
   const reload = find("[data-jobs-refresh]"), clear = find("[data-clear]");
+  const retry = find("[data-retry-destination]");
+  // A delivered command is not an acknowledgement. Only a host echo can
+  // verify the target. This one-shot timeout never initiates another read.
+  let ackTimer = 0, failedRequest = null;
+  const stopWait = () => {
+    if (ackTimer) doc.defaultView.clearTimeout(ackTimer);
+    ackTimer = 0;
+  };
+  const waitForReply = () => {
+    stopWait();
+    ackTimer = doc.defaultView.setTimeout(() => dispose.rejectSelection(true), 5000);
+  };
+  const missingCatalog = () => fixedProject && !personal() && !awaitingHost()
+    && (!projectId() || state.manual_project.id !== projectId() || !state.upload_projects.some(row => row.id === projectId()
+      && row.name === state.manual_project.name) || !state.upload_episodes.length);
   const valueFor = field => ({group_id:state.upload_group.id, project_id:projectId(), episode:state.manual_episode})[field];
   const loadJobs = (manual = false) => {
-    if (disposed || pending || personal() || !projectId() || (!manual && (fixedProject || lastLookup === key()))) return;
+    if (disposed || locked || (pending && pending.field !== "episode") || personal() || (!fixedProject && !projectId())
+        || awaitingHost() || (!manual && (fixedProject || lastLookup === key()))) return;
     lastLookup = key();
     setText(find("[data-jobs-status]"), t("CGT 조회 중…", "Checking CGT…"));
     onDestination?.("refresh_cut_jobs", manual && fixedProject ? {manual_refresh:true} : {});
   };
   function request(action, field, value, extra = {}) {
-    if (pending || disposed || locked || value === valueFor(field)) return;
+    if (pending || disposed || locked || (!failedRequest && value === valueFor(field))) return;
+    failedRequest = null;
     selectionError = "";
-    pending = {field,value};
+    retry.hidden = true;
+    pending = {action,field,value,extra};
+    waitForReply();
     // Wait for the host before enabling confirmation for a new destination.
     send.disabled = project.disabled = group.disabled = true;
     episode.disabled = !fixedProject;
@@ -2173,7 +2204,16 @@ export function hmbOpenLutShotPicker({container, state, shots = [], manualEdit =
     onDestination(action, {...extra,[field]:value});
   }
   function updateFilters() {
-    if (!fixedProject) {
+    if (fixedProject) {
+      const label = find("[data-fixed-project]");
+      const title = state.project_display_name || state.project.name || projectId();
+      if (title && title !== label.textContent) {
+        setText(label, title);
+        label.title = title;
+        project.options[0].text = title;
+      }
+      if (project.options[0].value !== projectId()) project.options[0].value = projectId();
+    } else {
       const showGroups = groupSelectable(state);
       find("[data-group-choice]").hidden = !showGroups;
       group.innerHTML = groupOptions(state);
@@ -2185,23 +2225,26 @@ export function hmbOpenLutShotPicker({container, state, shots = [], manualEdit =
     }
     find(".filters").classList.toggle("private", personal());
     episode.parentElement.hidden = personal();
-    episode.disabled = locked || !!awaitingHost() || (!fixedProject && !!pending) || personal() || !projectId();
-    reload.hidden = personal() || !projectId();
-    reload.disabled = locked || !!pending || !!awaitingHost();
+    episode.disabled = locked || !!awaitingHost() || !!missingCatalog() || (!fixedProject && !!pending) || personal() || !projectId();
+    reload.hidden = personal() || (!fixedProject && !projectId());
+    reload.disabled = locked || (!!pending && pending.field !== "episode") || !!awaitingHost();
     if (pending) ({group_id:group,project_id:project,episode})[pending.field].value = queuedEpisode ?? pending.value;
   }
   function updateEpisodes() {
     const before = bound ? boundEpisode : state.manual_episode;
-    const episodes = new Set(state.upload_episodes);
-    if (bound || (fixedProject && state.upload_episodes_status !== "complete")) {
+    // Only the broker's writable project list can authorize an episode.
+    // CGT assignments, edited clips and old filenames provide shot names only.
+    const episodes = new Set(awaitingHost() || missingCatalog() ? [] : state.upload_episodes);
+    if (bound) {
       for (const code of jobEpisodes) episodes.add(code);
       for (const item of choices.values()) if (item.episode) episodes.add(item.episode);
     }
     const status = state.upload_episodes_status;
     const partial = status === "partial" || status === "unavailable";
-    const placeholder = fixedProject ? t("에피소드 선택", "Select episode") : bound ? t("전체", "All") : status === "loading" ? t("목록 확인 중…", "Loading…")
+    const placeholder = fixedProject ? awaitingHost() || (missingCatalog() && !partial && status !== "complete" && !failedRequest)
+      ? t("목록 확인 중…", "Loading…") : missingCatalog() ? t("목록 확인 필요", "Check episodes") : t("에피소드 선택", "Select episode") : bound ? t("전체", "All") : status === "loading" ? t("목록 확인 중…", "Loading…")
       : partial && !episodes.size ? t("다시 조회", "Retry") : t("에피소드 선택", "Select episode");
-    if (before && (bound || status !== "complete")) episodes.add(before);
+    if (!fixedProject && before && (bound || status !== "complete")) episodes.add(before);
     const codes = personal() ? [] : [...episodes].sort();
     const optionsKey = JSON.stringify([placeholder, codes]);
     if (optionsKey !== episodeOptions) {
@@ -2210,7 +2253,8 @@ export function hmbOpenLutShotPicker({container, state, shots = [], manualEdit =
       option(episode, placeholder, "");
       for (const code of codes) option(episode, code, code);
     }
-    const desired = queuedEpisode ?? (pending?.field === "episode" ? pending.value : before);
+    const candidate = pending || failedRequest;
+    const desired = queuedEpisode ?? (candidate?.field === "episode" ? candidate.value : before);
     const selectedCode = codes.includes(desired) ? desired : "";
     if (episode.value !== selectedCode) episode.value = selectedCode;
     episode.title = partial ? (bound || fixedProject) ? t("CGT 새로고침으로 목록 갱신", "Refresh CGT to retry") : t("다시 열어 목록 갱신", "Reopen to refresh") : "";
@@ -2222,12 +2266,13 @@ export function hmbOpenLutShotPicker({container, state, shots = [], manualEdit =
       ? t("이전 업로드 기록이 있습니다. 창을 닫고 ‘업로드 상태 확인’을 누르세요.", "Close this dialog and check the previous upload status.")
       : t("기존 업로드의 미리보기를 확인해야 합니다. 창을 닫고 ‘미리보기 확인 · 복구’를 누르세요.", "Close this dialog and check the previous upload preview.");
     if (selectionError) return selectionError;
+    if (missingCatalog()) return ["unavailable","partial","complete"].includes(state.upload_episodes_status)
+      ? t("업로드 가능한 에피소드가 없습니다. CGT 새로고침을 누르세요.", "No writable episodes. Refresh CGT to retry.")
+      : t("프로젝트의 업로드 가능 에피소드를 확인 중입니다.", "Checking writable project episodes…");
     if (privateCopy && !state.upload_projects.some(item => item.id === "my-box")) return t("마이박스 권한을 확인하세요.", "Check My Box access.");
     const reason = exportAction(state, false, usesTimeline).reason;
     if (reason) return reason;
     if (awaitingHost()) return t("업로드 대상 확인 중…", "Checking destination…");
-    if (fixedProject && state.manual_project.id !== fixedProject)
-      return t("연결된 프로젝트의 업로드 권한을 확인하세요.", "Check upload access for the linked project.");
     if (!personal()) {
       if (!bound && (!episode.value || episode.value !== state.manual_episode)) return t("에피소드를 다시 선택하세요.", "Select an episode.");
       const codes = new Set(rows.flatMap(row => Array.from(row.name.matchAll(/e[0-9]{3}(?![0-9])/ig), m => m[0].toLowerCase())));
@@ -2239,21 +2284,28 @@ export function hmbOpenLutShotPicker({container, state, shots = [], manualEdit =
     return "";
   }
   const pages = find(".pages"), prev = pages.firstElementChild, next = pages.lastElementChild;
-  function updateCatalog(items, status, episodes, initial = false) {
+  function updateCatalog(items, status, episodes, initial = false, reason = "") {
     if (disposed || !Array.isArray(items) || (!initial && (personal() || pending?.field === "project_id" || pending?.field === "group_id"))) return;
     const codes = Array.isArray(episodes) ? episodes.map(episodeOf).filter(Boolean) : [];
     const phase = status || (items.length ? "ready" : initial ? "" : "empty");
     const note = {loading:t("CGT 조회 중…", "Checking CGT…"), unavailable:t("CGT 연결 실패", "CGT unavailable"),
       empty:t("CGT 배정 샷 없음", "No CGT assignments"), truncated:t("CGT 일부만 표시", "Partial CGT list")};
-    setText(find("[data-jobs-status]"), Object.hasOwn(note, phase) ? note[phase] : "");
+    const notice = phase === "unavailable" && clean(reason,120) || (Object.hasOwn(note, phase) ? note[phase] : "");
+    const badge = find("[data-jobs-status]");
+    setText(badge, notice);
+    if (badge.title !== notice) badge.title = notice;
     if (!initial && phase === "loading") return;
-    if (!initial && codes.join() === jobEpisodes.join() && items.length === jobs.length && items.every((item, i) =>
+    const assigned = fixedProject && ["ready","truncated","empty"].includes(phase);
+    if (!initial && assigned === assignedOnly && codes.join() === jobEpisodes.join() && items.length === jobs.length && items.every((item, i) =>
       ["name", "artist", "status", "episode"].every(key => item[key] === jobs[i][key]))) return;
     jobs = items;
+    assignedOnly = assigned;
     jobEpisodes = codes;
     choices.clear();
     for (const [key, item] of localChoices) choices.set(key, {...item});
-    for (const {name, artist, status, episode} of jobs) remember({name, artist, status, episode});
+    for (const {name, artist, status, episode} of jobs) {
+      for (const item of remember({name, artist, status, episode})) item.assigned = true;
+    }
     setText(find("[data-list-title]"), fixedProject ? t("CGT · 편집 샷 목록", "CGT · Edit shots")
       : jobs.length ? t("CGT 본인 작업 목록", "My CGT assignments") : t("편집 영상의 샷 목록", "Shots in this edit"));
     const columns = fixedProject || jobs.length ? ["Shot", "Artist", "Task status", ""] : ["Shot", ""];
@@ -2287,6 +2339,8 @@ export function hmbOpenLutShotPicker({container, state, shots = [], manualEdit =
       ? state.web_upload.phase === "idle" ? "checking" : state.web_upload.phase : "";
     if (feedback.getAttribute("data-probe") !== probe) feedback.setAttribute("data-probe", probe);
     setText(feedback, error || (active.size > 5 ? t("타임라인의 샷 중 최대 5개를 선택하세요.", "Choose up to five shots from the timeline.") : ""));
+    if (retry.hidden !== !failedRequest) retry.hidden = !failedRequest;
+    if (retry.disabled !== locked) retry.disabled = locked;
     if (send.disabled !== !!error) send.disabled = !!error;
     if (clear.disabled !== !rows.length) clear.disabled = !rows.length;
     setText(apply, target.value ? t("이름 적용", "Rename") : t("수동 추가", "Add"));
@@ -2311,7 +2365,11 @@ export function hmbOpenLutShotPicker({container, state, shots = [], manualEdit =
     const body = find("tbody");
     buttons.clear();
     body.replaceChildren();
-    const visible = [...choices.values()].filter(item => !episode.value || episode.value === item.episode);
+    // As in the shot basket, filter the already-loaded assignments immediately.
+    // An eligibility reply controls sending only. Drafts remain editable here.
+    const visible = [...choices.values()].filter(item => assignedOnly
+      ? item.assigned && episode.value && episode.value === item.episode
+      : !episode.value || episode.value === item.episode);
     const count = Math.max(1, Math.ceil(visible.length / 50));
     page = Math.min(page, count - 1);
     pages.hidden = count === 1;
@@ -2335,7 +2393,8 @@ export function hmbOpenLutShotPicker({container, state, shots = [], manualEdit =
     if (!body.rows.length) {
       const cell = body.insertRow().insertCell();
       cell.colSpan = fixedProject || jobs.length ? 4 : 2;
-      cell.textContent = t("표시할 샷이 없습니다.", "No shots available.");
+      cell.textContent = assignedOnly && !episode.value ? t("에피소드를 선택하세요.", "Choose an episode.")
+        : t("표시할 샷이 없습니다.", "No shots available.");
     }
   }
   function card(row) {
@@ -2395,9 +2454,18 @@ export function hmbOpenLutShotPicker({container, state, shots = [], manualEdit =
   }
   const go = index => { page = index; list(); find(".catalog").scrollTop = 0; };
   clear.onclick = () => { rows.length = 0; render(); };
+  const refreshProjects = () => {
+    failedRequest = null;
+    selectionError = "";
+    waitForReply();
+    updateEpisodes(); refresh();
+    onDestination?.("refresh_upload_projects");
+  };
   reload.onclick = () => {
+    if (disposed || locked || awaitingHost()) return;
     loadJobs(true);
-    if (fixedProject && ["partial","unavailable"].includes(state.upload_episodes_status))
+    if (missingCatalog()) refreshProjects();
+    else if (fixedProject && ["partial","unavailable"].includes(state.upload_episodes_status))
       onDestination?.("refresh_upload_episodes");
   };
   group.onchange = () => { if (!fixedProject) request("select_upload_group", "group_id", group.value); };
@@ -2411,7 +2479,23 @@ export function hmbOpenLutShotPicker({container, state, shots = [], manualEdit =
       list(); refresh(); loadJobs();
     } else request("select_upload_project", "project_id", project.value, {group_id:state.upload_group.id});
   };
-  const selectEpisode = value => request("select_upload_episode", "episode", value, {group_id:state.upload_group.id,project_id:projectId()});
+  // Binding follows ImageAsset. A previous Only group may still be present
+  // before project hydration and must never override the server's own group.
+  const selectEpisode = value => request("select_upload_episode", "episode", value,
+    {project_id:projectId(), ...(!fixedProject ? {group_id:state.upload_group.id} : {})});
+  retry.onclick = () => {
+    if (!failedRequest || disposed || locked || pending) return;
+    const {action,field,value,extra} = failedRequest;
+    if (field === "open" && awaitingHost()) {
+      failedRequest = null;
+      selectionError = "";
+      waitForReply();
+      refresh();
+      onRetryOpen?.();
+    } else if (field === "catalog" || missingCatalog()) refreshProjects();
+    else if (field === "episode") selectEpisode(value);
+    else request(action,field,value,extra);
+  };
   episode.onchange = () => {
     if (bound) { boundEpisode = episode.value; go(0); refresh(); }
     else if (fixedProject && pending?.field === "episode") {
@@ -2461,6 +2545,7 @@ export function hmbOpenLutShotPicker({container, state, shots = [], manualEdit =
   const dispose = () => {
     if (disposed) return;
     disposed = true;
+    stopWait();
     if (dialog.open) dialog.close();
     dialog.remove();
   };
@@ -2482,12 +2567,16 @@ export function hmbOpenLutShotPicker({container, state, shots = [], manualEdit =
     onUpload(result);
   };
   dispose.loadJobs = loadJobs;
-  dispose.updateCatalog = (items, status, episodes) => updateCatalog(items, status, episodes);
-  dispose.rejectSelection = () => {
-    if (disposed || !pending) return;
+  dispose.updateCatalog = (items, status, episodes, reason) => updateCatalog(items, status, episodes, false, reason);
+  dispose.rejectSelection = (timedOut = false) => {
+    if (disposed || (!pending && !awaitingHost() && !missingCatalog())) return;
+    stopWait();
+    failedRequest = pending ? {...pending, value:queuedEpisode ?? pending.value} : {field:awaitingHost() ? "open" : "catalog"};
     pending = queuedEpisode = null;
     lastFilters = "";
-    selectionError = t("대상 변경에 실패했습니다. 다시 선택하세요.", "Could not change destination. Try again.");
+    selectionError = timedOut
+      ? t("업로드 대상 응답이 없습니다. ‘다시 확인’을 누르세요.", "No destination reply. Click Retry.")
+      : t("업로드 대상을 확인하지 못했습니다. 다시 선택하거나 ‘다시 확인’을 누르세요.", "Choose a destination or click Retry.");
     updateEpisodes(); updateFilters(); list(); refresh();
   };
   dispose.updateState = (next, blocked) => {
@@ -2497,7 +2586,14 @@ export function hmbOpenLutShotPicker({container, state, shots = [], manualEdit =
     const prior = key(), fromHost = state !== next;
     state = next;
     locked = blocked;
-    if (pending && valueFor(pending.field) === pending.value) {
+    if (!pending && !awaitingHost() && !missingCatalog()) {
+      stopWait();
+      if (["open","catalog"].includes(failedRequest?.field)) { failedRequest = null; selectionError = ""; }
+    } else if (!pending && missingCatalog() && !ackTimer && !failedRequest) {
+      waitForReply();
+    }
+    if (pending && fromHost && valueFor(pending.field) === pending.value) {
+      stopWait();
       pending = null;
       if (queuedEpisode !== null) {
         const requested = queuedEpisode;
@@ -2506,7 +2602,7 @@ export function hmbOpenLutShotPicker({container, state, shots = [], manualEdit =
       }
     } else if (pending && fromHost && state.status.phase === "error") return dispose.rejectSelection();
     const filters = JSON.stringify(fixedProject
-      ? [awaitingHost(),state.upload_episodes,state.upload_episodes_status,state.manual_episode,locked,pending]
+      ? [awaitingHost(),missingCatalog(),projectId(),state.project_display_name,state.upload_episodes,state.upload_episodes_status,state.manual_episode,locked,pending]
       : [key(),state.upload_groups,state.upload_group_selectable,state.upload_projects,state.upload_projects_notice,
         state.upload_episodes,state.upload_episodes_status,state.manual_episode,state.manual_project,state.project_display_name,locked,pending]);
     if (filters !== lastFilters) {
@@ -2529,6 +2625,7 @@ export function hmbOpenLutShotPicker({container, state, shots = [], manualEdit =
     render();
     doc.body.append(dialog);
     dialog.showModal();
+    if ((awaitingHost() && onRetryOpen) || missingCatalog()) waitForReply();
   } catch (error) {
     dispose();
     throw error;

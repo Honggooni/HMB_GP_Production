@@ -600,7 +600,9 @@ try {
   const group210 = "e210_s219c001-s220c001-s221c001-s222c001__";
   const singles = [218,219,220,221,222].map(n => "e210s" + n + "c001__");
   const shot2 = {channel_uuid:catalog.channel_uuid,shot_uuid:"shot-2"};
-  const linked = {...bound, shot:shot2, source:{...manual.source,...shot2},
+  const routeId = "hmbp2:0123456789abcdef01234567";
+  const linked = {...bound, project_id:routeId, project:{id:routeId,name:"superwings12",root:"D:/synthetic/project"},
+    shot:shot2, source:{...manual.source,...shot2},
     shot_catalog:{...catalog, generation:2, shots:catalog.shots.map((s,i)=>({...s,name:i===1?group210:singles[i]}))}};
   const jobs = singles.concat("e211s004c001__",group210).map(name => ({
     name, episode:name.slice(0,4), artist:"Fixture", status:"Work"
@@ -618,7 +620,7 @@ try {
   const confirmed = {...linked,upload_picker_manual:true,manual_project:manual.manual_project,
     upload_group:manual.upload_group,manual_episode:"e210",upload_episodes:["e208","e210"],upload_episodes_status:"partial"};
   const reply = {...confirmed,cgt_shots_picker_id:pickerId,cgt_shots_status:"ready",cgt_shots:jobs,
-    cgt_episodes:["e209","e210","e211"],upload_episodes:["e208","e210"]};
+    cgt_episodes:["e209","e210","e211"],upload_episodes:["e208","e210","e211"]};
   assert.equal(await actionCount("refresh_cut_jobs"),oldReads,"Opening a bound picker already starts the CGT query");
   assert.equal(await shotDraft(),group210);
   assert.equal(await grouped.count(),4);
@@ -635,7 +637,7 @@ try {
   assert.equal((await last("refresh_cut_jobs")).picker_id,pickerId);
   await setState(reply,303);
   assert.deepEqual((await shown()).sort(),singles,"No duplicate local, composite or CGT choices");
-  assert.deepEqual(await episode.locator("option").evaluateAll(items=>items.map(item=>item.value)),["","e208","e209","e210","e211"]);
+  assert.deepEqual(await episode.locator("option").evaluateAll(items=>items.map(item=>item.value)),["","e208","e210","e211"],"CGT-only e209 grants no upload rights");
   assert.equal(await episode.inputValue(),"e210");
   assert.equal(await shotDraft(),group210);
   await grouped.first().locator("select").selectOption("3");
@@ -653,9 +655,11 @@ try {
   assert.equal(await episode.inputValue(),"","Keep an explicit All filter on late updates");
   assert.equal(await grouped.first().locator("input").inputValue(),"e210s223c001","Preserve in-progress input before blur");
   assert.match(await picker.locator("[data-jobs-status]").textContent(),/일부/);
-  await pick("e211s004c001__").click();
-  assert.ok(await send.isDisabled(),"All does not permit mixed-episode submission");
+  assert.equal(await picker.locator("tbody tr button").count(),0,"Choose an episode before listing CGT assignments");
   await episode.selectOption("e211");
+  assert.deepEqual(await shown(),["e211s004c001__"],"Filter immediately, before the server reply");
+  await pick("e211s004c001__").click();
+  assert.ok(await send.isDisabled(),"A pending selection cannot send a mixed-episode draft");
   await setState({...reply,manual_episode:"e211"},310);
   assert.deepEqual(await shown(),["e211s004c001__"]);
   assert.ok(await send.isDisabled(),"Selecting an episode does not silently rename another episode's draft");
@@ -767,13 +771,18 @@ try {
   assert.equal(await currentProject.textContent(),linked.project_display_name);
   assert.ok(await project.isHidden());
   assert.ok(await groups.isHidden());
+  const writable = Array.from({length:43},(_,i)=>"e"+(200+i));
   const openedEdit = {...editUpload,upload_picker_manual:true,manual_project:manual.manual_project,
-    manual_episode:"e210",upload_episodes:["e210","e211","e212"],upload_episodes_status:"partial",
+    upload_bound_project_id:"superwings12",manual_episode:"e210",upload_episodes:writable,upload_episodes_status:"partial",
     upload_group_selectable:true,upload_groups:admin.upload_groups,
     upload_group:seoul.upload_group,upload_group_status:"confirmed",web_upload:{enabled:true,phase:"ready"}};
   const hydrated = {...openedEdit,cgt_shots_picker_id:first.picker_id,cgt_shots:jobs,cgt_shots_status:"ready",
-    cgt_episodes:["e210","e211"]};
+    cgt_episodes:["e210","e211","e955"]};
+  assert.equal(first.state.project_id,routeId);
   await setState(hydrated,363);
+  const optionCodes = () => episode.locator("option").evaluateAll(items=>items.map(el=>el.value).filter(Boolean));
+  assert.deepEqual(await optionCodes(),writable);
+  assert.equal(await project.inputValue(),"superwings12");
   assert.equal(await actionCount("refresh_cut_jobs"),readsBeforePicker,"No duplicate initial query");
   assert.ok(await send.isEnabled());
   assert.ok(await project.isHidden());
@@ -830,7 +839,9 @@ try {
   assert.equal(await episode.inputValue(),"e211","A late reply cannot restore an earlier episode");
   assert.equal(await actionCount("select_upload_episode"),episodesBefore+2);
   const chooseEpisode = await last("select_upload_episode");
-  assert.deepEqual([chooseEpisode.project_id,chooseEpisode.group_id,chooseEpisode.episode],["superwings12","grp-seoul","e211"]);
+  assert.deepEqual([chooseEpisode.project_id,chooseEpisode.group_id,chooseEpisode.episode],["superwings12",undefined,"e211"]);
+  assert.equal(chooseEpisode.state.project_id,routeId,"Keep ImageAsset routing separate from the broker project");
+  assert.equal(chooseEpisode.state.revision,368,"Destination reads must not skip same-revision host replies");
   const changedEpisode = {...hydrated,manual_episode:"e211"};
   await setState(changedEpisode,372);
   assert.equal(await shotDraft(),group210,"Keep the editable draft through episode changes");
@@ -851,11 +862,74 @@ try {
     [shot2.shot_uuid,group210,linked.project_id]);
   assert.equal(editRequest.state.timeline.length,2);
   assert.equal(await picker.count(),0);
+
+  // A real Binding uses a hashed ImageAsset identity. A lost episode reply
+  // must never cause a permanent wait, an auto-retry or an accidental upload.
+  await setState({...editUpload,upload_bound_project_id:"superwings12"},380);
+  await open();
+  const attempt = (await last("refresh_upload_projects")).picker_id;
+  const needsGrant = {...openedEdit,manual_project:{},manual_episode:"",upload_projects:[],
+    upload_episodes:[],upload_episodes_status:"unavailable",cgt_shots_picker_id:attempt,
+    cgt_episodes:["e210"],cgt_shots_status:"unavailable",cgt_shots_reason:"CGT 세션을 확인하세요."};
+  await setState(needsGrant,381);
+  assert.equal(await picker.locator("[data-jobs-status]").textContent(),needsGrant.cgt_shots_reason);
+  assert.deepEqual(await optionCodes(),[],"The only local clip cannot masquerade as a writable episode");
+  assert.ok(await send.isDisabled());
+  const grantReads = await actionCount("refresh_upload_projects");
+  await reload.click();
+  assert.equal(await actionCount("refresh_upload_projects"),grantReads+1);
+  const grants = await last("refresh_upload_projects");
+  assert.equal(grants.picker_id,attempt);
+  assert.equal(grants.picker_open,undefined,"Grant retry must keep the same dialog");
+  const assigned = Array.from({length:48},(_,i)=>({
+    name:"e210s"+(400+i)+"c001__", artist:"Fixture",status:"Work",episode:"e210"
+  }));
+  const available = {...openedEdit,cgt_shots_picker_id:attempt,cgt_shots:assigned,cgt_shots_status:"ready",
+    manual_episode:"",upload_episodes_status:"complete"};
+  await setState(available,382);
+  assert.deepEqual(await optionCodes(),writable);
+  await page.evaluate(()=>window.controller.update({value:JSON.stringify(window.state),onChange:payload=>{
+    const command = JSON.parse(JSON.stringify(payload)).__hmb_color_lut_command__;
+    if (command) window.commands.push(command);
+  }}));
+  await episode.selectOption("e210");
+  assert.deepEqual(await shown(),assigned.map(row=>row.name),"Only assigned tasks are shown, with the existing draft kept separately");
+  await pick(assigned[0].name).click();
+  assert.equal(await grouped.count(),5);
+  await grouped.last().locator("button").click();
+  assert.equal(await shotDraft(),group210);
+  const lost = await last("select_upload_episode");
+  assert.equal(lost.project_id,"superwings12");
+  assert.equal(lost.state.project_id,routeId);
+  assert.equal(lost.group_id,undefined);
+  assert.equal(lost.picker_id,attempt);
+  assert.equal(lost.state.revision,382);
+  assert.ok(await reload.isEnabled());
+  assert.ok(await send.isDisabled());
+  const sentBeforeTimeout = await page.evaluate(()=>window.commands.length);
+  const retryDestination = picker.locator("[data-retry-destination]");
+  await retryDestination.waitFor({state:"visible"});
+  assert.equal(await page.evaluate(()=>window.commands.length),sentBeforeTimeout,"Never poll or retry automatically");
+  assert.ok(await send.isDisabled());
+  assert.equal(await shotDraft(),group210);
+  assert.equal(await episode.inputValue(),"e210");
+  assert.match(await picker.locator("[role=status]").textContent(),/응답이 없습니다/);
+  await retryDestination.click();
+  assert.notEqual((await last("select_upload_episode")).id,lost.id);
+  await setState({...available,status:{phase:"error",message:"에피소드 선택을 다시 확인하세요."}},382);
+  assert.ok(await retryDestination.isVisible(),"Host rejects are visible immediately");
+  assert.ok(await send.isDisabled());
+  await retryDestination.click();
+  await setState({...available,manual_episode:"e210"},383);
+  assert.ok(await send.isEnabled());
+  assert.equal(await shotDraft(),group210);
+  await dismiss();
+  assert.equal(await writes(),uploadCount+1);
   assert.deepEqual(errors,[]);
   console.log(JSON.stringify({result:"PASS",uploadCancelStages:phases,singleUpload:true,boundPrivateCopy:true,onlyExplicitProject:true,filenamePreserved:true,
     linkedProjectFixed:true,echoes,rapidEpisodeChange:true,manualEditTarget:true,uploadTimelineWithoutPrimary:true,
     localTimelineWithoutPrimary:true,localClipNoBroker:true,localFeedback:true,
-    editableBoundAndOnlyGroups:true,cgtEpisodeUnion:true,cgtRetry:true,pickerScopedCGT:true,noMixedEpisodes:true,
+    editableBoundAndOnlyGroups:true,brokerEpisodesOnly:writable.length,assignedBeforeAck:assigned.length,internalRoutingPreserved:true,lostReplyRetry:true,cgtRetry:true,pickerScopedCGT:true,noMixedEpisodes:true,
     oneClickOneCommand:true,staleConfirmationRejected:true,immediateCodecSwitchWithoutHostEcho:true,
     prepareOnClickOnly:true,cancelStopsPreparation:true,probeRecoveryKeepsGrouping:true,onlyProbeRecovery:true,recoverExisting:true,webExportLabelFixed:true,localFFV1Preserved:true,manualOutputGate:true,retainedCanvas:true,realBrowser:true}));
 } finally { if(browser)await browser.close();await new Promise(resolve=>server.close(resolve)); }

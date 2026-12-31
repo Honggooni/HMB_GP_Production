@@ -4,6 +4,8 @@ import copy
 import hashlib
 import json
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import threading
 import types
@@ -299,12 +301,16 @@ class ManualLUTRegression(unittest.TestCase):
         self.node._schedule_manual_projects(force=True)
         self.fixture.drain()
 
-    def _open_linked_edit(self, *, timeline_only=False):
-        self.enable_company_groups(destination=True)
+    def _stage_linked_edit(self, *, timeline_only=False, project_wire=None):
         self.episodes[self.seoul] = ["e209", "e210"]
         self.node._episode_cache.clear()
         self.node._episode_key = None
-        self.node._hmb_follow_image_asset_project(PROJECTS[0])
+        if project_wire is None:
+            self.node._hmb_follow_image_asset_project(PROJECTS[0])
+        else:
+            source = types.SimpleNamespace()
+            with mock.patch.object(routing, "_subscription_for", return_value=types.SimpleNamespace(kind=routing.KIND_IMAGE_ASSET)):
+                self.assertTrue(routing._reconcile_color_lut_projects([source, self.node], source, project_wire))
         self.node._switch(dict(fixture.SHOT_B, name="e210_s219c001-s220c001-s221c001-s222c001__"))
         state = self.node._hmb_color_lut_state
         src = dict(state["shot"], generation_id="local-kling", task_id="local-kling",
@@ -315,6 +321,11 @@ class ManualLUTRegression(unittest.TestCase):
         state["timeline"] = [{"id": entry["id"], "b": 1, "e": 4}]
         self.enterContext(mock.patch.object(self.node, "_upload_graph_context",
                                             side_effect=AssertionError("No Generator task required for an edit")))
+        return state
+
+    def _open_linked_edit(self, *, timeline_only=False):
+        self.enable_company_groups(destination=True)
+        state = self._stage_linked_edit(timeline_only=timeline_only)
         self.send_edit("refresh_upload_projects", picker_open=True, manual_edit=True, cut_scope="all")
         for view in (self.node.get_parameter_value(target.UI), self.node.publish_update_to_parameter.call_args.args[1]):
             self.assertTrue(view["upload_picker_manual"])
@@ -362,6 +373,170 @@ class ManualLUTRegression(unittest.TestCase):
         for key in ("shot", "source", "project", "project_id", "settings"):
             self.assertEqual(state[key], original[key])
         self.assertFalse(any("/tasks/" in path for path in self.group_requests))
+
+    def _open_image_asset_upload(self, *, legacy=False):
+        self.enable_company_groups(destination=True)
+        root = "P:/projects/superwings12/Ai_Ct_image"
+        uid = "hmbp2:" + hashlib.sha256(b"hmb-image-project-v2\nsuperwings12").hexdigest()[:24]
+        wire = dict(project_root=root, project_id="superwings12", project_uid="" if legacy else uid)
+        state = self._stage_linked_edit(timeline_only=True, project_wire=wire)
+        identity = root if legacy else uid
+        self.assertEqual(state["project_id"], identity)
+        self.assertEqual(state["project"], {"id": identity, "name": "superwings12", "root": root})
+        episodes = [f"e{i:03}" for i in range(201, 244)]
+        self.episodes[self.seoul] = episodes
+        with mock.patch("_hmb_cgt.catalog", return_value=BoundPickerCGTRegression.snapshot()) as catalog:
+            self.send_edit("refresh_upload_projects", picker_open=True, manual_edit=True, cut_scope="all")
+            catalog.assert_called_once_with("superwings12", cancel=mock.ANY)
+        view = self.node.publish_update_to_parameter.call_args.args[1]
+        self.assertEqual(view["cgt_episodes"], ["e210"])
+        self.assertEqual(view["upload_bound_project_id"], "superwings12")
+        self.assertEqual(view["manual_project"]["id"], "superwings12")
+        self.assertEqual(view["upload_episodes"], episodes)
+        self.assertEqual(view["project_id"], identity)
+        self.send_edit("select_upload_episode", project_id=view["upload_bound_project_id"], episode="e210")
+        current = self.node.get_parameter_value(target.UI)
+        self.assertEqual(current["manual_episode"], "e210")
+        self.assertEqual(current["project_id"], identity)
+        self.assertTrue(current["web_upload"]["enabled"], current["web_upload"])
+        return state
+
+    def test_linked_asset_uid_uses_project_code_for_cgt_episode_and_export(self):
+        state = self._open_image_asset_upload()
+        original = copy.deepcopy(state["project"])
+        dest = dict(group_id=self.seoul, project_id="superwings12", episode="e210")
+
+        def export(clips, destination, **options):
+            return self.fixture.successful_export(clips[0]["path"], destination, state["settings"], **options)
+
+        def receive(context, **kwargs):
+            return {**self.ack(context), "group_id": self.seoul, "episode": "e210"}
+
+        with mock.patch("_hmb_color_lut.export_timeline", side_effect=export) as encode, \
+             mock.patch.object(self.node, "_upload_request", side_effect=receive) as send:
+            self.send_edit("export_upload", cut_scope="all", manual_edit=True, cut_name=state["shot"]["name"],
+                           expected_upload_target=dest)
+            encode.assert_called_once()
+            send.assert_called_once()
+            context = send.call_args.args[0]
+            self.assertEqual({k: context[k] for k in dest}, dest)
+            self.assertEqual(self.node._upload_projection()["phase"], "complete")
+        self.assertEqual(state["project"], original)
+        self.assertEqual(state["project_id"], original["id"])
+
+    def test_legacy_asset_root_uses_project_code_for_cgt_and_episode(self):
+        self._open_image_asset_upload(legacy=True)
+
+    def test_linked_open_drops_previous_only_group_before_catalog_returns(self):
+        self.enable_company_groups(destination=True)
+        self.select_manual_destination(self.gwangju, "katuri8", "e202")
+        self.assertEqual(self.node._upload_group["id"], self.gwangju)
+        self._stage_linked_edit(timeline_only=True)
+        self.node._command(dict(id="switch-to-linked", action="refresh_upload_projects", picker_id="edit",
+                                picker_open=True, manual_edit=True, cut_scope="all"))
+        self.assertIn(self.node._manual_projects_worker, fixture.ControlledThread.pending)
+        first = self.node.publish_update_to_parameter.call_args.args[1]
+        self.assertTrue(first["upload_picker_manual"])
+        self.assertEqual(first["upload_group"], {})
+        self.assertEqual(first["manual_project"], {})
+        self.assertEqual(first["upload_bound_project_id"], "superwings12")
+        self.assertEqual(first["manual_episode"], "")
+        self.fixture.drain()
+        current = self.node.get_parameter_value(target.UI)
+        self.assertEqual(current["upload_group"]["id"], self.seoul)
+        self.assertEqual(current["manual_project"]["id"], "superwings12")
+        self.assertEqual(current["upload_episodes"], ["e209", "e210"])
+
+    def _episode_before_broker(self):
+        # CGT and broker are independent readers. Deliver the CGT failure first,
+        # exactly as it reaches a linked picker with its local e210 shot.
+        with mock.patch.object(self.node, "_schedule_manual_projects"):
+            self.enable_company_groups(destination=True)
+        self.node._manual_projects, self.node._manual_projects_origin = [], ""
+        state = self._stage_linked_edit(timeline_only=True)
+        shot = state["shot"]
+        state["shot_catalog"] = dict(schema="hmb-shot-routing-catalog", version=1,
+            publisher_instance_uuid="fixture", channel_uuid=shot["channel_uuid"], generation=1,
+            metadata_sha256="a" * 64, shots=[dict(shot, revision=1)])
+        self.node._command(dict(id="first-click", action="refresh_upload_projects", picker_id="edit",
+                                picker_open=True, manual_edit=True, cut_scope="all"))
+        broker = self.node._manual_projects_worker
+        self.assertIn(broker, fixture.ControlledThread.pending)
+        for worker in list(fixture.ControlledThread.pending):
+            if worker is not broker:
+                worker.run()
+        view = self.node.publish_update_to_parameter.call_args.args[1]
+        self.assertEqual(view["cgt_shots_status"], "unavailable")
+        self.assertTrue(view["upload_picker_manual"])
+        self.assertEqual(view["upload_group"], {})
+        self.assertEqual(view["manual_project"], {})
+        self.assertEqual(view["upload_bound_project_id"], "superwings12")
+        self.assertEqual(view["cgt_shots_reason"], "CGT 로그인 필요")
+        self.assertEqual(self.group_requests, [])
+        return view
+
+    def test_delayed_widget_episode_with_initial_empty_group_uses_confirmed_member_group(self):
+        # Recreate a legacy empty-group packet with the widget's immutable capture
+        # and shot normalization, then deliver its JSON after the broker response.
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("The widget command roundtrip requires Node.js.")
+        view = self._episode_before_broker()
+        script = """
+import {readFileSync} from "node:fs";
+const widget = await import(process.argv[1]);
+const state = widget.hmbColorLUTState(JSON.parse(readFileSync(0, "utf8")));
+state.revision++;
+const command = widget.hmbColorLUTCommand("select_upload_episode", state, "select-early");
+console.log(JSON.stringify({...command, picker_id:"edit", project_id:state.project_id,
+                            group_id:state.upload_group.id, episode:"e210"}));
+"""
+        widget = Path(__file__).resolve().parents[2] / "widgets" / "HMBColorLUTLibraryWidget.js"
+        packet = subprocess.run([node, "--input-type=module", "-e", script, widget.as_uri()],
+                                input=json.dumps(view), capture_output=True, encoding="utf-8",
+                                timeout=20, check=True).stdout
+        self.assertEqual(json.loads(packet)["group_id"], "")
+        self.fixture.drain()
+        self.assertEqual(self.node._upload_group["id"], self.seoul)
+        self.node.after_value_set(types.SimpleNamespace(name=target.COMMAND), packet)
+        self.fixture.drain()
+        current = self.node.publish_update_to_parameter.call_args.args[1]
+        self.assertEqual(current["manual_episode"], "e210")
+        self.assertEqual(current["upload_group"]["id"], self.seoul)
+        self.assertTrue(current["web_upload"]["enabled"], current["web_upload"])
+
+    def test_episode_ui_fallback_before_grant_defers_probe_and_preserves_selection(self):
+        view = self._episode_before_broker()
+        view = dict(view, revision=view["revision"] + 1)
+        command = dict(id="select-before-grant", action="select_upload_episode", state=view,
+                       picker_id="edit", project_id="superwings12", group_id="", episode="e210")
+        with mock.patch.object(self.node, "_schedule_upload_probe", wraps=self.node._schedule_upload_probe) as probe:
+            self.node.after_value_set(types.SimpleNamespace(name=target.UI),
+                                      {**view, "__hmb_color_lut_command__": command})
+            self.assertEqual(self.node.get_parameter_value(target.UI)["manual_episode"], "e210")
+            probe.assert_not_called()
+            self.fixture.drain()
+            self.assertTrue(probe.called)
+        current = self.node.get_parameter_value(target.UI)
+        self.assertEqual(current["manual_episode"], "e210")
+        self.assertTrue(current["web_upload"]["enabled"], current["web_upload"])
+
+    def test_foreign_linked_episode_target_returns_visible_rejection(self):
+        state = self._open_linked_edit()
+        for group, project in ((self.gwangju, "superwings12"), (self.seoul, "katuri8")):
+            with self.subTest(group=group, project=project):
+                authored = dict(state, revision=state["revision"] + 1)
+                self.node.publish_update_to_parameter.reset_mock()
+                self.node._command(dict(id="foreign-" + project, action="select_upload_episode", state=authored,
+                                        picker_id="edit", project_id=project, group_id=group, episode="e210"))
+                self.node.publish_update_to_parameter.assert_called()
+                reply = self.node.publish_update_to_parameter.call_args.args[1]
+                self.assertGreater(reply["revision"], authored["revision"])
+                self.assertEqual(reply["status"]["phase"], "error")
+                self.assertTrue(reply["status"]["message"])
+                self.assertEqual(reply["manual_episode"], "")
+                self.assertEqual(reply["manual_project"], PROJECTS[0])
+                self.assertEqual(reply["upload_group"]["id"], self.seoul)
 
     def test_linked_edit_cgt_only_refreshes_on_explicit_request(self):
         with mock.patch("_hmb_cgt.catalog", return_value=BoundPickerCGTRegression.snapshot()) as catalog:
