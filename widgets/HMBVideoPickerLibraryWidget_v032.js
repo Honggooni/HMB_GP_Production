@@ -4681,8 +4681,12 @@ function hmbPickerOutputStyleMarkup() {
     .hmbvp #frame-info-time{font:600 13px/1.2 ui-monospace,Consolas,monospace;color:var(--hmb-text);letter-spacing:.04em}
     .hmbvp .video-controls .transport-button{width:100%;height:31px;display:grid;place-items:center;border-radius:10px}
     .hmbvp[data-theme] .video-controls #video-play-toggle{background:var(--hmb-selected);color:var(--hmb-accent-2);border-color:var(--hmb-accent)}
-    .hmbvp .frame-number-label{justify-self:end;margin:0;font-size:11px}
-    .hmbvp .frame-number-label input{width:76px;text-align:center;font-variant-numeric:tabular-nums}
+    .hmbvp .video-controls .transport-button[hidden]{display:none}
+    .hmbvp[data-theme] .viewport-panel:is([data-picker-tool-mode="crop"],[data-picker-tool-mode="concatenate"]) .video-controls{
+      grid-template-columns:minmax(max-content,1fr) 42px minmax(max-content,1fr);column-gap:10px
+    }
+    .hmbvp .frame-number-label{justify-self:end;margin:0;font-size:11px;white-space:nowrap}
+    .hmbvp .frame-number-label input{flex:none;width:76px;text-align:center;font-variant-numeric:tabular-nums}
     .hmbvp[data-theme] .viewport-panel .frame-info-strip{
       display:flex;align-items:center;justify-content:space-between;flex:0 0 36px;height:36px;
       padding-inline:10px;gap:6px;white-space:nowrap;font-size:10px;font-weight:600;

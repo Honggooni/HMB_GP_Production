@@ -54,6 +54,39 @@ try {
   assert.equal(await switches.count(), 4);
   assert.equal(await page.locator(".pass-choice svg").count(), 4);
   assert.equal(await page.locator(".palette-group [data-color]").count(), 35);
+  // Desktop removes hidden snapshot arrows from the grid. The tool tabs still
+  // need separate space for the timecode, centered play button and frame field.
+  const hiddenRule = await page.addStyleTag({content: ".video-controls [hidden]{display:none!important}"});
+  for (const mode of ["concatenate", "crop", "preview"]) {
+    await page.locator(`[data-picker-tool-tab="${mode}"]`).click();
+    await page.locator(`.viewport-panel[data-picker-tool-mode="${mode}"]`).waitFor();
+    for (const width of [740, 1600]) {
+      const layout = await page.evaluate(async width => {
+        host.style.width = width+"px";
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        const bar = host.querySelector(".video-controls");
+        const bounds = bar.getBoundingClientRect();
+        const visible = [...bar.children].filter(el => el.getClientRects().length);
+        const play = bar.querySelector("#video-play-toggle").getBoundingClientRect();
+        const label = bar.querySelector(".frame-number-label").getBoundingClientRect();
+        const field = bar.querySelector("#video-frame-number").getBoundingClientRect();
+        return {
+          controls: visible.map(el => el.id || (el.matches(".frame-number-label") ? "frame-number-label" : el.tagName)),
+          centered: Math.abs(play.left + play.width/2 - bounds.left - bounds.width/2) < 1,
+          separated: visible.every((el,i) => !i || el.getBoundingClientRect().left
+            >= visible[i-1].getBoundingClientRect().right + 4),
+          frameFits: label.height <= field.height + 1 && field.left > label.left
+            && Math.abs(field.right - (bounds.right - parseFloat(getComputedStyle(bar).paddingRight))) < 1,
+        };
+      },width);
+      const context = JSON.stringify({mode,width,layout});
+      assert.deepEqual(layout.controls, mode === "preview"
+        ? ["frame-info-time","snapshot-prev","video-play-toggle","snapshot-next","frame-number-label"]
+        : ["frame-info-time","video-play-toggle","frame-number-label"], context);
+      assert.ok(layout.centered && layout.separated && layout.frameFits, context);
+    }
+  }
+  await hiddenRule.evaluate(el => el.remove());
   const strip = page.locator(".frame-info-strip");
   const resolution = strip.locator("select#playblast-resolution");
   const custom = strip.locator("#playblast-custom-resolution");
