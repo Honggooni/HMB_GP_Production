@@ -48,9 +48,11 @@ const uploadProject = (value) => {
   return /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(id) && name
     ? { id, name, ...(displayName ? { display_name: displayName } : {}) } : null;
 };
+// The picker may authorize a new delivery without changing the editing shot.
+const manualDestination = state => !state.shot.shot_uuid || state.upload_picker_manual === true;
 function projectOptions(state) {
   const privateLabel = state.language === "ko" ? "마이박스" : "My Box";
-  if (state.shot.shot_uuid) {
+  if (!manualDestination(state)) {
     const bound = `<option value="${escape(state.project_id)}">${escape(state.project_display_name || state.project.name || "—")}</option>`;
     return state.project_id && state.project_id !== "my-box" && state.upload_projects.some(p => p.id === "my-box")
       ? bound + `<option value="my-box">${privateLabel}</option>` : bound;
@@ -111,6 +113,7 @@ export function hmbColorLUTState(input = {}) {
     project_display_name: clean(s.project_display_name, 256),
     manual_project_display_name: clean(s.manual_project_display_name, 256),
     manual_project: manualProject, upload_projects: projects,
+    ...(shot.shot_uuid && s.upload_picker_manual === true ? {upload_picker_manual:true} : {}),
     upload_group: { id: clean(record(s.upload_group).id, 128), name: clean(record(s.upload_group).name, 256) },
     upload_group_status: clean(s.upload_group_status, 32),
     upload_groups: (Array.isArray(s.upload_groups) ? s.upload_groups : []).map(g => ({ id: clean(record(g).id, 128), name: clean(record(g).name, 256) })).filter(g => g.id),
@@ -288,8 +291,8 @@ const TEXT = {
 Object.assign(TEXT.ko, { audioSource: "사운드 소스", currentSound: "현재 샷 사운드", renderedSound: "생성 당시 사운드", audioMix: "Audio Mix", soundConnected: "Sound Library 연결됨", soundMissing: "Sound Library를 연결하세요", originalAudio: "원본 오디오", preserveAudio: "유지하며 믹스", muteAudio: "음소거 / 선택 음원만", soundNote: "선택 음원은 지정경로 저장 · 최종출력 & 웹 업로드에 적용됩니다. 색상 보정 OFF 시 가능한 원본 영상은 재인코딩 없이 저장합니다.", saveLocal: "지정경로 저장", pathRequired: "저장할 파일의 전체 경로를 입력하세요.", uploadManualOff: "업로드하려면 출력 경로 직접 지정을 끄세요.", uploadSource: "원본 웹 업로드" });
 Object.assign(TEXT.en, { audioSource: "Sound source", currentSound: "Current Shot sound", renderedSound: "Sound captured at generation", audioMix: "Audio Mix", soundConnected: "Sound Library connected", soundMissing: "Connect a Sound Library", originalAudio: "Original audio", preserveAudio: "Preserve in mix", muteAudio: "Mute / Selected sounds only", soundNote: "Selected sounds apply to Save to path and Final export & web upload. With grading off, compatible video is copied without re-encoding.", saveLocal: "Save to path", pathRequired: "Enter the full output file path.", uploadManualOff: "Turn off manual output to upload.", uploadSource: "Upload original" });
 const textFor = (s) => TEXT[s.language] || TEXT.ko;
-const privateDestination = (s) => (s.shot.shot_uuid ? s.project_id : s.manual_project.id) === "my-box";
-const groupSelectable = state => !state.shot.shot_uuid && !privateDestination(state) && state.upload_group_selectable && state.upload_groups.length > 0;
+const privateDestination = (s) => (manualDestination(s) ? s.manual_project.id : s.project_id) === "my-box";
+const groupSelectable = state => manualDestination(state) && !privateDestination(state) && state.upload_group_selectable && state.upload_groups.length > 0;
 const groupReadOnlyDestination = state => state.upload_destination_readonly && !privateDestination(state);
 const groupOptions = state => {
   const choose = state.upload_groups.length && !state.upload_group.id
@@ -297,7 +300,7 @@ const groupOptions = state => {
   return choose + state.upload_groups.map(group =>
     `<option value="${escape(group.id)}">${escape(group.id === "ungrouped" ? textFor(state).groupUnassigned : group.name)}</option>`).join("");
 };
-const hasUploadDestination = (state) => Boolean(state.shot.shot_uuid
+const hasUploadDestination = (state) => Boolean(!manualDestination(state)
   || (state.manual_project.id && (state.manual_project.id === "my-box" || /^e(?!000)[0-9]{3}$/.test(state.manual_episode))));
 const uploadDestinationHint = (state) => state.manual_project.id
   ? (state.language === "ko" ? "업로드할 에피소드를 선택하세요." : "Select an episode to upload.")
@@ -327,16 +330,16 @@ const uploadProbeReason = (state, inPicker = false) => {
     default: return "";
   }
 };
-const exportAction = (state, openingPicker = false) => {
+const exportAction = (state, openingPicker = false, usesTimeline = false) => {
   const text = textFor(state);
   const local = state.output.codec === "ffv1";
   const label = local ? text.output : text.outputUpload;
-  let reason = !state.source.path && !state.source.url ? text.outputSource : "";
-  if (!reason && state.source.grade_unavailable) reason = state.source.grade_unavailable;
+  let reason = !usesTimeline && !state.source.path && !state.source.url ? text.outputSource : "";
+  if (!usesTimeline && !reason && state.source.grade_unavailable) reason = state.source.grade_unavailable;
   if (!reason && state.audio_mix.enabled && !state.sound.connected) reason = text.soundMissing;
   if (!local && !openingPicker) {
     if (!reason) reason = uploadProbeReason(state, true);
-    if (!reason && !state.shot.shot_uuid && !state.upload_projects.some(project => project.id === state.manual_project.id
+    if (!reason && manualDestination(state) && !state.upload_projects.some(project => project.id === state.manual_project.id
       && project.name === state.manual_project.name)) reason = text.outputUploadProject;
     if (!hasUploadDestination(state)) reason = uploadDestinationHint(state);
     if (groupReadOnlyDestination(state)) reason = text.groupBrowseOnly;
@@ -830,9 +833,11 @@ function hmbNativeUiImplementation(container, props = {}) {
     ["working", "busy", "exporting", "running", "encoding", "cancelling"].includes(state.status.phase) ||
     (state.status.phase === "probing" && !state.gallery.length);
   const outputBusy = () => editBusy() || state.status.phase === "probing";
-  const emptySelection = () => editor && !state.timeline.length && q("[data-cut-scope]").value !== "source";
+  const usesTimeline = () => !!editor && q("[data-cut-scope]").value !== "source";
+  const emptySelection = () => usesTimeline() && !state.timeline.length;
   const missingSelectedCut = () => editor?.isAuditioning() && q("[data-cut-scope]").value === "clip";
-  const requestCutSelection = () => say(state.language==="ko" ? "타임라인에서 출력할 컷을 선택하세요." : "Select a cut on the timeline first.");
+  const cutSelectionHint = () => state.language==="ko" ? "타임라인에서 출력할 컷을 선택하세요." : "Select a cut on the timeline first.";
+  const requestCutSelection = () => say(cutSelectionHint());
   const syncCutSelection = () => {
     const original = editor.isAuditioning();
     // The gallery is for preview. Never grade the parked cut behind it.
@@ -840,17 +845,51 @@ function hmbNativeUiImplementation(container, props = {}) {
     q("[data-cut-copy]").disabled = original || !!latestProps.disabled || editBusy() || !state.timeline.length;
     q('[data-view="boundary"]').disabled = original || state.timeline.length < 2;
   };
+  // Local cuts read the verified gallery, even if the Generator preview has gone away.
+  const saveIssue = t => {
+    if (!state.output.manual_output_enabled) return t.manual;
+    if (latestProps.disabled) return "노드 잠금을 해제한 뒤 저장하세요.";
+    if (outputBusy()) return activityLabels[activityStage()] || t.pending;
+    if (usesTimeline()) {
+      if (emptySelection()) return "타임라인에 영상을 추가하세요.";
+      if (!editor.hasCuts()) return "타임라인 원본과 프레임 범위를 확인하세요.";
+      if (missingSelectedCut()) return cutSelectionHint();
+    } else {
+      if (!state.source.path) return t.outputSource;
+      if (state.source.grade_unavailable) return state.source.grade_unavailable;
+    }
+    return state.audio_mix.enabled && !state.sound.connected ? t.soundMissing : "";
+  };
+  const saveFailure = message => {
+    const suffix = state.output.codec === "ffv1" ? ".mkv" : ".mov";
+    if (/already exists|matches the source/i.test(message)) return "이미 존재하는 파일입니다. 새 파일 이름으로 저장하세요.";
+    if (/choose a new .*output|export requires|absolute file path|output directory/i.test(message))
+      return "존재하는 폴더에 새 " + suffix + " 파일의 전체 경로를 입력하세요.";
+    if (/permission denied|access is denied/i.test(message)) return "저장할 폴더의 쓰기 권한을 확인하세요.";
+    return /[가-힣]/.test(message) ? message : "저장하지 못했습니다. 영상과 출력 경로를 확인하세요.";
+  };
+  const showNotice = (message, phase, detail = "") => {
+    const notice = q("[data-upload-reason]");
+    if (notice.getAttribute("data-probe") !== phase) notice.setAttribute("data-probe", phase);
+    if (notice.textContent !== message) notice.textContent = message;
+    notice.title = detail || message;
+  };
   // FFV1 is local only and uses the footer for the same save action.
   const syncLocalSave = () => {
     const ffv1 = state.output.codec === "ffv1";
     const local = q("[data-export-local]");
     local.hidden = ffv1;
     const save = ffv1 ? q('[data-action="export"]') : local;
-    save.disabled = !state.output.manual_output_enabled || !!latestProps.disabled || outputBusy() ||
-      !state.source.path || !!state.source.grade_unavailable || !!emptySelection() ||
-      (state.audio_mix.enabled && !state.sound.connected);
-    const t = textFor(state);
-    save.title = !state.output.manual_output_enabled ? t.manual : ffv1 ? t.outputLocalFormat : t.saveLocal;
+    const t = textFor(state), issue = saveIssue(t);
+    save.disabled = !!issue;
+    save.title = issue || (ffv1 ? t.outputLocalFormat : t.saveLocal);
+    if (state.output.manual_output_enabled) {
+      const failed = !state.status.upload_stage && ["error","failed"].includes(state.status.phase);
+      const sent = [t.pending, t.commandError, t.transportError, t.pathRequired].includes(localMessage);
+      const feedback = issue || (sent ? localMessage : failed ? saveFailure(state.status.message) : "");
+      showNotice(feedback, !feedback ? "" : outputBusy() || feedback === t.pending ? "checking" : "error",
+        issue || (sent ? localDetail : failed ? state.status.message : ""));
+    }
     return !save.disabled;
   };
   const sync = (fromHost = false) => {
@@ -915,20 +954,20 @@ function hmbNativeUiImplementation(container, props = {}) {
     q("[data-manual-output]").checked = state.output.manual_output_enabled;
     const path = q("[data-output-path]"); path.disabled = !state.output.manual_output_enabled; path.placeholder = state.output.manual_output_enabled ? t.customPath : t.autoPath; path.setAttribute("aria-label", t.path); if (doc.activeElement !== path) path.value = state.output.path;
     q("[data-codec]").value = state.output.codec; q("[data-codec]").setAttribute("aria-label", t.codec);
-    const exportMode = exportAction(state, Boolean(editor));
+    const exportMode = exportAction(state, Boolean(editor), usesTimeline());
     const exportButton = q('[data-action="export"]'); exportButton.disabled = busy || Boolean(exportMode.reason);
     if (!editor) exportButton.hidden = exportMode.action === "export_upload" && !hasUploadDestination(state);
     exportButton.textContent = exportMode.label;
     exportButton.title = exportMode.title; exportButton.setAttribute("aria-label", exportMode.label); q('[data-action="cancel"]').hidden = !busy || !!state.upload_operation;
     if (editor) {
-      const emptyEdit = emptySelection();
+      const emptyEdit = emptySelection() || (usesTimeline() && !editor.hasCuts());
       const recovery = needsUploadRecovery(state) && state.output.codec !== "ffv1";
       exportButton.disabled = busy || !!latestProps.disabled || (recovery
         ? !state.web_upload.enabled || groupReadOnlyDestination(state) : emptyEdit || Boolean(exportMode.reason));
       exportButton.textContent = recovery ? state.web_upload.phase === "unknown" ? t.uploadCheck : "미리보기 확인 · 복구"
         : exportMode.action === "export" ? t.saveLocal : state.language === "ko" ? "업로드" : "Upload";
       exportButton.setAttribute("aria-label", exportButton.textContent);
-      exportButton.title = recovery ? state.web_upload.reason : emptyEdit ? "타임라인에 영상을 추가하세요."
+      exportButton.title = recovery ? state.web_upload.reason : emptyEdit ? "타임라인의 영상과 프레임 범위를 확인하세요."
         : exportMode.reason || (exportMode.action === "export" ? t.outputLocalFormat : "프로젝트와 샷 선택");
     }
     if (state.output.manual_output_enabled && state.output.codec !== "ffv1") {
@@ -951,13 +990,13 @@ function hmbNativeUiImplementation(container, props = {}) {
       exportButton.removeAttribute("data-upload-cancel");
       exportButton.setAttribute("aria-haspopup", "dialog");
     }
-    const showReceipt = ["unknown","media_retry","complete","uploading","absent"].includes(state.web_upload.phase);
-    const probe = uploadProbeReason(state), notice = q("[data-upload-reason]");
-    const failure = state.status.upload_stage && !busy && !state.upload_operation
-      ? uploadFailureText(state, state.status.upload_stage, state.status.message) : "";
-    notice.setAttribute("data-probe", probe ? state.web_upload.phase : failure ? "error" : "");
-    notice.textContent = probe || failure || (showReceipt ? state.web_upload.reason : "");
-    notice.title = notice.textContent;
+    if (!state.output.manual_output_enabled) {
+      const showReceipt = ["unknown","media_retry","complete","uploading","absent"].includes(state.web_upload.phase);
+      const probe = uploadProbeReason(state);
+      const failure = state.status.upload_stage && !busy && !state.upload_operation
+        ? uploadFailureText(state, state.status.upload_stage, state.status.message) : "";
+      showNotice(probe || failure || (showReceipt ? state.web_upload.reason : ""), probe ? state.web_upload.phase : failure ? "error" : "");
+    }
     paintActivity();
     paintStatus("");
     const result = q("[data-result]"); result.textContent = t.result; result.hidden = !state.result.url; if (state.result.url && /^(https?:|blob:|\/)/i.test(state.result.url)) result.href = state.result.url; else { result.removeAttribute("href"); result.hidden = true; }
@@ -1010,6 +1049,7 @@ function hmbNativeUiImplementation(container, props = {}) {
       if (!clean(path.value)) {
         path.focus({preventScroll:true});
         say(textFor(state).pathRequired);
+        syncLocalSave();
         return;
       }
       extra = {...extra, local_only:true};
@@ -1055,11 +1095,13 @@ function hmbNativeUiImplementation(container, props = {}) {
       }
       if (!current()) return;
       if (owner && owner === pickerDispose && action.startsWith("select_upload_")) owner.rejectSelection();
+      if (owner && owner === pickerDispose && action === "refresh_cut_jobs") owner.updateCatalog([], "unavailable");
       if (priorUpload && !state.lut_activity && state.web_upload.phase === "uploading") {
         state.web_upload = priorUpload;
         sync();
       }
       say(TEXT.ko.commandError, `${textFor(state).commandError}: ${error?.message || error}`);
+      if (extra.local_only) syncLocalSave();
     };
     try {
       let result;
@@ -1095,7 +1137,7 @@ function hmbNativeUiImplementation(container, props = {}) {
     const rows = new Map(state.gallery.map(r=>[r.id,r]));
     const files = selectedCuts().map(c=>rows.get(c.id));
     if(q("[data-cut-scope]").value==="source")files.push({...state.source,shot_name:state.shot.shot_uuid?state.shot.name:""});
-    const shots=files.map(row=>({shot_uuid:row?.shot_uuid||"",name:row?.shot_name||row?.name?.match(/e\d{3,}s\d{3,}c\d{3,}/i)?.[0]?.toLowerCase()||""}));
+    const shots=files.map(row=>({shot_uuid:row?.shot_uuid||"",name:row?.shot_name||row?.name?.match(/e\d{3,}(?:_s\d{3,}c\d{3,}(?:-s\d{3,}c\d{3,})+|s\d{3,}c\d{3,})/i)?.[0]?.toLowerCase()||""}));
     // Only destination commands may change the upload project while the dialog is open.
     // The media, edit and actual shot binding must still be the ones the user reviewed.
     const signature = () => JSON.stringify([shotKey(state),state.shot.shot_uuid && state.project_id,
@@ -1106,20 +1148,22 @@ function hmbNativeUiImplementation(container, props = {}) {
     // A delayed selection or close must only affect the dialog that issued it.
     const pickerId = win.crypto?.randomUUID?.() || `lut-${Date.now()}-${Math.random().toString(36).slice(2)}`;
     const sendPicker = (action, extra) => command(action, {...extra, picker_id:pickerId});
-    pickerDispose=hmbOpenLutShotPicker({container,state,shots,onCancel:()=>{dismissPicker();restoreFocus();},onDestination:sendPicker,
+    pickerDispose=hmbOpenLutShotPicker({container,state,shots,usesTimeline:usesTimeline(),onCancel:()=>{dismissPicker();restoreFocus();},onDestination:sendPicker,
       onUpload:selection=>{
         // The explicit confirmation hands the prepared context to export_upload.
         pickerDispose=null;
         restoreFocus();
         if (disposed || latestProps.disabled || signature()!==stamp || q('[data-action="export"]').disabled
-            || needsUploadRecovery(state) || exportAction(state).reason) {
+            || needsUploadRecovery(state) || exportAction(state,false,usesTimeline()).reason) {
           if (!disposed) sendPicker("dismiss_upload_picker");
           say("편집 내용이나 대상이 변경되었습니다. 다시 확인하세요.");return;
         }
-        sendPicker("export_upload",{cut_name:selection.name,...selection.destination});
+        sendPicker("export_upload",{cut_name:selection.name,...selection.destination,
+          ...(state.upload_picker_manual ? {manual_edit:true} : {})});
       }});
     pickerDispose.pickerId = pickerId;
-    sendPicker("refresh_upload_projects", {picker_open:true});
+    sendPicker("refresh_upload_projects", {picker_open:true,cut_scope:q("[data-cut-scope]").value,cut_index:editor.getIndex(),
+      ...(state.shot.shot_uuid ? {manual_edit:true} : {})});
     pickerDispose?.loadJobs();
   };
   const switchContext = (mutate) => {
@@ -1271,7 +1315,8 @@ function hmbNativeUiImplementation(container, props = {}) {
       if (sameShot && pickerDispose && incoming.revision >= state.revision) {
         let payload = nextProps.value ?? nextProps.parameterValue ?? nextProps.defaultValue ?? nextProps;
         if (typeof payload === "string") { try { payload = JSON.parse(payload); } catch { payload = null; } }
-        if (Array.isArray(payload?.cgt_shots)) incomingJobs = payload.cgt_shots;
+        if ((Array.isArray(payload?.cgt_shots) || payload?.cgt_shots_status)
+            && (!payload.cgt_shots_picker_id || payload.cgt_shots_picker_id === pickerDispose.pickerId)) incomingJobs = payload;
       }
       const previousResponseState = responseStateKey();
       // Other LUT bindings are live even when an older settings revision is in flight.
@@ -1333,9 +1378,11 @@ function hmbNativeUiImplementation(container, props = {}) {
         if (incoming.shot_catalog.generation >= (state.shot_catalog.generation || 0)) state.shot_catalog = incoming.shot_catalog;
       } else { settingsCache.set(cacheKey(), copy(state.settings)); state = incoming; settingsCache.set(cacheKey(), copy(state.settings)); }
       acceptResponseState(previousResponseState);
-      if (state.status.message || state.status.phase !== "idle") localMessage = "";
+      if (state.status.message || state.status.phase !== "idle"
+          || (state === incoming && localMessage === textFor(state).pending)) localMessage = "";
       sync(true);
-      if (incomingJobs && state === incoming) pickerDispose?.updateCatalog(incomingJobs);
+      if (incomingJobs && state === incoming) pickerDispose?.updateCatalog(incomingJobs.cgt_shots || [],
+        incomingJobs.cgt_shots_status, incomingJobs.cgt_episodes);
     },
     cleanup() {
       if (disposed) return;
@@ -1367,7 +1414,10 @@ function hmbNativeUiImplementation(container, props = {}) {
         command("remove_cut_source",{source_id:id});
       },
       getView:()=>({mode,wipe}),pauseSource:pause,canDraw,showPlayback,
-      onSelection:syncCutSelection,
+      onSelection:()=>{
+        syncCutSelection();
+        if (state.output.manual_output_enabled && q("[data-cut-scope]").value === "clip") syncLocalSave();
+      },
       onGrade:g=>{
         state.settings=hmbColorLUTSettings(g);
         syncGradeControls();
@@ -1898,7 +1948,7 @@ export default function HMBColorLUTLibraryWidget(container, props) {
   return hmbNativeStockSafetyContract(container, props, hmbNativeStockSafetyImplementation);
 }
 
-export function hmbOpenLutShotPicker({container, state, shots = [], onUpload, onCancel, onDestination}) {
+export function hmbOpenLutShotPicker({container, state, shots = [], usesTimeline = false, onUpload, onCancel, onDestination}) {
   const doc = container.ownerDocument, dialog = doc.createElement("dialog");
   const t = (ko, en) => state.language === "en" ? en : ko;
   const find = selector => dialog.querySelector(selector);
@@ -1921,7 +1971,7 @@ export function hmbOpenLutShotPicker({container, state, shots = [], onUpload, on
 
   // Names are a local draft. The host confirms manual upload destinations separately.
   const canonical = value => String(value ?? "").trim()
-    .replace(/^(e\d{3,})\/(\1s\d{3,}c\d{3,}__)$/i, "$2")
+    .replace(/^(e\d{3,})\/(\1_?s\d{3,}c\d{3,}(?:-s\d{3,}c\d{3,})*__)$/i, "$2")
     .replace(/^(e\d{3,}s\d{3,}c\d{3,})_*$/i, (_, code) => code.toLowerCase() + "__");
   // Match _cut_name's final stem constraints before dismissing the dialog.
   const valid = name => name.length > 0 && [...name].length <= 120 && !name.endsWith(".")
@@ -1930,29 +1980,39 @@ export function hmbOpenLutShotPicker({container, state, shots = [], onUpload, on
     && !/\b(authorization|api[_ -]?key|access[_ -]?token|bearer|password|secret|session[_ -]?token)\b\s*[:=]?\s*\S+/i.test(name);
   const number = n => String(n).padStart(2, "0");
   const catalog = state.shot_catalog?.shots || [], choices = new Map(), rows = [];
-  const selected = shot => rows.some(r => (shot.shot_uuid && r.shot_uuid === shot.shot_uuid)
-    || canonical(r.name).toLowerCase() === shot.name.toLowerCase());
+  const episodeOf = name => /^e(?!000)\d{3}(?!\d)/i.exec(name)?.[0].toLowerCase() || "";
+  // Unpack only the grouped codes produced by groupName. Custom names stay intact.
+  const shotNames = value => {
+    const name = canonical(value);
+    const group = /^(e\d{3,})_(s\d{3,}c\d{3,}(?:-s\d{3,}c\d{3,})+)_*$/i.exec(name);
+    return group ? group[2].split("-").map(code => canonical(group[1] + code)) : [name];
+  };
+  const nameKeys = value => shotNames(value).map(name => name.toLowerCase());
+  // A name is reusable after a rename. The source UUID is never a destination lock.
+  const selected = shot => rows.some(r => nameKeys(r.name).includes(shot.name.toLowerCase()));
   function remember(shot) {
     const uuid = clean(shot.shot_uuid, 128);
-    const bound = uuid && catalog.find(c => c.shot_uuid === uuid);
-    const name = canonical(bound?.name || shot.name);
-    if (!name || (!uuid && name.toLowerCase() === "only")) return null;
-    const key = name.toLowerCase();
-    const item = choices.get(key) || {name, shot_uuid: "", episode: /^e\d{3,}/.exec(name)?.[0] || ""};
-    if (uuid && !choices.has(key)) {
-      item.shot_uuid = uuid;
-      item.number = bound?.number;
-    }
-    if (shot.artist) item.artist = clean(shot.artist, 256);
-    if (shot.status) item.status = clean(shot.status, 256);
-    if (shot.episode) item.episode = clean(shot.episode, 256);
-    choices.set(key, item);
-    return item;
+    const source = uuid && catalog.find(c => c.shot_uuid === uuid);
+    const names = shotNames(source?.name || shot.name);
+    if (!names[0] || (!uuid && names[0].toLowerCase() === "only")) return [];
+    return names.map((name, index) => {
+      const key = name.toLowerCase();
+      const item = choices.get(key) || {name, shot_uuid:"", episode:episodeOf(name)};
+      if (uuid && index === 0 && !item.shot_uuid) {
+        item.shot_uuid = uuid;
+        item.number = source?.number;
+      }
+      if (shot.artist) item.artist = clean(shot.artist, 256);
+      if (shot.status) item.status = clean(shot.status, 256);
+      if (!item.episode) item.episode = clean(shot.episode, 256).toLowerCase();
+      choices.set(key, item);
+      return item;
+    });
   }
-  const active = new Set(shots.map(remember).filter(Boolean));
+  const active = new Set(shots.flatMap(remember));
   catalog.forEach(remember);
   const localChoices = new Map(choices);
-  let jobs = [], page = 0;
+  let jobs = [], jobEpisodes = [], jobStatus = "", page = 0;
   const add = (item, parent = null) => {
     if (!item || rows.length >= 5 || selected(item)) return false;
     const free = n => !rows.some(row => row.slot === n);
@@ -1991,7 +2051,10 @@ export function hmbOpenLutShotPicker({container, state, shots = [], onUpload, on
     .hmb-lut-picker [data-upload]{background:#88305f;border-color:#f472b6}
     .hmb-lut-picker .picker-body{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,1fr);gap:14px;flex:1;min-height:0;padding:14px 16px;overflow:auto;overscroll-behavior:contain}
     .hmb-lut-picker section{background:#0e1525;border:1px solid #354058;border-radius:8px;padding:12px;display:flex;flex-direction:column;gap:9px;min-height:516px}
-    .hmb-lut-picker section>b{font-size:13px}
+    .hmb-lut-picker .heading{display:flex;align-items:center;gap:8px}
+    .hmb-lut-picker .heading b{font-size:13px;margin-right:auto}
+    .hmb-lut-picker .heading small{color:#bdcce2;font-size:11px}
+    .hmb-lut-picker .heading button{min-height:26px;padding:3px 6px}
     .hmb-lut-picker .filters,.hmb-lut-picker .manual{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:6px}
     .hmb-lut-picker .filters label{display:grid;gap:4px}
     .hmb-lut-picker [hidden]{display:none!important}
@@ -2022,7 +2085,8 @@ export function hmbOpenLutShotPicker({container, state, shots = [], onUpload, on
   </style>
   <header><b>${title}</b><button type="button" data-dismiss aria-label="${t("닫기", "Close")}">×</button></header>
   <div class="picker-body">
-    <section><b data-list-title></b>
+    <section><div class="heading"><b data-list-title></b><small data-jobs-status aria-live="polite"></small>
+      <button type="button" data-jobs-refresh>${t("CGT 새로고침", "Refresh CGT")}</button></div>
       <label data-group-choice hidden>${t("그룹", "Group")}<select data-group-select></select></label>
       <div class="filters">
         <label>${t("프로젝트", "Project")}<select data-project></select></label>
@@ -2031,7 +2095,7 @@ export function hmbOpenLutShotPicker({container, state, shots = [], onUpload, on
       <div class="catalog"><table><thead></thead><tbody></tbody></table></div>
       <div class="pages" hidden><button type="button">${t("이전", "Previous")}</button><span></span><button type="button">${t("다음", "Next")}</button></div>
     </section>
-    <section><b data-count></b>
+    <section><div class="heading"><b data-count></b><button type="button" data-clear>${t("전체 해제", "Clear all")}</button></div>
       <div class="preview"><b>${t("예상 네이밍", "Filename")}</b><output aria-live="polite"></output></div>
       <div class="selection"></div>
       <div class="manual"><b>${t("수동 샷 추가", "Add manually")}</b>
@@ -2045,21 +2109,27 @@ export function hmbOpenLutShotPicker({container, state, shots = [], onUpload, on
   const project = find("[data-project]"), episode = find("[data-episode]"), group = find("[data-group-select]");
   const manual = find(".manual input"), target = find(".manual select");
   const send = find("[data-upload]"), apply = find(".manual button"), feedback = find("[role=status]");
-  const bound = !!state.shot.shot_uuid;
+  const linked = !!state.shot.shot_uuid;
+  let bound = !manualDestination(state), openingCatalog = linked;
   const projectId = () => bound ? state.project_id : state.manual_project.id || "";
-  let privateCopy = false, pending = null, locked = false, lastLookup = "", lastFilters = "", selectionError = "";
+  let privateCopy = false, pending = null, locked = false, lastFilters = "", selectionError = "";
   const personal = () => privateCopy || privateDestination(state);
-  const key = () => personal() ? "my-box" : JSON.stringify([state.upload_group.id, projectId()]);
+  const key = () => personal() ? "my-box" : JSON.stringify([bound ? "bound" : state.upload_group.id, projectId()]);
+  // The bound picker_open command also starts CGT. Keep "All" across host updates.
+  let lastLookup = linked ? key() : "", boundEpisode = episodeOf(state.shot.name);
+  const reload = find("[data-jobs-refresh]"), clear = find("[data-clear]");
   const valueFor = field => ({group_id:state.upload_group.id, project_id:projectId(), episode:state.manual_episode})[field];
   const loadJobs = () => {
     if (disposed || pending || personal() || !projectId() || lastLookup === key()) return;
     lastLookup = key();
+    find("[data-jobs-status]").textContent = t("CGT 조회 중…", "Checking CGT…");
     onDestination?.("refresh_cut_jobs");
   };
   function request(action, field, value, extra = {}) {
     if (pending || disposed || locked || value === valueFor(field)) return;
     selectionError = "";
     pending = {field,value};
+    if (field !== "episode") openingCatalog = false;
     // Wait for the host before enabling confirmation for a new destination.
     send.disabled = project.disabled = episode.disabled = group.disabled = true;
     feedback.textContent = t("업로드 대상 확인 중…", "Checking destination…");
@@ -2077,11 +2147,17 @@ export function hmbOpenLutShotPicker({container, state, shots = [], onUpload, on
     find(".filters").classList.toggle("private", personal());
     episode.parentElement.hidden = personal();
     episode.disabled = locked || !!pending || personal() || !projectId();
+    reload.hidden = personal() || !projectId();
+    reload.disabled = locked || !!pending;
     if (pending) ({group_id:group,project_id:project,episode})[pending.field].value = pending.value;
   }
   function updateEpisodes() {
-    const before = bound ? episode.value || /^e[0-9]{3}/i.exec(state.shot.name)?.[0]?.toLowerCase() : state.manual_episode;
-    const episodes = new Set(bound ? [...choices.values()].map(item => item.episode).filter(Boolean) : state.upload_episodes);
+    const before = bound ? boundEpisode : state.manual_episode;
+    const episodes = new Set(state.upload_episodes);
+    if (bound) {
+      for (const code of jobEpisodes) episodes.add(code);
+      for (const item of choices.values()) if (item.episode) episodes.add(item.episode);
+    }
     const status = state.upload_episodes_status;
     const partial = status === "partial" || status === "unavailable";
     const placeholder = bound ? t("전체", "All") : status === "loading" ? t("목록 확인 중…", "Loading…")
@@ -2091,7 +2167,7 @@ export function hmbOpenLutShotPicker({container, state, shots = [], onUpload, on
     option(episode, placeholder, "");
     if (!personal()) for (const code of [...episodes].sort()) option(episode, code, code);
     if (episodes.has(before) && !personal()) episode.value = before;
-    episode.title = partial ? t("다시 열어 목록 갱신", "Reopen to refresh") : "";
+    episode.title = partial ? bound ? t("CGT 새로고침으로 목록 갱신", "Refresh CGT to retry") : t("다시 열어 목록 갱신", "Reopen to refresh") : "";
   }
   function destinationError() {
     if (locked) return t("작업 중에는 업로드할 수 없습니다.", "Busy");
@@ -2101,22 +2177,32 @@ export function hmbOpenLutShotPicker({container, state, shots = [], onUpload, on
       : t("기존 업로드의 미리보기를 확인해야 합니다. 창을 닫고 ‘미리보기 확인 · 복구’를 누르세요.", "Close this dialog and check the previous upload preview.");
     if (selectionError) return selectionError;
     if (privateCopy && !state.upload_projects.some(item => item.id === "my-box")) return t("마이박스 권한을 확인하세요.", "Check My Box access.");
-    const reason = exportAction(state).reason;
+    const reason = exportAction(state, false, usesTimeline).reason;
     if (reason) return reason;
-    if (!personal() && !bound) {
-      if (!episode.value || episode.value !== state.manual_episode) return t("에피소드를 다시 선택하세요.", "Select an episode.");
-      if (rows.some(row => [...row.name.matchAll(/e[0-9]{3}(?![0-9])/ig)].some(m => m[0].toLowerCase() !== episode.value))) {
+    if (!personal()) {
+      if (!bound && (!episode.value || episode.value !== state.manual_episode)) return t("에피소드를 다시 선택하세요.", "Select an episode.");
+      const codes = new Set(rows.flatMap(row => Array.from(row.name.matchAll(/e[0-9]{3}(?![0-9])/ig), m => m[0].toLowerCase())));
+      if (episode.value) codes.add(episode.value);
+      if (codes.size > 1 || codes.has("e000")) {
         return t("샷 이름과 선택한 에피소드가 다릅니다.", "The shot and episode do not match.");
       }
     }
     return "";
   }
   const pages = find(".pages"), prev = pages.firstElementChild, next = pages.lastElementChild;
-  function updateCatalog(items, initial = false) {
+  function updateCatalog(items, status, episodes, initial = false) {
     if (disposed || !Array.isArray(items) || (!initial && (personal() || pending?.field === "project_id" || pending?.field === "group_id"))) return;
-    if (!initial && items.length === jobs.length && items.every((item, i) =>
+    const codes = Array.isArray(episodes) ? episodes.map(episodeOf).filter(Boolean) : [];
+    const phase = status || (items.length ? "ready" : initial ? "" : "empty");
+    const note = {loading:t("CGT 조회 중…", "Checking CGT…"), unavailable:t("CGT 연결 실패", "CGT unavailable"),
+      empty:t("CGT 배정 샷 없음", "No CGT assignments"), truncated:t("CGT 일부만 표시", "Partial CGT list")};
+    find("[data-jobs-status]").textContent = Object.hasOwn(note, phase) ? note[phase] : "";
+    if (!initial && phase === "loading") return;
+    if (!initial && phase === jobStatus && codes.join() === jobEpisodes.join() && items.length === jobs.length && items.every((item, i) =>
       ["name", "artist", "status", "episode"].every(key => item[key] === jobs[i][key]))) return;
     jobs = items;
+    jobStatus = phase;
+    jobEpisodes = codes;
     choices.clear();
     for (const [key, item] of localChoices) choices.set(key, {...item});
     for (const {name, artist, status, episode} of jobs) remember({name, artist, status, episode});
@@ -2132,11 +2218,15 @@ export function hmbOpenLutShotPicker({container, state, shots = [], onUpload, on
     const owners = roots(), members = rows.map(r => ({
       name: canonical(r.name), shot_uuid: r.shot_uuid, parent: r.parent ? rows.indexOf(r.parent) + 1 : 0,
     }));
-    const name = owners.map(groupName).join("+");
-    const unique = new Set(members.map(row => row.name.toLowerCase()));
+    const draft = owners.map(groupName).join("+");
+    // A bound upload carries its destination in cut_name, never in the source binding.
+    const prefix = bound && !personal() && episode.value && episode.value !== episodeOf(state.shot.name);
+    const name = draft && prefix && !episodeOf(draft) ? episode.value + "_" + draft : draft;
+    const keys = members.flatMap(row => nameKeys(row.name));
     const error = destinationError() || (!rows.length ? t("업로드할 샷을 선택하세요.", "Choose a shot.")
       : !valid(name) || members.some(row => !valid(row.name)) ? t("유효한 파일 이름을 1~120자로 입력하세요.", "Use a valid filename of 1–120 characters.")
-      : unique.size !== rows.length ? t("중복된 샷 이름을 확인하세요.", "Check duplicate shot names.") : "");
+      : keys.length > 5 ? t("최대 5개 샷까지 선택하세요.", "Choose up to five shots.")
+      : new Set(keys).size !== keys.length ? t("중복된 샷 이름을 확인하세요.", "Check duplicate shot names.") : "");
     find("output").textContent = name || "—";
     find("output").title = name;
     find("[data-count]").textContent = t("선택한 샷 · 대표 / 하위", "Selected shots · Parent / child") + ` (${rows.length}/5)`;
@@ -2145,6 +2235,7 @@ export function hmbOpenLutShotPicker({container, state, shots = [], onUpload, on
       ? state.web_upload.phase === "idle" ? "checking" : state.web_upload.phase : "");
     feedback.textContent = error || (active.size > 5 ? t("타임라인의 샷 중 최대 5개를 선택하세요.", "Choose up to five shots from the timeline.") : "");
     send.disabled = !!error;
+    clear.disabled = !rows.length;
     apply.textContent = target.value ? t("이름 적용", "Rename") : t("수동 추가", "Add");
     apply.disabled = !manual.value.trim() || (!target.value && rows.length >= 5);
     return {name, members};
@@ -2194,28 +2285,35 @@ export function hmbOpenLutShotPicker({container, state, shots = [], onUpload, on
     }
   }
   function card(row) {
-    const el = node("article"), locked = children(row).length > 0, n = number(row.slot);
+    const el = node("article"), n = number(row.slot);
     el.style.setProperty("--slot", HMB_COLOR_LUT_SHOT_PALETTE[row.slot]);
     const select = node("select"), input = node("input");
-    option(select, locked ? t("묶음 대표", "Group") : t("독립 대표", "Parent"), "");
-    if (!locked) for (const owner of roots()) if (owner !== row) {
+    option(select, children(row).length ? t("묶음 대표", "Group") : t("독립 대표", "Parent"), "");
+    for (const owner of rows) if (owner !== row && (!owner.parent || owner.parent === row)) {
       option(select, t(number(owner.slot) + "의 하위", "Of " + number(owner.slot)), owner.slot);
     }
     select.value = row.parent?.slot || "";
-    select.disabled = locked;
     select.setAttribute("aria-label", n + t(" 대표·하위 선택", " Grouping"));
     select.onchange = () => {
-      row.parent = roots().find(r => r.slot === Number(select.value)) || null;
+      const owner = rows.find(r => r.slot === Number(select.value)) || null;
+      if (owner) {
+        // Promote a child, or merge into another group, without creating a cycle.
+        owner.parent = null;
+        for (const child of children(row)) child.parent = owner;
+      }
+      row.parent = owner;
       render();
     };
     input.value = row.name;
     input.setAttribute("aria-label", n + t(" 샷 이름", " Shot name"));
     input.oninput = () => { row.name = input.value; updateChoices(); refresh(); };
     input.onchange = () => { input.value = row.name = canonical(row.name); slots(); refresh(); };
-    const remove = button(t("선택 해제", "Remove"), () => { rows.splice(rows.indexOf(row), 1); render(); });
-    remove.disabled = locked;
+    const remove = button(t("선택 해제", "Remove"), () => {
+      for (const child of children(row)) child.parent = null;
+      rows.splice(rows.indexOf(row), 1);
+      render();
+    });
     remove.setAttribute("aria-label", n + " " + remove.textContent);
-    if (locked) remove.title = select.title = t("하위 샷을 먼저 분리하세요.", "Detach child shots first.");
     el.append(node("b", n + " · " + (row.parent ? t("하위", "Child") : t("대표", "Parent"))), select, input, remove);
     return el;
   }
@@ -2242,18 +2340,20 @@ export function hmbOpenLutShotPicker({container, state, shots = [], onUpload, on
     slots(); list(); refresh();
   }
   const go = index => { page = index; list(); find(".catalog").scrollTop = 0; };
+  clear.onclick = () => { rows.length = 0; render(); };
+  reload.onclick = () => { lastLookup = ""; loadJobs(); };
   group.onchange = () => request("select_upload_group", "group_id", group.value);
   project.onchange = () => {
     if (bound) {
       privateCopy = project.value === "my-box";
       lastLookup = "";
-      updateCatalog([], true);
+      updateCatalog([], "", [], true);
       updateFilters();
       list(); refresh(); loadJobs();
     } else request("select_upload_project", "project_id", project.value, {group_id:state.upload_group.id});
   };
   episode.onchange = () => {
-    if (bound) go(0);
+    if (bound) { boundEpisode = episode.value; go(0); refresh(); }
     else request("select_upload_episode", "episode", episode.value, {group_id:state.upload_group.id,project_id:projectId()});
   };
   const retryEpisodes = () => {
@@ -2271,12 +2371,21 @@ export function hmbOpenLutShotPicker({container, state, shots = [], onUpload, on
   apply.onclick = () => {
     const owner = rows.find(r => String(r.slot) === target.value);
     const name = canonical(manual.value);
-    if (!valid(name) || rows.some(r => r !== owner && canonical(r.name).toLowerCase() === name.toLowerCase())) {
+    const keys = nameKeys(name);
+    if (!valid(name) || new Set(keys).size !== keys.length || rows.some(r => r !== owner && nameKeys(r.name).some(key => keys.includes(key)))) {
       feedback.textContent = t("샷 이름의 형식과 중복을 확인하세요.", "Check for invalid or duplicate names.");
       return;
     }
     if (owner) owner.name = name;
-    else if (!add({name, shot_uuid: ""})) return;
+    else {
+      const names = shotNames(name);
+      if (rows.length + names.length > 5) {
+        feedback.textContent = t("최대 5개 샷까지 선택하세요.", "Choose up to five shots.");
+        return;
+      }
+      const start = rows.length;
+      for (const code of names) add({name:code, shot_uuid:""}, rows[start]);
+    }
     manual.value = target.value = "";
     render();
   };
@@ -2306,7 +2415,7 @@ export function hmbOpenLutShotPicker({container, state, shots = [], onUpload, on
     onUpload(result);
   };
   dispose.loadJobs = loadJobs;
-  dispose.updateCatalog = items => updateCatalog(items);
+  dispose.updateCatalog = (items, status, episodes) => updateCatalog(items, status, episodes);
   dispose.rejectSelection = () => {
     if (disposed || !pending) return;
     pending = null;
@@ -2317,9 +2426,11 @@ export function hmbOpenLutShotPicker({container, state, shots = [], onUpload, on
   dispose.updateState = (next, blocked) => {
     if (disposed) return;
     if (state.shot.channel_uuid !== next.shot.channel_uuid || state.shot.shot_uuid !== next.shot.shot_uuid
-        || (bound && state.project_id !== next.project_id)) return cancel();
-    const prior = key(), fromHost = state !== next;
+        || (linked && state.project_id !== next.project_id)) return cancel();
+    const prior = key(), priorProject = projectId(), fromHost = state !== next;
     state = next;
+    bound = !manualDestination(state);
+    if (!bound) privateCopy = false;
     locked = blocked;
     if (pending && valueFor(pending.field) === pending.value) pending = null;
     else if (pending && fromHost && state.status.phase === "error") return dispose.rejectSelection();
@@ -2329,8 +2440,9 @@ export function hmbOpenLutShotPicker({container, state, shots = [], onUpload, on
     if (filters !== lastFilters) {
       lastFilters = filters;
       if (key() !== prior) {
-        lastLookup = "";
-        updateCatalog([], true);
+        lastLookup = openingCatalog ? key() : "";
+        if (openingCatalog && priorProject === projectId()) updateEpisodes();
+        else updateCatalog([], "", [], true);
       } else updateEpisodes();
       updateFilters();
       page = 0;
@@ -2340,7 +2452,8 @@ export function hmbOpenLutShotPicker({container, state, shots = [], onUpload, on
     if (!pending && lastLookup !== key()) queueMicrotask(loadJobs);
   };
   try {
-    updateCatalog(personal() ? [] : state.cgt_shots || [], true);
+    updateCatalog(personal() ? [] : state.cgt_shots || [], personal() ? "" : state.cgt_shots_status,
+      personal() ? [] : state.cgt_episodes, true);
     updateFilters();
     render();
     doc.body.append(dialog);
@@ -3725,5 +3838,5 @@ function hmbMountCutEditor(root, options) {
     history=[];redoStack.length=0;clips=[];
     root.removeAttribute("data-cut-preview-active");root.removeAttribute("data-cut-boundary");
   }
-  return {sync,restoreSelectedGrade,setGrade,copyGrade,stop,draw,stepPreview,jump,clearTrim,cleanup,getTimeline,getIndex:()=>index,isAuditioning:()=>audition};
+  return {sync,restoreSelectedGrade,setGrade,copyGrade,stop,draw,stepPreview,jump,clearTrim,cleanup,getTimeline,hasCuts:()=>clips.length>0,getIndex:()=>index,isAuditioning:()=>audition};
 }

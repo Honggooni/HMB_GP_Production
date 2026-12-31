@@ -584,8 +584,211 @@ try {
   assert.equal(await writes(),beforeStops);
   assert.equal(await actionCount("refresh_upload_projects"),beforeDialogs);
   assert.equal(await picker.count(),0);
+  // A linked edit may start with one composite Generator shot but it has the
+  // same editable naming draft as Only. CGT is advisory, never a new binding.
+  const group210 = "e210_s219c001-s220c001-s221c001-s222c001__";
+  const singles = [218,219,220,221,222].map(n => "e210s" + n + "c001__");
+  const shot2 = {channel_uuid:catalog.channel_uuid,shot_uuid:"shot-2"};
+  const linked = {...bound, shot:shot2, source:{...manual.source,...shot2},
+    shot_catalog:{...catalog, generation:2, shots:catalog.shots.map((s,i)=>({...s,name:i===1?group210:singles[i]}))}};
+  const jobs = singles.concat("e211s004c001__",group210).map(name => ({
+    name, episode:name.slice(0,4), artist:"Fixture", status:"Work"
+  }));
+  const pick = name => picker.locator("tbody tr").filter({hasText:name}).locator("button");
+  const shown = () => picker.locator("tbody td:first-child").allTextContents();
+  const shotDraft = () => picker.locator("output").textContent();
+  const clearAll = picker.locator("[data-clear]"), reload = picker.locator("[data-jobs-refresh]");
+  const oldReads = await actionCount("refresh_cut_jobs"), beforeEdit = await writes();
+  await setState(linked,300);
+  await open();
+  const pickerId = (await last("refresh_upload_projects")).picker_id;
+  const reply = {...linked,cgt_shots_picker_id:pickerId,cgt_shots_status:"ready",cgt_shots:jobs,
+    cgt_episodes:["e209","e210","e211"],upload_episodes:["e208","e210"]};
+  assert.equal(await actionCount("refresh_cut_jobs"),oldReads,"Opening a bound picker already starts the CGT query");
+  assert.equal(await shotDraft(),group210);
+  assert.equal(await grouped.count(),4);
+  assert.equal(await picker.locator("footer b").textContent(),"1개 대표 · 3개 하위");
+  assert.deepEqual((await shown()).sort(),singles);
+  assert.ok(await grouped.first().locator("button").isEnabled(),"The parent can be removed without deleting its children");
+  await setState({...linked,cgt_shots_picker_id:pickerId,cgt_shots_status:"loading"},301);
+  assert.match(await picker.locator("[data-jobs-status]").textContent(),/조회 중/);
+  await setState({...linked,cgt_shots_picker_id:pickerId,cgt_shots_status:"unavailable",cgt_shots:[]},302);
+  assert.match(await picker.locator("[data-jobs-status]").textContent(),/연결 실패/);
+  assert.ok(await send.isEnabled(),"An unavailable display catalog does not invalidate a verified upload");
+  await reload.click();
+  assert.equal(await actionCount("refresh_cut_jobs"),oldReads+1);
+  assert.equal((await last("refresh_cut_jobs")).picker_id,pickerId);
+  await setState(reply,303);
+  assert.deepEqual((await shown()).sort(),singles,"No duplicate local, composite or CGT choices");
+  assert.deepEqual(await episode.locator("option").evaluateAll(items=>items.map(item=>item.value)),["","e208","e209","e210","e211"]);
+  assert.equal(await episode.inputValue(),"e210");
+  assert.equal(await shotDraft(),group210);
+  await grouped.first().locator("select").selectOption("3");
+  assert.equal(await shotDraft(),"e210_s220c001-s219c001-s221c001-s222c001__");
+  await grouped.first().locator("button").click();
+  assert.equal(await picker.locator("footer b").textContent(),"3개 대표 · 0개 하위");
+  await grouped.first().locator("input").fill("e210s223c001");
+  assert.ok(await pick(singles[1]).isEnabled(),"Rename frees the old name, even when it is the linked UUID");
+  await pick(singles[1]).click();
+  await grouped.first().locator("input").fill(group210);
+  assert.ok(await send.isDisabled(),"Manual aggregate cannot hide duplicate constituents");
+  await grouped.first().locator("input").fill("e210s223c001");
+  await episode.selectOption("");
+  await setState({...reply,cgt_shots_status:"truncated"},304);
+  assert.equal(await episode.inputValue(),"","Keep an explicit All filter on late updates");
+  assert.equal(await grouped.first().locator("input").inputValue(),"e210s223c001","Preserve in-progress input before blur");
+  assert.match(await picker.locator("[data-jobs-status]").textContent(),/일부/);
+  await pick("e211s004c001__").click();
+  assert.ok(await send.isDisabled(),"All does not permit mixed-episode submission");
+  await episode.selectOption("e211");
+  assert.deepEqual(await shown(),["e211s004c001__"]);
+  assert.ok(await send.isDisabled(),"Selecting an episode does not silently rename another episode's draft");
+  await clearAll.click();
+  assert.ok(await send.isDisabled());
+  await picker.locator(".manual input").fill("custom");
+  await picker.locator(".manual button").click();
+  assert.equal(await shotDraft(),"e211_custom","An unnumbered name carries the selected episode");
+  await clearAll.click();
+  await pick("e211s004c001__").click();
+  await setState(reply,305);
+  assert.equal(await episode.inputValue(),"e211");
+  assert.equal(await writes(),beforeEdit);
+  const renamed = await submit("e211s004c001");
+  assert.equal(renamed.state.shot.shot_uuid,shot2.shot_uuid);
+  assert.equal(renamed.state.shot.name,group210);
+  assert.equal(renamed.expected_upload_target,undefined);
+  assert.equal(renamed.state.cgt_shots,undefined,"Transient CGT data must never enter persisted state or export commands");
+  await setState(linked,310);
+  await open();
+  await setState({...linked,cgt_shots_picker_id:pickerId,cgt_shots:jobs,cgt_shots_status:"ready"},311);
+  assert.equal(await episode.locator('option[value="e211"]').count(),0,"Ignore replies for the previous dialog");
+  assert.equal(await shotDraft(),group210);
+  await dismiss();
+  await setState({...manual,manual_episode:"e210",upload_episodes:["e210"]},320);
+  await open();
+  await picker.locator(".manual input").fill(group210);
+  await picker.locator(".manual button").click();
+  assert.equal(await grouped.count(),4);
+  assert.equal(await shotDraft(),group210);
+  await grouped.nth(1).locator("select").selectOption("");
+  assert.equal(await picker.locator("footer b").textContent(),"2개 대표 · 2개 하위");
+  await dismiss();
+  // A local timeline does not depend on the Generator's primary source, valid
+  // broker credentials, or an open CGT picker. Only "Original" needs that path.
+  const scope = page.locator("[data-cut-scope]");
+  const editOnly = {...linked,source:{},output:{...localHEVC,path:"D:/synthetic/Edit.mov"},
+    web_upload:{enabled:false,phase:"unavailable",source_blocked:true,reason:invalidSource},
+    gallery:[{id:"edited",name:"Cut.mov",path:"D:/synthetic/Cut.mov",frames:90,fps:24}],
+    timeline:[{id:"edited",b:2,e:40,mute:true},{id:"edited",b:50,e:78}]};
+  const requestStart = await page.evaluate(()=>window.commands.length);
+  await setState(editOnly,330);
+  assert.ok(await localSave.isDisabled());
+  assert.match(await probeNotice.textContent(),/영상.*불러/);
+  await scope.selectOption("all");
+  assert.ok(await localSave.isEnabled());
+  assert.equal(await probeNotice.textContent(),"");
+  await localSave.click();
+  const fullSave = await last("export");
+  assert.deepEqual([fullSave.local_only,fullSave.cut_scope,fullSave.state.output.path],[true,"all","D:/synthetic/Edit.mov"]);
+  assert.deepEqual(fullSave.state.timeline.map(c=>[c.id,c.b,c.e,c.mute]),[["edited",2,40,true],["edited",50,78,false]]);
+  assert.match(await probeNotice.textContent(),/처리/);
+  await setState({...editOnly,status:{phase:"working",message:"Encoding original source…"}},332);
+  assert.ok(await localSave.isDisabled());
+  assert.match(await probeNotice.textContent(),/인코딩/);
+  await setState({...editOnly,status:{phase:"error",message:"Choose a new .mov output in an existing folder."}},333);
+  assert.ok(await localSave.isEnabled());
+  assert.match(await probeNotice.textContent(),/새 .mov 파일/);
+  await setState({...editOnly,timeline:[{id:"missing",b:1,e:4}]},334);
+  assert.ok(await localSave.isDisabled());
+  assert.match(await probeNotice.textContent(),/원본과 프레임/);
+  await setState({...editOnly,source:{...editOnly.gallery[0],...shot2,grade_unavailable:"원본 보정 불가"}},335);
+  await scope.selectOption("source");
+  assert.ok(await localSave.isDisabled());
+  assert.match(await probeNotice.textContent(),/보정 불가/);
+  await scope.selectOption("clip");
+  await page.locator(".ct-source").first().click();
+  assert.ok(await localSave.isDisabled());
+  assert.match(await probeNotice.textContent(),/컷을 선택/);
+  await page.locator(".ct-clip").nth(1).click();
+  assert.ok(await localSave.isEnabled());
+  await outputPath.fill("");
+  await localSave.click();
+  assert.match(await probeNotice.textContent(),/경로/);
+  await outputPath.fill("D:/synthetic/Cut2.mov");
+  await localSave.click();
+  const clipSave = await last("export");
+  assert.deepEqual([clipSave.local_only,clipSave.cut_scope,clipSave.cut_index,clipSave.state.output.path],
+    [true,"clip",1,"D:/synthetic/Cut2.mov"]);
+  await page.evaluate(()=>window.controller.update({...window.props(),value:{...window.state,revision:350},
+    onCommand:()=>Promise.reject(new Error("Synthetic transport error"))}));
+  await localSave.click();
+  assert.match(await probeNotice.textContent(),/요청을 전달/);
+  assert.deepEqual(await page.evaluate(start=>window.commands.slice(start).map(c=>c.action),requestStart),["export","export"]);
+  assert.equal(await picker.count(),0);
+  // New hosts authorize the very same Only destination controls for a bound
+  // timeline. A destination change must not mutate the edit or the Generator.
+  const editUpload = {...editOnly,output:{codec:"hevc10"},web_upload:idle,
+    gallery:editOnly.gallery.map(row=>({...row,shot_uuid:shot2.shot_uuid,shot_name:group210}))};
+  await setState(editUpload,360);
+  await scope.selectOption("source");
+  assert.ok(await outputButton.isDisabled());
+  await scope.selectOption("all");
+  await setState({...editUpload,timeline:[]},361);
+  assert.ok(await outputButton.isDisabled());
+  await setState(editUpload,362);
+  const readsBeforePicker = await actionCount("refresh_cut_jobs");
+  await open();
+  const first = await last("refresh_upload_projects");
+  assert.deepEqual([first.manual_edit,first.cut_scope,first.cut_index],[true,"all",0]);
+  assert.ok(await send.isDisabled(),"Wait for authorization before sending");
+  const openedEdit = {...editUpload,upload_picker_manual:true,manual_project:manual.manual_project,
+    manual_episode:"e210",upload_episodes:["e210","e211"],upload_group_selectable:true,upload_groups:admin.upload_groups,
+    upload_group:seoul.upload_group,upload_group_status:"confirmed",web_upload:{enabled:true,phase:"ready"}};
+  await setState({...openedEdit,cgt_shots_picker_id:first.picker_id,cgt_shots:jobs,cgt_shots_status:"ready"},363);
+  assert.equal(await actionCount("refresh_cut_jobs"),readsBeforePicker,"Bound to Only handoff reuses the opening query");
+  assert.ok(await send.isEnabled());
+  assert.ok(await project.isEnabled());
+  assert.ok(await groups.isVisible());
+  assert.equal(await episode.inputValue(),"e210");
+  assert.equal(await shotDraft(),group210);
+  await groups.selectOption("grp-gwangju");
+  assert.equal((await last("select_upload_group")).group_id,"grp-gwangju");
+  assert.ok(await send.isDisabled());
+  const changedGroup = {...openedEdit,upload_group:{id:"grp-gwangju",name:"광주"},
+    manual_project:{},manual_episode:"",upload_episodes:[]};
+  await setState(changedGroup,366);
+  await project.selectOption("katuri8");
+  assert.equal((await last("select_upload_project")).project_id,"katuri8");
+  const changedProject = {...changedGroup,manual_project:katuri.manual_project,upload_episodes:["e211"]};
+  await setState(changedProject,369);
+  await episode.selectOption("e211");
+  const chooseEpisode = await last("select_upload_episode");
+  assert.deepEqual([chooseEpisode.project_id,chooseEpisode.group_id,chooseEpisode.episode],["katuri8","grp-gwangju","e211"]);
+  assert.ok(await send.isDisabled());
+  const changedEpisode = {...changedProject,manual_episode:"e211",cgt_shots_picker_id:first.picker_id,
+    cgt_shots:jobs.filter(j=>j.episode==="e211"),cgt_shots_status:"ready"};
+  await setState(changedEpisode,372);
+  assert.equal(await shotDraft(),group210,"Keep the editable draft through target changes");
+  assert.ok(await send.isDisabled(),"Do not send the old e210 name to e211");
+  await clearAll.click();
+  await pick("e211s004c001__").click();
+  assert.ok(await send.isEnabled());
+  const uploadCount = await writes();
+  await send.evaluate(btn=>{btn.click();btn.click()});
+  assert.equal(await writes(),uploadCount+1);
+  const editRequest = await last("export_upload");
+  assert.deepEqual(editRequest.expected_upload_target,{group_id:"grp-gwangju",project_id:"katuri8",episode:"e211"});
+  assert.deepEqual([editRequest.picker_id,editRequest.manual_edit,editRequest.cut_scope,editRequest.cut_name],
+    [first.picker_id,true,"all","e211s004c001__"]);
+  assert.deepEqual([editRequest.state.shot.shot_uuid,editRequest.state.shot.name,editRequest.state.project_id],
+    [shot2.shot_uuid,group210,linked.project_id]);
+  assert.equal(editRequest.state.timeline.length,2);
+  assert.equal(await picker.count(),0);
   assert.deepEqual(errors,[]);
   console.log(JSON.stringify({result:"PASS",uploadCancelStages:phases,singleUpload:true,boundPrivateCopy:true,onlyExplicitProject:true,filenamePreserved:true,
+    boundOnlyDestinationParity:true,manualEditTarget:true,uploadTimelineWithoutPrimary:true,
+    localTimelineWithoutPrimary:true,localClipNoBroker:true,localFeedback:true,
+    editableBoundAndOnlyGroups:true,cgtEpisodeUnion:true,cgtRetry:true,pickerScopedCGT:true,noMixedEpisodes:true,
     oneClickOneCommand:true,staleConfirmationRejected:true,immediateCodecSwitchWithoutHostEcho:true,
     prepareOnClickOnly:true,cancelStopsPreparation:true,probeRecoveryKeepsGrouping:true,onlyProbeRecovery:true,recoverExisting:true,webExportLabelFixed:true,localFFV1Preserved:true,manualOutputGate:true,retainedCanvas:true,realBrowser:true}));
 } finally { if(browser)await browser.close();await new Promise(resolve=>server.close(resolve)); }

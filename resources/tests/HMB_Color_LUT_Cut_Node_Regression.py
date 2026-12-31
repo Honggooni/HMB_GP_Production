@@ -459,6 +459,75 @@ class ColorLUTCutNode(unittest.TestCase):
         capture.assert_not_called()
         chain.assert_not_called()
 
+    def save_local(self, path, scope, index=0):
+        # A command can precede delivery of the corresponding output-path edit.
+        authored = copy.deepcopy(self.state)
+        authored.pop("shot_states", None)
+        authored.update(revision=authored["revision"] + 1,
+                        output=dict(codec="prores", path=str(path), manual_output_enabled=True))
+        request = dict(id=uuid.uuid4().hex, action="export", local_only=True,
+                       cut_scope=scope, cut_index=index, state=authored)
+        self.send(json.dumps(request), parameter=target.COMMAND)
+
+    def test_local_bound_save_survives_unavailable_workflow_archive(self):
+        shot = dict(channel_uuid="channel", shot_uuid="shot", number=1, name="Shot 1")
+        self.send(dict(shot=shot, revision=1))
+        self.send(dict(shot, path=str(self.first), completed=True, generation_id="kling-local-id",
+                       task_id="kling-local-id", result_revision=1), parameter=target.SOURCE)
+        clip, = self.state["timeline"]
+        self.edit([{**clip, "b": 2, "e": 7}, {**clip, "b": 12, "e": 15}])
+        for scope, frames, lookup in (("all", 10, dict(side_effect=OSError("workflow offline"))),
+                                      ("clip", 4, dict(return_value=self.first))):
+            # The second lookup returns an existing file, not a writable data folder.
+            path = self.directory / f"로컬 지정 {scope}.mov"
+            with self.subTest(scope=scope), mock.patch.object(target, "_workflow_data_directory", **lookup):
+                self.save_local(path, scope, 1)
+                self.assertEqual(self.state["status"]["phase"], "complete", self.state["status"])
+                self.assertEqual(Path(self.state["result"]["path"]), path)
+                self.assertEqual(lut.probe_source(path)["frame_count"], frames)
+                warnings = self.state["result"].get("postprocess_warnings", [])
+                self.assertIn("archive", {warning["stage"] for warning in warnings})
+                self.assertFalse(self.state["result"].get("web_export_proof"))
+
+    def test_local_timeline_without_generator_only_exports_verified_cuts(self):
+        shot = dict(channel_uuid="channel", shot_uuid="shot", number=1, name="Shot 1")
+        self.send(dict(shot=shot, revision=1))
+        self.browse(self.first)
+        self.assertFalse(self.state["source"].get("path"))
+        card = self.projected_gallery[0]["id"]
+        self.edit([dict(id=card, b=1, e=3), dict(id=card, b=10, e=14)])
+        for scope, frames in (("all", 8), ("clip", 5)):
+            path = self.directory / f"별도 편집 {scope}.mov"
+            with self.subTest(scope=scope):
+                self.save_local(path, scope, 1)
+                self.assertEqual(self.state["status"]["phase"], "complete", self.state["status"])
+                self.assertEqual(lut.probe_source(path)["frame_count"], frames)
+                self.assertFalse(self.state["source"].get("path"))
+        missing = self.directory / "없는 원본.mov"
+        self.save_local(missing, "source")
+        self.assertEqual(self.state["status"]["phase"], "error")
+        self.assertFalse(missing.exists())
+        self.first.write_bytes(self.second.read_bytes())
+        changed = self.directory / "교체된 원본.mov"
+        self.save_local(changed, "all")
+        self.assertEqual(self.state["status"]["phase"], "error")
+        self.assertIn("변경", self.state["status"]["message"])
+        self.assertFalse(changed.exists())
+
+    def test_local_save_reports_every_repeated_invalid_path_click(self):
+        self.browse(self.first)
+        for _ in range(2):
+            self.node.publish_update_to_parameter.reset_mock()
+            previous = self.state["revision"]
+            self.save_local(" ", "all")
+            notices = [call.args[1] for call in self.node.publish_update_to_parameter.call_args_list
+                       if call.args and call.args[0] == target.UI]
+            self.assertTrue(notices, "Each failed save must acknowledge the click")
+            self.assertGreater(notices[-1]["revision"], previous)
+            self.assertEqual(notices[-1]["status"]["phase"], "error")
+            self.assertIn("경로", notices[-1]["status"]["message"])
+            self.assertFalse(self.state["result"])
+
     def test_editor_manual_mode_blocks_upload_and_recovery_until_turned_off(self):
         self.browse(self.first)
         self.send({**self.state, "revision": self.state["revision"] + 1,

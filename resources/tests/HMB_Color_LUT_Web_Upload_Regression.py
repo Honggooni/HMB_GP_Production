@@ -52,6 +52,7 @@ class ColorLUTUploadRegression(unittest.TestCase):
                 **self.project, "display_name": "HMB Color LUT", "shot": {**SHOT_A, "name": "e201s001c001__", "source_node_instance_id": self.source["source_node_instance_id"]}})
         self.patches = [
             mock.patch.object(target, "_upload_receipt_path", side_effect=lambda key: self.root / "receipts" / (key + ".json")),
+            mock.patch("_hmb_cgt.catalog", return_value={"status": "LOGIN_REQUIRED"}),
             mock.patch.object(target, "_upload_bridge", return_value=self.bridge),
             mock.patch.object(target.HMBColorLUTLibrary, "_upload_retry_wait", return_value=True),
             mock.patch.object(routing, "_same_flow_nodes", return_value=("private-flow", [self.node, self.asset, self.generator])),
