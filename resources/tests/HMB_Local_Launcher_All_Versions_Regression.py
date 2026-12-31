@@ -781,6 +781,25 @@ foreach ($case in 'recovered','persistent','engine','auth','version','foreign','
             with self.assertRaisesRegex(ValueError, "Sign-in"):
                 runner.run_selected(login=True, verify_only=True)
 
+    @unittest.skipUnless(os.name == "nt", "Windows retained Desktop host")
+    def test_team_login_prepares_tray_without_local_update_permission(self):
+        runner, spec, current, receipt = self.select_protected()
+        team = {**spec, "team": receipt}
+        team.pop("local_updates")
+        with (mock.patch.object(runner, "_launcher_selection", return_value=(Path(runner.__file__).parent, team)),
+              mock.patch.object(runner, "_team_runtime", return_value=receipt) as verify,
+              mock.patch.object(runner.sys, "executable", str(self.gold / launcher.GUI_PYTHON)),
+              mock.patch.object(runner, "_desktop_window", return_value=None),
+              mock.patch.object(runner, "_ensure_closed_hidden"),
+              mock.patch.object(runner, "_checked_runtime", return_value=(current, self.desktop_entry, None)),
+              mock.patch.object(runner, "launch_current", return_value=0) as start):
+            self.assertEqual(runner._login_start(), 0)
+            verify.assert_called_once_with(team)
+            start.assert_called_once()
+            self.assertTrue(start.call_args.kwargs["login"])
+            self.assertTrue(start.call_args.kwargs["isolated"])
+            self.assertFalse(start.call_args.kwargs["local_updates"])
+
     @unittest.skipUnless(os.name == "nt", "Windows install transaction")
     def test_sign_in_yields_to_install_and_pending_exit(self):
         import ctypes

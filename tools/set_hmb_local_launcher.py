@@ -372,6 +372,12 @@ def _local_updates(selection):
     return "team" not in selection and selection.get("local_updates") is True
 
 
+def _can_prepare_tray(selection):
+    # The Team runtime is still verified by reviewed_selection before launch.
+    return (selection.get("mode") == "all" and selection.get("isolated") is True
+            and (_local_updates(selection) or isinstance(selection.get("team"), dict)))
+
+
 def _isolated_root(gold, binding, *, for_reset=False):
     identity = binding["recovery_files"]["hmb-recovery-inventory.json"][:16]
     base = gold.parent.parent / "isolated"
@@ -1981,7 +1987,19 @@ def _team_runtime(selection):
     return team
 
 
-def publish_team_launcher(library, team, previous, candidate, approved):
+def _login_shortcut(programs, *, team, requested):
+    channel, other = ("Team", "Local") if team else ("Local", "Team")
+    startup = programs / "Startup"
+    link = startup / f"HMB Griptape {channel}.lnk"
+    if not requested and not link.exists():
+        return None
+    # Both channels use the same Desktop session. Never replace the other shortcut.
+    if (startup / f"HMB Griptape {other}.lnk").exists():
+        raise ValueError(f"HMB Griptape {other} is already registered for sign-in.")
+    return link
+
+
+def publish_team_launcher(library, team, previous, candidate, approved, *, login_start=False):
     """Use the two already verified Team profiles. Never replace Local shortcuts."""
     home = previous.parent.parent
     if (previous.parent != candidate.parent or previous == candidate
@@ -2007,8 +2025,11 @@ def publish_team_launcher(library, team, previous, candidate, approved):
                               "preflight_sha256": approved["preflight_sha256"]}
     directory = _stage_private_launcher(home / "launchers", selection, helper)
     programs = Path(os.environ["APPDATA"]) / "Microsoft/Windows/Start Menu/Programs"
+    startup = _login_shortcut(programs, team=True, requested=login_start)
     paths = (home / "Start-HMB-Team.lnk", programs / "HMB Griptape Team.lnk")
     contents = {link: _shortcut_bytes(link, home, previous, directory, team=True) for link in paths}
+    if startup is not None:
+        contents[startup] = _shortcut_bytes(startup, home, previous, directory, team=True, login=True)
     _team_runtime(selection)
     _publish_launchers(contents)
     return paths[0]
@@ -2107,8 +2128,8 @@ def select(gold, library, archive=None, archive_sha256=None, *, all_versions=Fal
                 programs = Path(os.environ["APPDATA"]) / "Microsoft/Windows/Start Menu/Programs"
                 link = programs / "HMB Griptape Local.lnk"
                 contents[link] = _shortcut_bytes(link, home, gold, target)
-                startup = programs / "Startup/HMB Griptape Local.lnk"
-                if login_start or startup.exists():
+                startup = _login_shortcut(programs, team=False, requested=login_start)
+                if startup is not None:
                     contents[startup] = _shortcut_bytes(startup, home, gold, target, login=True)
                 for legacy in _legacy_local_shortcuts(home, programs):
                     contents[legacy] = contents[home / SILENT]
@@ -2212,8 +2233,8 @@ def _login_start():
     from ctypes import wintypes as w
 
     _, selection = _launcher_selection()
-    if not _local_updates(selection) or not selection.get("isolated"):
-        raise ValueError("Sign-in preparation requires the protected Local launcher.")
+    if not _can_prepare_tray(selection):
+        raise ValueError("Sign-in preparation requires a protected HMB launcher.")
     key = sha256(selection["library"].lower().encode("utf-8")).hexdigest().upper()
     kernel = c.WinDLL("kernel32", use_last_error=True)
     kernel.CreateMutexW.restype = w.HANDLE
@@ -2239,8 +2260,8 @@ def _login_start():
 
 def run_selected(*, verify_only=False, login=False, restart=False):
     version, selection, gold, interpreter, receipt = reviewed_selection()
-    if login and (not selection.get("isolated") or not _local_updates(selection) or verify_only):
-        raise ValueError("Sign-in preparation requires the protected Local launcher.")
+    if login and (not _can_prepare_tray(selection) or verify_only):
+        raise ValueError("Sign-in preparation requires a protected HMB launcher.")
     if selection.get("mode") == "all":
         binding = selection["canonical_host"]
         helper = approved_helper(binding, gold, interpreter)

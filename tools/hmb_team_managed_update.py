@@ -391,7 +391,7 @@ def _confirm_desktop_upgrade(team_version: str, desktop_version: str) -> bool:
         "HMB · Griptape 업데이트", 0x00010124) == 6  # Yes/No, default No and foreground.
 
 
-def protect_team_checkout(approval, manifest, library, standard, packages):
+def protect_team_checkout(approval, manifest, library, standard, packages, *, login_start=False):
     """Opt in to retained runtimes after the approved Team checkout is in place."""
     from set_hmb_local_launcher import publish_team_launcher
 
@@ -441,7 +441,7 @@ def protect_team_checkout(approval, manifest, library, standard, packages):
             "source_manifest_sha256": release["team_manifest_sha256"]}
     if _clean_git_head(library) != commit or standard_identity(standard) != approval["standard"]:
         raise ValueError("The Team or Standard library changed during preparation.")
-    link = publish_team_launcher(library, team, *hosts, profiles[1])
+    link = publish_team_launcher(library, team, *hosts, profiles[1], login_start=login_start)
     return {"status": "team_launcher_ready", "shortcut": str(link), "approved_git_commit": commit,
             "team_version": release["team_version"], "next_desktop": profiles[1]["desktop_version"]}
 
@@ -460,7 +460,11 @@ def main() -> None:
                       help="Install an approved official Desktop package with user confirmation.")
     mode.add_argument("--repair-registration", action="store_true",
                       help="Restore a missing startup entry for an already-approved HMB installation.")
+    parser.add_argument("--login-start", action="store_true",
+                        help="Prepare Team in the Windows notification area at sign-in with --protect-packages.")
     args = parser.parse_args()
+    if args.login_start and not args.protect_packages:
+        parser.error("--login-start requires --protect-packages")
     if os.name != "nt":
         parser.error("The managed Team updater supports Windows only.")
     current = Path(os.environ["LOCALAPPDATA"]).absolute() / recovery.VENDOR / "current"
@@ -469,7 +473,7 @@ def main() -> None:
     standard = args.standard.absolute() if args.standard else library.with_name("griptape-nodes-library-standard")
     if args.protect_packages:
         result = protect_team_checkout(approval, args.team_manifest.absolute(), library, standard,
-                                       [path.absolute() for path in args.protect_packages])
+                                       [path.absolute() for path in args.protect_packages], login_start=args.login_start)
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return
     result = apply(approval, args.team_manifest.absolute(), library, current, standard,

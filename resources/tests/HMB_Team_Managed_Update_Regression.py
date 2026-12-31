@@ -264,6 +264,20 @@ class ManagedTeamUpdate(unittest.TestCase):
         self.assertEqual((programs / "HMB Griptape Team.lnk").read_bytes(), b"team")
         spec = next((home / "launchers").glob("*/release.json"))
         selection = json.loads(spec.read_bytes())
+        startup = programs / "Startup/HMB Griptape Team.lnk"
+        self.assertFalse(startup.exists())
+        self.assertTrue(launch._can_prepare_tray(selection))
+        self.assertFalse(launch._can_prepare_tray({**selection, "isolated": False}))
+        self.assertFalse(launch._local_updates({**selection, "local_updates": True}))
+        startup.parent.mkdir(exist_ok=True)
+        stage.side_effect = hosts
+        update.protect_team_checkout(*args, login_start=True)
+        self.assertEqual(links.call_args.args[0], startup)
+        self.assertEqual(links.call_args.kwargs, {"team": True, "login": True})
+        self.assertEqual(startup.read_bytes(), b"team")
+        self.assertEqual(launch._login_shortcut(programs, team=True, requested=False), startup)
+        with self.assertRaisesRegex(ValueError, "Team is already registered"):
+            launch._login_shortcut(programs, team=False, requested=True)
         proof = launch._team_runtime(selection)
         self.assertEqual(proof["commit"], fixture.new)
         self.assertEqual(selection["gold"], hosts[0].name)
@@ -275,6 +289,18 @@ class ManagedTeamUpdate(unittest.TestCase):
         (fixture.library / "runtime.bin").write_bytes(b"unexpected")
         with self.assertRaisesRegex(ValueError, "Team library changed"):
             launch._team_runtime(selection)
+
+    def test_team_registration_does_not_replace_local_sign_in(self):
+        import set_hmb_local_launcher as launch
+
+        programs = self.sandbox().local / "Microsoft/Windows/Start Menu/Programs"
+        local = programs / "Startup/HMB Griptape Local.lnk"
+        write_file(local, b"local")
+        self.assertIsNone(launch._login_shortcut(programs, team=True, requested=False))
+        with self.assertRaisesRegex(ValueError, "Local is already registered"):
+            launch._login_shortcut(programs, team=True, requested=True)
+        self.assertEqual(local.read_bytes(), b"local")
+        self.assertEqual(launch._login_shortcut(programs, team=False, requested=False), local)
 
     def test_hmb_on_older_desktop_then_native_desktop_upgrade(self):
         fixture = self.sandbox()

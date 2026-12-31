@@ -18,6 +18,8 @@ python -B tools/hmb_team_managed_update.py --approval $approval --approval-sha25
 
 이 명령은 Team 커밋, GitHub 검사, Standard 라이브러리, 두 Desktop의 패키지와 편집기를 승인 자료에 대조한다. 기존 Desktop과 Local 설치본을 유지하며 시작 메뉴에 **HMB Griptape Team**을 만든다. 같은 링크는 `%LOCALAPPDATA%\HMB_GP_Production\Start-HMB-Team.lnk`에도 있다. 팀원 PC마다 이 등록 과정이 필요하다. 일반 Griptape 아이콘으로 시작하면 해당 PC의 기본 Desktop이 열린다.
 
+Windows 로그인 시 Team을 오른쪽 알림 영역에 미리 준비하려면 위 등록 명령에 `--login-start`를 추가한다. Local과 동일하게 동작하며 Griptape 자체 업데이트는 Team에서 계속 제한된다. 한 Windows 계정에는 한쪽만 등록한다. 다른 쪽으로 바꾸려면 시작프로그램 폴더에서 기존 HMB 로그인 바로가기를 먼저 제거한다. 등록을 갱신하면 기존 선택이 유지된다. 미리 준비하는 기능을 끄려면 시작프로그램 폴더의 `HMB Griptape Team.lnk`를 제거한다.
+
 전용 실행기는 시작할 때 검증된 Team 파일을 다시 대조한다. 다음 실행에서 승인된 후보로 전환하고 실패하면 직전 검증본으로 복귀한다. 현재 사용 중인 창은 유지한다. 이후 Git Update로 런타임 파일이 달라지면 새 승인 자료로 등록을 갱신한다. 등록이 완료된 뒤 전용 실행기 자체는 시작할 때마다 GitHub를 조회하지 않는다.
 
 ### Local 독립 실행본
