@@ -364,6 +364,8 @@ class FakeMaterialCmds(types.ModuleType):
             self.counter += 1
             node = name.rstrip("#") + str(self.counter)
             self.node_types[node] = node_type
+            if node_type == "hsvToRgb":
+                self.attr_types[node + ".outRgb"] = "double3"
             return node
         assert (
             (node_type in ("lambert", "surfaceShader") and asShader is True)
@@ -1507,6 +1509,61 @@ def check_native_set_proof(proof, mask):
         assert not validate(invalid, allow_legacy=False), (field, value)
 
 
+def check_paulmini_eye_blend(folder, mask):
+    """PaulMini switches between two loaded Redshift materials directly at the SG."""
+    fake = PluginSetCmds(folder)
+    runner.cmds = fake
+    configure_pass_sets(fake, {"hero:AIPickerM_SET" if mask else "hero:AIPicker_SET": [fake.EYE_LEFT_OWNER]})
+    nodes = {"EyeMat": "RedshiftMaterial", "EyeMatMini": "RedshiftMaterial",
+             "EyeCorrection": "RedshiftColorCorrection", "EyeBlend": "blendColors", "EyeSwitch": "animCurveUU"}
+    fake.eye_nodes.update(nodes)
+    fake.node_types.update(nodes)
+    fake.connections.update({
+        "eyeOnlySG.surfaceShader": "EyeBlend.output",
+        "EyeBlend.color1": "EyeMatMini.oc", "EyeBlend.color2": "EyeMat.oc",
+        "EyeBlend.blender": "EyeSwitch.output", "EyeMat.color": "EyeCorrection.outColor",
+        "EyeMatMini.diffuse_color": "EyeAlpha.outColor", "EyeCorrection.input": "EyeColor.outColor",
+    })
+    fake.attr_types.update({plug: "double3" for plug in (
+        "EyeBlend.output", "EyeBlend.color1", "EyeBlend.color2", "EyeMat.oc", "EyeMatMini.oc",
+        "EyeMatMini.diffuse_color", "EyeCorrection.input", "EyeCorrection.outColor",
+    )})
+    fake.attr_types.update({plug: "double" for plug in (
+        "EyeSwitch.output", "EyeBlend.blender", "EyeCorrection.hue", "EyeCorrection.updatedMode",
+    )})
+    fake.values.update({"EyeBlend.blender": 0.5, "EyeCorrection.input": [(0.15, 0.35, 0.7)],
+                        "EyeCorrection.hue": 160.0, "EyeCorrection.updatedMode": 1.0})
+    before = fake.snapshot()
+    job = {"_viewport_quality_scope_shapes": [fake.EYE_LEFT], "_mask_material_pass_shapes": [fake.EYE_LEFT],
+           "original_material_override_profile": "" if mask else PROFILE}
+    controller = runner._OriginalLambertOverrideController(job, material_pass_only=mask)
+    record, = controller.apply()["eye_fallback_records"]
+    assert record["source_shader_plug"] == "EyeBlend.output" and record["reason"] == "maya_native_set_surface"
+    assert {node["node"] for node in record["loaded_plugin_nodes"]} == {"EyeMat", "EyeMatMini", "EyeCorrection"}
+    native = record["native_shader"]
+    assert fake.connections["eyeOnlySG.surfaceShader"] == native + ".outColor"
+    assert runner._original_plugin_dependency_report(native + ".outColor") == {
+        "loaded_plugin_nodes": [], "unavailable_plugin_nodes": [],
+    }
+    blend, output = fake.connections[native + ".color"].split(".")
+    assert blend != "EyeBlend" and fake.node_types[blend] == "blendColors" and output == "output"
+    assert fake.connections[blend + ".blender"] == "EyeSwitch.output"
+    mini, regular = (fake.connections[blend + "." + slot].split(".")[0] for slot in ("color1", "color2"))
+    assert fake.connections[blend + ".color1"] == mini + ".color"
+    assert fake.connections[blend + ".color2"] == regular + ".color"
+    assert mini != regular and fake.node_types[mini] == fake.node_types[regular] == "lambert"
+    assert fake.connections[mini + ".color"] == "EyeAlpha.outColor"
+    rgb, output = fake.connections[regular + ".color"].split(".")
+    assert fake.node_types[rgb] == "hsvToRgb" and output == "outRgb"
+    hsv = fake.connections[rgb + ".inHsvB"].split(".")[0]
+    assert fake.connections[hsv + ".inRgb"] == "EyeColor.outColor"
+    for destination in ("EyeBlend.color1", "EyeBlend.color2", "EyeBlend.blender", "sharedEyeBodySG.surfaceShader"):
+        assert fake.connections[destination] == before[2][destination]
+    proof = controller.finish()
+    assert proof["restore_ok"] and fake.snapshot() == before and not fake.viewport_copies
+    check_native_set_proof(proof, mask)
+
+
 def check_short_rgb_input(folder, mask):
     """An unloaded .mb material can expose only abbreviated destination names."""
     fake = PluginSetCmds(folder)
@@ -2311,6 +2368,7 @@ assert picker.MASK_MATERIAL_PASS_PROFILE == MASK_PROFILE
 with tempfile.TemporaryDirectory(prefix="hmb-maya-native-set-") as native_dir:
     for mask in (False, True):
         check_short_rgb_input(Path(native_dir), mask)
+        check_paulmini_eye_blend(Path(native_dir), mask)
         for shader, attr in (("RedshiftArchitectural", "diffuse"), ("RedshiftMaterial", "diffuse_color"),
                              ("RedshiftStandardMaterial", "base_color"), ("aiStandardSurface", "baseColor"),
                              ("VRayMtl", "diffuseColor"), ("unknown", "color")):
