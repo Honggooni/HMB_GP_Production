@@ -293,6 +293,8 @@ function renderAgentDashboard(state, container) {
       .hmb-agent-dashboard .agent-rebind-panel>span{flex:1 0 100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#FBBF24}
       .hmb-agent-dashboard .agent-rebind-select{flex:1;min-width:100px;height:32px;border:1px solid var(--hmb-chip-line);border-radius:6px;background:#0b1020;color:var(--hmb-text)}
       .hmb-agent-dashboard .agent-rebind-confirm{height:32px;border:1px solid var(--hmb-chip-line);border-radius:6px;background:var(--hmb-chip-bg);color:var(--hmb-text);padding:0 10px}
+      .react-flow__node:has(.hmb-agent-dashboard) [data-parameter-name^="HMB_AGENT_SHOT_ROW_"] .nodrag.justify-end:has(> button:only-child > svg):has(+ .widget-container),
+      .nodrag.justify-end:has(> button:only-child > svg):has(+ .widget-container > .hmb-agent-dashboard.hmb-agent-shot-accordion){display:none!important}
       .hmb-agent-dashboard .agent-shot-row{--hmb-shot-accent:#F472B6;--row-rgb:244,114,182;display:flex;align-items:center;gap:6px;height:42px;border-top:1px solid rgba(var(--row-rgb),.35);background:linear-gradient(90deg,rgba(var(--row-rgb),.12),transparent);border-radius:5px}
       .hmb-agent-dashboard .agent-shot-row[data-shot-number="2"]{--hmb-shot-accent:#3B82F6;--row-rgb:59,130,246}.hmb-agent-dashboard .agent-shot-row[data-shot-number="3"]{--hmb-shot-accent:#10B981;--row-rgb:16,185,129}.hmb-agent-dashboard .agent-shot-row[data-shot-number="4"]{--hmb-shot-accent:#8B5CF6;--row-rgb:139,92,246}.hmb-agent-dashboard .agent-shot-row[data-shot-number="5"]{--hmb-shot-accent:#EAB308;--row-rgb:234,179,8}
       .hmb-agent-dashboard .agent-shot-row[data-active="true"]{box-shadow:inset 3px 0 var(--hmb-shot-accent);background:linear-gradient(90deg,rgba(var(--row-rgb),.23),rgba(var(--row-rgb),.04))}
@@ -1333,6 +1335,9 @@ function hmbProtectAgentRenderInputs(container) {
 
 let hmbAgentRowCss;
 function hmbAcquireAgentRowStyle(container) {
+  // A stock or cached Desktop can prepend an Enlarge toolbar even when the
+  // editor patch is absent. Cover both its empty sizing copy and the live row
+  // to collapse the toolbar without detaching React-owned elements.
   // WidgetLoader may import a separate module for every row. Keep one sheet
   // outside the reordered stack, shared by the rows in this document or shadow.
   const doc = container.ownerDocument, root = container.getRootNode?.();

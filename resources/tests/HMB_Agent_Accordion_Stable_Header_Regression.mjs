@@ -120,6 +120,40 @@ try{
  },source);
  assert.deepEqual(styles,{identical:true,count:1,moved:false,inline:false,retained:true,layout:"flex",remaining:0});
  receipt.cases.push('Shot rows share one stationary style across WidgetLoader imports; the last standalone row releases it.');
+ // Stock Desktop 0.35 prepends a 24px button plus 4px padding to synced widgets.
+ const stock=await page.evaluate(()=>{
+  const host=document.createElement('section');
+  host.className='react-flow__node';document.body.append(host);
+  const make=()=>{
+   const slot=document.createElement('div');
+   slot.innerHTML='<div class="nodrag flex flex-shrink-0 justify-end px-1 pb-1" style="display:flex;padding-bottom:4px">'+
+    '<button style="height:24px"><svg width="12" height="12"></svg> Enlarge</button></div><div class="widget-container"></div>';
+   host.append(slot);return slot;
+  };
+  const slots=catalog.shots.map(make),other=make(),mirror=make();
+  mirror.dataset.parameterName='HMB_AGENT_SHOT_ROW_2';
+  mirror.lastElementChild.style.height='42px';
+  other.dataset.parameterName='prompt';
+  const measure=()=>slots.map(el=>[el.offsetHeight,el.firstElementChild.offsetHeight,el.innerText.includes('Enlarge')]);
+  const before=measure();
+  const live=slots.map((el,i)=>widget.default(el.lastElementChild,rowProps(i+1)));
+  const mounted=measure();
+  const controls=slots.map(el=>['tab','reset','run'].every(name=>el.querySelector('.agent-shot-'+name)?.offsetHeight>0));
+  const unrelated=other.firstElementChild.offsetHeight, measured=mirror.offsetHeight;
+  const replaced=slots[0].firstElementChild;
+  replaced.replaceWith(replaced.cloneNode(true));
+  live[0].update(rowProps(1));
+  const after=measure();
+  live.forEach(h=>h.cleanup());
+  const released=slots.map(el=>el.firstElementChild.offsetHeight);
+  host.remove();return {before,mounted,controls,unrelated,measured,after,released};
+ });
+ assert.deepEqual(stock.before,Array(5).fill([28,28,true]));
+ assert.deepEqual(stock.mounted,Array(5).fill([42,0,false]));
+ assert.deepEqual(stock.after,stock.mounted);
+ assert.deepEqual(stock.controls,Array(5).fill(true));
+ assert.equal(stock.measured,42);assert.equal(stock.unrelated,28);assert.deepEqual(stock.released,Array(5).fill(28));
+ receipt.cases.push('All five Agent slots collapse stock Enlarge padding, preserve unrelated controls and release on cleanup.');
  const placement=await page.evaluate(async()=>{
   const host=document.createElement('section');
   host.className='react-flow__node';

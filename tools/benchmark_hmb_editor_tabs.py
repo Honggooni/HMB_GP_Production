@@ -306,10 +306,19 @@ async function verifyShotCompletion(page) {
   const agent = frame.locator('[data-hmb-size-floor="HMBAgentLibrary"]');
   assert.equal(await agent.count(), 1);
   assert.equal(await agent.locator('.agent-shot-row:visible').count(), 5);
-  assert.equal(await agent.locator('button').filter({hasText:/^Enlarge$/}).count(), 0);
+  // Desktop emits an SVG followed by a leading space before "Enlarge".
+  // Check the accessible name and the complete slot, including toolbar padding.
+  const shotHeights = await agent.locator('.agent-shot-row:visible').evaluateAll(rows => rows.map(row => {
+    const slot = row.closest('[data-parameter-name]');
+    const stack = row.closest('[data-stack-row]') || slot.parentElement;
+    return [slot.dataset.parameterName, stack.offsetHeight, slot.offsetHeight, row.closest('.widget-container').offsetHeight];
+  }));
+  assert.deepEqual(shotHeights, Array.from({length:5}, (_,i) => ['HMB_AGENT_SHOT_ROW_'+(i+1),42,42,42]));
+  const enlarge = await agent.getByRole('button', {name:'Enlarge', exact:true}).count();
+  assert.equal(enlarge, 0);
   const bash=frame.locator('[data-hmb-size-floor="HMBImageBash"]');
   assert.equal(await bash.count(),1);
-  assert.equal(await bash.locator('button').filter({hasText:/^Enlarge$/}).count(),0);
+  assert.equal(await bash.getByRole('button', {name:'Enlarge', exact:true}).count(),0);
   for (const [revision, running, expected] of [[1,[0,1],[0,1]], [2,[1],[1]], [1,[0,1],[1]], [3,[],[]]]) {
     const packet = {channel_uuid:state.channel_uuid,runtime_instance_id:state.runtime_instance_id,
       picker_shot_status_revision:revision,shot_edit_locks:running.map(i=>scopes[i]),verified_shots:[scopes[0]]};
@@ -330,7 +339,7 @@ async function verifyShotCompletion(page) {
         && row.querySelector('.picker-shot-number')?.dataset.hmbShotCheck === String(i===0);
     }), {rows,expected}, {timeout:3500});
   }
-  console.log('shotCompletion', JSON.stringify({agentRows:5,enlarge:0,verifiedRetained:true,remainingLocks:0}));
+  console.log('shotCompletion', JSON.stringify({agentRows:shotHeights.length,shotHeights,enlarge,verifiedRetained:true,remainingLocks:0}));
 }
 
 // Use trusted pointer input. A CSS class change or recording the click
