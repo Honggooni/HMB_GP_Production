@@ -13,7 +13,7 @@ from pathlib import Path
 import socket
 import sys
 from tempfile import mkdtemp
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 
 
 REPO = Path(__file__).resolve().parents[2]
@@ -192,7 +192,7 @@ async def exercise(engine):
                 references = [row for row in payload["contents"] if row["type"] == "refer_image"]
                 assert [row["id"] for row in references] == ["image_1", "image_2"]
                 assert [base64.b64decode(row["url"]) for row in references] == [path.read_bytes() for path in prepared]
-                await verify_kling_payload_limit(native, payload)
+                await verify_kling_stock_request(native, payload)
 
             wire_loader(unauthorized, port, shot_node)
             try:
@@ -204,6 +204,7 @@ async def exercise(engine):
             select(engine, video, shot_node)
     print(json.dumps({"image_and_path_ports": True, "only_and_shot": True, "original_bytes": True,
                       "seedance_upload_original_bytes": True, "kling_native_original_bytes": kling_available,
+                      "kling_stock_post_bytes_equal": kling_available, "kling_413_is_not_resubmitted": kling_available,
                       "unregistered_rejected": True, "personal_loader_exclusion_unchanged": True, "real_generations": 0}))
 
 
@@ -211,41 +212,50 @@ def deny(*args, **kwargs):
     raise AssertionError("External access is forbidden for the SDK reference fixture")
 
 
-async def verify_kling_payload_limit(native, payload):
+async def verify_kling_stock_request(native, payload):
     import httpx
     import _hmb_kling_native as kling
-    from griptape_nodes.exe_types.param_components.artifact_url import public_artifact_url_parameter
     from griptape_nodes_library.media import public_urls
+    from griptape_nodes_library.proxy import griptape_proxy_node as proxy
 
-    assert await kling._fit_kling_request(native, payload, []) is payload
-    size = len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
-    temporary_url = "https://fixture.invalid/reference.png"
-    response = httpx.Response(413, request=httpx.Request("POST", "https://fixture.invalid/video"))
-    submit = AsyncMock(side_effect=httpx.HTTPStatusError("too large", request=response.request, response=response))
+    posts = []
+    generation_id = "58fdd25b-9202-4d22-9e49-cd03111c87c2"
+    model = native._get_api_model_id()
+    client_type = httpx.AsyncClient
+
+    def transport(request):
+        assert request.method == "POST"
+        posts.append((request.url.path, request.content, request.headers["Authorization"]))
+        if len(posts) == 3:
+            return httpx.Response(413, json={"detail": "Request too large"})
+        return httpx.Response(200, json={"generation_id": generation_id})
+
+    def client():
+        return client_type(transport=httpx.MockTransport(transport), trust_env=False)
 
     async def submit_once():
-        await native._submit_generation(payload, {}, native._get_catalog_model_id())
+        return await native._submit_generation(payload, {"Authorization": "Bearer offline"}, model)
+
+    async def no_reupload(*args, **kwargs):
+        raise AssertionError("HMB must leave stock reference encoding in the POST body")
 
     marks = []
-    with (patch.object(kling, "_KLING_REQUEST_LIMIT", size - 1),
-          patch.object(public_artifact_url_parameter, "resolve_cloud_credential", return_value="fixture-token"),
-          patch.object(public_urls.PublicListItemUrl, "aget_public_url_for_parameter", new=AsyncMock(return_value=temporary_url)),
-          patch.object(public_urls, "adelete_uploaded_artifacts", new_callable=AsyncMock) as cleanup,
-          patch.object(native, "aprocess", new=submit_once),
-          patch.object(native, "_submit_generation", new=submit)):
+    with (patch.object(proxy.httpx, "AsyncClient", side_effect=client),
+          # Exercise the obsolete oversize trigger without allocating a 100MB fixture.
+          patch.object(kling, "_KLING_REQUEST_LIMIT", 1, create=True),
+          patch.object(public_urls.PublicListItemUrl, "aget_public_url_for_parameter", new=no_reupload),
+          patch.object(native, "aprocess", new=submit_once)):
+        assert await submit_once() == generation_id
+        await kling.run_stock(native, lambda state, job: marks.append((state, job)), progress=lambda *_: None)
         try:
             await kling.run_stock(native, lambda state, job: marks.append((state, job)), progress=lambda *_: None)
-        except httpx.HTTPStatusError:
-            pass
+        except proxy.GenerationSubmitError as error:
+            assert error.__cause__.response.status_code == 413
         else:
             raise AssertionError("An explicit Kling HTTP 413 must reach the caller")
-    submit.assert_awaited_once()
-    actual = submit.await_args.args[0]
-    assert len(actual["contents"]) == len(payload["contents"])
-    assert any(row.get("url") == temporary_url for row in actual["contents"])
-    assert all(row.get("url") != temporary_url for row in payload["contents"])
-    assert marks == [("submitting", ""), ("failed", "")], marks
-    cleanup.assert_awaited_once()
+    assert len(posts) == 3 and posts[0] == posts[1] == posts[2]
+    assert posts[0][0].endswith("/models/" + model) and json.loads(posts[0][1]) == payload
+    assert marks == [("submitting", ""), ("queued", generation_id), ("submitting", ""), ("failed", "")], marks
 
 
 if __name__ == "__main__":

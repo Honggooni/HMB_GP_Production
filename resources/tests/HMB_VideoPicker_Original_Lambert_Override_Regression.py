@@ -253,6 +253,8 @@ class FakeMaterialCmds(types.ModuleType):
             self.counter += 1
             node = name.rstrip("#") + str(self.counter)
             self.node_types[node] = node_type
+            if node_type == "hsvToRgb":
+                self.attr_types[node + ".outRgb"] = "double3"
             return node
         assert (
             (node_type == "lambert" and asShader is True)
@@ -437,7 +439,7 @@ def original_connections(fake: FakeMaterialCmds) -> dict[str, str]:
 
 # The fake Maya foundation above is retained for portable SG-membership tests.
 # No old per-material/color/alpha/renderer-fallback expectations remain.
-PROFILE = "maya-midgray-solid-studio-v5-eye-color-correct"
+PROFILE = "maya-midgray-solid-studio-v6-authored-eye-surfaces"
 assert runner.ORIGINAL_MATERIAL_OVERRIDE_PROFILE == PROFILE
 
 
@@ -789,12 +791,11 @@ def add_surface(fake, path, kind="mesh"):
     return path
 
 
-# Original material preservation is governed solely by the two exact pass SETs.
-# objectSet membership. Legacy names never implicitly preserve a surface.
+# Original also preserves exact ocular surfaces with no material-pass set.
 with tempfile.TemporaryDirectory(prefix="hmb-authored-eye-") as texture_root:
     texture_directory = Path(texture_root)
-    # No set, an empty set, and similarly named sets are all deliberate no-pass
-    # states. Neither legacy group grants a fallback material exception.
+    # No set, an empty set, and similarly named sets contribute no explicit
+    # pass from either set. Original independently recognizes the eye surfaces.
     for set_names in ({}, {"AIPicker_SET": []}, {"aipicker_set": [EyeMidgrayCmds.EYE_LEFT_OWNER]},
                       {"AIPicker_SET_extra": [EyeMidgrayCmds.EYE_LEFT_OWNER]},
                       {"hero:AIPicker_set": [EyeMidgrayCmds.EYE_LEFT_OWNER]}):
@@ -803,8 +804,10 @@ with tempfile.TemporaryDirectory(prefix="hmb-authored-eye-") as texture_root:
         runner.cmds = no_pass
         before = no_pass.snapshot()
         assert runner._original_pass_set_shapes() == set(), set_names
-        assert not runner._original_eye_shape(no_pass.EYE_LEFT)
-        assert not runner._original_eye_shape(no_pass.EYE_RIGHT)
+        assert runner._original_eye_shape(no_pass.EYE_LEFT)
+        assert runner._original_eye_shape(no_pass.EYE_RIGHT)
+        assert not runner._original_eye_shape(no_pass.BODY)
+        assert runner._mask_pass_set_shapes() == set()
         assert no_pass.snapshot() == before
     no_pass.node_types["|ROOT|AIPicker_SET"] = "transform"
     add_surface(no_pass, "|ROOT|AIPicker_SET|geometry|surfaceShape")
@@ -857,7 +860,7 @@ with tempfile.TemporaryDirectory(prefix="hmb-authored-eye-") as texture_root:
     })
     runner.cmds = namespaced
     assert runner._original_pass_set_shapes() == {namespaced.EYE_LEFT, other}
-    assert not runner._original_eye_shape(namespaced.EYE_RIGHT), "Do not expand a namespace to sibling objects."
+    assert runner._original_eye_shape(namespaced.EYE_RIGHT), "A concrete eye surface can be recognized independently."
     assert not runner._original_eye_shape(namespaced.BODY)
 
     # Group members expand all final drawable descendants, with construction
@@ -1002,8 +1005,8 @@ with tempfile.TemporaryDirectory(prefix="hmb-authored-eye-") as texture_root:
                 assert grouped_controller.finish()["restore_ok"]
                 assert grouped.snapshot() == grouped_before
 
-    # Both former exact names, eye-like names, and face assignments outside the
-    # set must become gray. Shader sharing and group ancestry grant no exception.
+    # Actual visible ocular surfaces preserve their authored assignments
+    # regardless of group name or material-pass set membership.
     for outside_group in ("eye_GEO_GRP", "eye_GRP", "Eyes_GRP", "eye_GEO_GRP_extra", "eye_GRP2", "Eye_GRP", "eye_GRP:Body_GRP"):
         outside = EyeMidgrayCmds(texture_directory)
         surface = "|ROOT|" + outside_group + "|Iris_GEO|eyeShape"
@@ -1014,16 +1017,45 @@ with tempfile.TemporaryDirectory(prefix="hmb-authored-eye-") as texture_root:
         outside.members = {"sharedEyeBodySG": [surface.rsplit("|", 1)[0] + ".f[0:3]"]}
         outside_before = outside.snapshot()
         outside_controller = controller_for(outside, [surface])
-        assert not runner._original_eye_shape(surface), surface
+        assert runner._original_eye_shape(surface), surface
         outside_report = outside_controller.apply()
-        assert outside_report["preserved_eye_shape_count"] == 0
-        assert outside_report["preserved_eye_shading_engine_count"] == 0
-        assert outside_report["temporary_lambert_count"] == 1
-        assert outside.connections["sharedEyeBodySG.surfaceShader"].startswith("HMB_Original_")
+        assert outside_report["preserved_eye_shape_count"] == 1
+        assert outside_report["preserved_eye_shading_engine_count"] == 1
+        assert outside_report["temporary_lambert_count"] == 0
+        assert outside.connections["sharedEyeBodySG.surfaceShader"] == "EyeMat.outColor"
         assert outside_controller.finish()["restore_ok"]
         assert outside.snapshot() == outside_before
-    outside.node_types["|ROOT|eye_GRP"] = "mesh"
-    assert not runner._original_eye_shape("|ROOT|eye_GRP"), "A surface name is not a pass group."
+
+    no_set = EyeMidgrayCmds(texture_directory)
+    configure_pass_sets(no_set, {})
+    no_set.values[no_set.EYE_LEFT_OWNER + ".visibility"] = 0
+    no_set_before = no_set.snapshot()
+    no_set_controller = controller_for(no_set, [no_set.EYE_LEFT, no_set.EYE_RIGHT, no_set.BODY, no_set.BROW])
+    assert not runner._original_eye_shape(no_set.EYE_LEFT)
+    no_set_report = no_set_controller.apply()
+    assert no_set_report["preserved_eye_shape_count"] == 1
+    assert no_set_report["split_body_member_count"] == 2
+    assert no_set.members["sharedEyeBodySG"] == no_set.EYE_MEMBERS
+    assert no_set.connections["sharedEyeBodySG.surfaceShader"] == "EyeMat.outColor"
+    assert no_set.connections["browSG.surfaceShader"].startswith("HMB_Original_")
+    assert no_set_controller.finish()["restore_ok"] and no_set.snapshot() == no_set_before
+
+    # One head mesh can use a distinct ocular SG on some exact face members.
+    # Its skin faces still receive the neutral body shader.
+    face_only = EyeMidgrayCmds(texture_directory)
+    configure_pass_sets(face_only, {})
+    face_only.members = {
+        "eyeOnlySG": [face_only.BODY_OWNER + ".f[0:3]"],
+        "browSG": [face_only.BODY_OWNER + ".f[4:7]"],
+    }
+    face_only_before = face_only.snapshot()
+    face_only_controller = controller_for(face_only, [face_only.BODY])
+    face_only_report = face_only_controller.apply()
+    assert face_only_report["preserved_eye_shape_count"] == 1
+    assert face_only_report["preserved_eye_component_count"] == 4
+    assert face_only.connections["eyeOnlySG.surfaceShader"] == "EyeMat.outColor"
+    assert face_only.connections["browSG.surfaceShader"].startswith("HMB_Original_")
+    assert face_only_controller.finish()["restore_ok"] and face_only.snapshot() == face_only_before
 
     # Set group descendants preserve body/brow-named meshes and face assignments.
     # The same EyeMat on an object outside the set grants no exception.
@@ -1237,6 +1269,83 @@ with tempfile.TemporaryDirectory(prefix="hmb-authored-eye-") as texture_root:
     assert runner._original_plugin_dependency_report(wrapped_record["native_shader"] + ".outColor")["unavailable_plugin_nodes"] == []
     wrapped_controller.finish()
     assert wrapped_eye.snapshot() == wrapped_before
+
+    # The artist's switch controls two loaded Redshift eye surfaces. Their
+    # presence in Maya does not make VP2 display the authored pupil textures.
+    loaded_eye = EyeMidgrayCmds(texture_directory)
+    loaded_eye.node_types.update({
+        "EyeMat": "RedshiftMaterial", "EyeMatMini": "RedshiftMaterial",
+        "EyeCorrection": "RedshiftColorCorrection", "EyeBlend": "blendColors", "EyeSwitch": "animCurveUU",
+    })
+    loaded_eye.eye_nodes.update(("EyeMatMini", "EyeCorrection", "EyeBlend", "EyeSwitch"))
+    loaded_eye.connections.update({
+        "eyeOnlySG.surfaceShader": "EyeBlend.output",
+        "EyeBlend.color1": "EyeMatMini.oc", "EyeBlend.color2": "EyeMat.oc",
+        "EyeBlend.blender": "EyeSwitch.output", "EyeMat.color": "EyeCorrection.outColor",
+        "EyeMatMini.diffuse_color": "EyeAlpha.outColor", "EyeCorrection.input": "EyeColor.outColor",
+    })
+    loaded_eye.values.update({
+        "EyeBlend.color1": [(0.2, 0.3, 0.4)], "EyeBlend.color2": [(0.1, 0.2, 0.3)],
+        "EyeBlend.blender": 0.5, "EyeCorrection.input": [(0.15, 0.35, 0.7)],
+        "EyeCorrection.hue": 160.0, "EyeCorrection.updatedMode": 1.0,
+    })
+    loaded_eye.attr_types.update({
+        "EyeBlend.output": "double3", "EyeBlend.color1": "double3", "EyeBlend.color2": "double3",
+        "EyeBlend.blender": "double", "EyeCorrection.input": "double3", "EyeCorrection.outColor": "double3",
+        "EyeCorrection.hue": "double", "EyeCorrection.updatedMode": "double", "EyeSwitch.output": "double",
+        "EyeMat.oc": "double3", "EyeMatMini.oc": "double3", "EyeMatMini.diffuse_color": "double3",
+    })
+    loaded_before = loaded_eye.snapshot()
+    loaded_controller = controller_for(loaded_eye, [loaded_eye.EYE_LEFT])
+    loaded_report = loaded_controller.apply()
+    loaded_record = loaded_report["eye_fallback_records"][0]
+    assert loaded_record["reason"] == "original_viewport_redshift_eye"
+    assert loaded_report["eye_unavailable_plugin_dependency_count"] == 0
+    loaded_clone = loaded_record["color_source"].split(".", 1)[0]
+    assert loaded_eye.node_types[loaded_clone] == "blendColors"
+    assert loaded_eye.connections[loaded_clone + ".blender"] == "EyeSwitch.output"
+    assert all(loaded_eye.connections[loaded_clone + ".color" + number].startswith("HMB_Original_EyeFallback_Lambert")
+               for number in ("1", "2"))
+    assert runner._original_plugin_dependency_report(loaded_record["native_shader"] + ".outColor") == {
+        "loaded_plugin_nodes": [], "unavailable_plugin_nodes": [],
+    }
+    loaded_restored = loaded_controller.finish()
+    assert loaded_restored["restore_ok"] and loaded_eye.snapshot() == loaded_before
+
+    # PaulMini's loaded graph used the same blend at the Mask shadingEngine,
+    # with redshift4maya loaded, two Redshift color branches and a live animCurve.
+    loaded_mask = runner._OriginalLambertOverrideController({
+        "_viewport_quality_scope_shapes": [loaded_eye.EYE_LEFT],
+        "_mask_material_pass_shapes": [loaded_eye.EYE_LEFT],
+    }, material_pass_only=True)
+    loaded_mask_report = loaded_mask.apply()
+    assert loaded_mask_report["eye_fallback_applied"], "Mask skipped the loaded Redshift eye blend"
+    assert loaded_mask_report["eye_unavailable_plugin_dependency_count"] == 0
+    mask_record = loaded_mask_report["eye_fallback_records"][0]
+    assert mask_record["reason"] == "mask_viewport_redshift_eye"
+    assert mask_record["source_shader_plug"] == "EyeBlend.output"
+    assert mask_record["source_shader_node_type"] == "blendColors"
+    assert mask_record["redshift_blend_inputs"] == {
+        "color1": "EyeMatMini.oc", "color2": "EyeMat.oc", "blender": "EyeSwitch.output",
+    }
+    mask_clone = mask_record["color_source"].split(".", 1)[0]
+    assert loaded_eye.node_types[mask_clone] == "blendColors"
+    assert loaded_eye.connections[mask_clone + ".blender"] == "EyeSwitch.output"
+    native_mini = loaded_eye.connections[mask_clone + ".color1"].split(".", 1)[0]
+    native_regular = loaded_eye.connections[mask_clone + ".color2"].split(".", 1)[0]
+    assert loaded_eye.node_types[native_mini] == loaded_eye.node_types[native_regular] == "lambert"
+    assert loaded_eye.connections[native_mini + ".color"] == "EyeAlpha.outColor"
+    assert loaded_eye.connections[native_regular + ".color"].endswith(".outRgb")
+    assert runner._original_plugin_dependency_report(mask_record["native_shader"] + ".outColor") == {
+        "loaded_plugin_nodes": [], "unavailable_plugin_nodes": [],
+    }
+    assert loaded_eye.connections["EyeBlend.color1"] == "EyeMatMini.oc"
+    assert loaded_eye.connections["EyeBlend.color2"] == "EyeMat.oc"
+    assert loaded_eye.connections["EyeBlend.blender"] == "EyeSwitch.output"
+    assert loaded_eye.members["eyeOnlySG"] == [loaded_eye.EYE_LEFT_OWNER]
+    assert loaded_eye.connections["sharedEyeBodySG.surfaceShader"] == "EyeMat.outColor"
+    mask_restored = loaded_mask.finish()
+    assert mask_restored["restore_ok"] and loaded_eye.snapshot() == loaded_before
 
     # Missing native textures do not qualify for default-shader substitution.
     missing_fallback_eye = EyeMidgrayCmds(texture_directory)
@@ -1506,6 +1615,26 @@ for field, value in (
 
 valid_eye_report = {**eye_restored, **eye_options}
 assert picker._original_material_report_is_valid(valid_eye_report)
+valid_loaded_report = {**loaded_restored, **eye_options}
+assert picker._original_material_report_is_valid(valid_loaded_report)
+wrong_loaded_report = copy.deepcopy(valid_loaded_report)
+wrong_loaded_report["eye_fallback_records"][0]["reason"] = "mask_viewport_redshift_eye"
+assert not picker._original_material_report_is_valid(wrong_loaded_report)
+valid_loaded_mask = {
+    **mask_restored,
+    "default_lighting_verified": True,
+    "textured_render_mode_verified": True,
+}
+assert picker._mask_material_report_is_valid(valid_loaded_mask)
+assert not picker._original_material_report_is_valid(valid_loaded_mask)
+assert not picker._mask_material_report_is_valid({**valid_loaded_mask, "profile": "mask_authored_set_material_pass_v4"})
+for key, value in (("color1", "MissingShader.oc"), ("color2", "EyeMat.diffuse_color"), ("blender", "EyeSwitch")):
+    invalid = copy.deepcopy(valid_loaded_mask)
+    invalid["eye_fallback_records"][0]["redshift_blend_inputs"][key] = value
+    assert not picker._mask_material_report_is_valid(invalid), (key, value)
+invalid = copy.deepcopy(valid_loaded_mask)
+invalid["eye_fallback_records"][0].pop("redshift_blend_inputs")
+assert not picker._mask_material_report_is_valid(invalid)
 for field, value in (
     ("eye_textures_enabled", False), ("eye_materials_preserved", False),
     ("eye_assignments_preserved", False), ("eye_dependency_preflight_passed", False),

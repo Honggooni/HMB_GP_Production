@@ -92,7 +92,7 @@ BLENDER_RUNNER = _THIS_DIR / "resources" / "blender" / "HMB_Blender_Background_P
 MARKER_CATALOG_PATH = _THIS_DIR / "resources" / "picker" / "HMB_Marker_Catalog.json"
 ORIGINAL_MATERIAL_PASS_SOURCES = ("AIPicker_SET", "AIPickerM_SET")
 MASK_MATERIAL_PASS_SOURCES = ("AIPicker_SET", "AIPickerM_SET")
-MASK_MATERIAL_PASS_PROFILE = "mask_authored_set_material_pass_v4"
+MASK_MATERIAL_PASS_PROFILE = "mask_authored_set_material_pass_v5"
 WIDGET_NAME = "HMBVideoPickerLibraryWidget"
 WIDGET_LIBRARY_NAME = "HMB_GP_Production"
 
@@ -144,7 +144,7 @@ PROXY_H264_LEVEL = "4.2"
 FULL_SMOOTH_VIEWPORT_QUALITY_PROFILE = "hmb_full_smooth_geometry_v2"
 ORIGINAL_VIEWPORT_QUALITY_PROFILE = FULL_SMOOTH_VIEWPORT_QUALITY_PROFILE
 ORIGINAL_MATERIAL_OVERRIDE_PROFILE = (
-    "maya-midgray-solid-studio-v5-eye-color-correct"
+    "maya-midgray-solid-studio-v6-authored-eye-surfaces"
 )
 ORIGINAL_EYE_FALLBACK_POLICY = (
     "maya_default_shader_for_unavailable_eye_dependencies_v1"
@@ -13424,7 +13424,7 @@ def _original_preview_cache_fields(scene_path: Path, state: Dict[str, Any]) -> D
 def _original_eye_fallback_report_is_valid(
     source: Dict[str, Any], counts: Dict[str, int],
 ) -> bool:
-    """Require explicit native fallback evidence only for unavailable eye plug-ins."""
+    """Require explicit evidence for any VP2 eye-material substitution."""
     if (
         source.get("eye_fallback_policy") != ORIGINAL_EYE_FALLBACK_POLICY
         or not isinstance(source.get("eye_fallback_applied"), bool)
@@ -13510,16 +13510,42 @@ def _original_eye_fallback_report_is_valid(
         dependencies = plugin_records(record.get("unavailable_plugin_nodes"))
         if dependencies is None or record["native_shader"] in dependencies:
             return False
-        if record.get("reason") == "mask_viewport_redshift_eye":
+        reason = record.get("reason")
+        if reason in {"mask_viewport_redshift_eye", "original_viewport_redshift_eye"}:
             loaded = plugin_records(record.get("loaded_plugin_nodes"), "loaded_plugin")
             declared = plugin_records(source.get("eye_loaded_plugin_nodes"), "loaded_plugin")
-            material = record["source_shader_plug"].split(".", 1)[0]
-            if (source.get("profile") != MASK_MATERIAL_PASS_PROFILE or dependencies
+            is_mask = reason == "mask_viewport_redshift_eye"
+            expected_profile = MASK_MATERIAL_PASS_PROFILE if is_mask else ORIGINAL_MATERIAL_OVERRIDE_PROFILE
+            if (source.get("profile") != expected_profile or dependencies
                     or not loaded or not declared or any(declared.get(k) != v for k, v in loaded.items())
-                    or loaded.get(material, {}).get("node_type", "").casefold() != "redshiftmaterial"
                     or not any(v["node_type"].casefold() == "redshiftcolorcorrection" for v in loaded.values())):
                 return False
-        elif record.get("reason") != "unavailable_plugin_dependency" or not dependencies:
+            if is_mask:
+                material, output = record["source_shader_plug"].split(".", 1)
+                blend = record.get("redshift_blend_inputs")
+                if blend is None:
+                    if loaded.get(material, {}).get("node_type", "").casefold() != "redshiftmaterial":
+                        return False
+                else:
+                    if (record.get("source_shader_node_type") != "blendColors" or output != "output"
+                            or material in loaded or not isinstance(blend, dict)
+                            or set(blend) != {"color1", "color2", "blender"}
+                            or not isinstance(blend["blender"], str)
+                            or (blend["blender"] and not all(_clean(part) for part in blend["blender"].split(".", 1)))
+                            or (blend["blender"] and "." not in blend["blender"])):
+                        return False
+                    for slot in ("color1", "color2"):
+                        if not isinstance(blend[slot], str):
+                            return False
+                        branch, _, plug = blend[slot].partition(".")
+                        if (plug.casefold() not in {"oc", "outcolor"}
+                                or loaded.get(branch, {}).get("node_type", "").casefold() != "redshiftmaterial"):
+                            return False
+            elif not any(v["node_type"].casefold() in {
+                "redshiftarchitectural", "redshiftmaterial", "redshiftstandardmaterial",
+            } for v in loaded.values()):
+                return False
+        elif reason != "unavailable_plugin_dependency" or not dependencies:
             return False
         for node, dependency in dependencies.items():
             if node in unavailable_nodes and unavailable_nodes[node] != dependency:
@@ -22583,7 +22609,7 @@ class HMBVideoPickerLibrary(DataNode):
             "scene_stage": "OUTLINER_READY",
             "message": (
                 f"Maya Outliner loaded with {len(outliner_nodes)} selectable asset roots. "
-                "Enable Original Playblast for a neutral midgray body with AIPicker_SET and AIPickerM_SET materials, using Maya defaults when their renderer is unavailable."
+                "Enable Original Playblast for a neutral midgray body with authored eyes and AIPicker_SET or AIPickerM_SET materials, using Maya defaults when their renderer is unavailable."
             ),
             "scene_path": str(scene_path).replace("\\", "/"),
             "scene_draft_path": str(scene_path).replace("\\", "/"),

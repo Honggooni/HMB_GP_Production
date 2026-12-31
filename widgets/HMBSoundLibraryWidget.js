@@ -841,6 +841,13 @@ function hmbSoundImplementation(container, props = {}) {
     const incoming=received.state,epochChanged=Boolean(transport&&received.transport?.stream_id!==transport.stream_id);
     if(!received.transport&&incoming.revision<state.revision)return false;
     if(!received.transport&&!epochChanged&&pending&&incoming.ack_command_id!==pending.id&&scopeKey(incoming)===pending.scope&&incoming.revision<=pending.revision)return false;
+    if(!epochChanged&&!pending&&!syncWaiting&&!stockRead&&!container.__hmbFolderCards
+      &&container.contains(frame)&&root()&&sameSoundValue(state,incoming)){
+      // An ordered delta may still advance the transport sequence. Keep the
+      // cursor while leaving the already current cards and playback alone.
+      transport=received.transport;
+      return false;
+    }
     if(pending&&(epochChanged||incoming.ack_command_id===pending.id||scopeKey(incoming)!==pending.scope||incoming.revision>pending.revision)){
       clearTimeout(ackTimer);ackTimer=null;pending=null;
     }else if(pending?.recovering&&received.kind==="full"){

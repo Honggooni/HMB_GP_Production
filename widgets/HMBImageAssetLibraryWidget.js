@@ -2675,7 +2675,10 @@ export function hmbDeleteImageAssetShot(state, shotUuid) {
 }
 
 export function hmbActivateImageAssetShot(state, shotUuid) {
-  const routing = ensureImageAssetShotRouting(state);
+  return activateImageAssetShot(ensureImageAssetShotRouting(state), shotUuid);
+}
+
+function activateImageAssetShot(routing, shotUuid) {
   const target = imageAssetUuid(shotUuid);
   if (!routing?.shots.some((shot) => shot.shot_uuid === target)) return false;
   if (routing.active_shot_uuid === target) return false;
@@ -2908,6 +2911,21 @@ export function hmbMergeImageAssetSelectionDelta(
   authoritative.shot_routing = local.shot_routing;
   authoritative.shot_hierarchy = local.shot_hierarchy;
   return normalizeState(authoritative);
+}
+
+function hmbMergeImageAssetActiveShot(authoritative, local) {
+  const routing = authoritative.shot_routing;
+  const desired = local.shot_routing;
+  if (
+    routing.publisher_instance_uuid !== desired.publisher_instance_uuid
+    || routing.channel_uuid !== desired.channel_uuid
+    || routing.active_shot_uuid === desired.active_shot_uuid
+    || !routing.shots.some(shot => shot.shot_uuid === desired.active_shot_uuid)
+  ) return authoritative;
+  return markCanonicalImageAssetState({
+    ...authoritative,
+    shot_routing: { ...routing, active_shot_uuid: desired.active_shot_uuid },
+  });
 }
 
 export function hmbImageAssetCanSelect(asset) {
@@ -4460,6 +4478,7 @@ export function hmbImageAssetThumbnailRequestIds(
   const workspaceAssets = hmbImageBashWorkspaceAssets(canonical).map(row => row.asset).filter(Boolean);
   const groups = [selectedAssets(canonical), workspaceAssets];
   if (options.viewportIds?.size) groups.push(visible.filter(asset => options.viewportIds.has(asset.asset_library_id)));
+  if (options.viewportAssets?.length) groups.push(options.viewportAssets);
   groups.push(visible);
   if (options.includeCatalog !== false) groups.push(canonical.assets);
   const batchSize = Math.min(IMAGE_ASSET_THUMBNAIL_REQUEST_BATCH,
@@ -4477,6 +4496,7 @@ export function hmbImageAssetThumbnailRequestIds(
       const persistedProjectAsset = Number(asset?.import_index || 0) === 0
         && Boolean(clean(asset?.relative_path));
       if (!key || !persistedProjectAsset || options.excludeIds?.has(key) || seen.has(key) || imageSource(asset)) continue;
+      if (options.onlyViewport && !options.viewportIds?.has(key)) continue;
       seen.add(key);
       result.push(key);
       if (result.length === batchSize) return result;
@@ -4627,6 +4647,7 @@ export function hmbClearImageAssetThumbnailWatchdog(
 
 export function hmbCancelImageAssetThumbnailRequest(container) {
   if (!container) return false;
+  hmbClearImageAssetThumbnailViewportWake(container);
   hmbClearImageAssetThumbnailWatchdog(container);
   const pendingRequestId = clean(container.__hmbImageAssetThumbnailPendingRequestId);
   const inflight = container.__hmbImageAssetThumbnailInflight;
@@ -5051,6 +5072,39 @@ export function hmbRememberLoadedImageAssetThumbnail(container, state, image) {
   return true;
 }
 
+function hmbClearImageAssetThumbnailViewportWake(container) {
+  container.__hmbImageAssetThumbnailViewportWake?.observer.disconnect();
+  delete container.__hmbImageAssetThumbnailViewportWake;
+}
+
+function hmbDeferImageAssetThumbnailHydration(container, state, props, options) {
+  const canvas = container.closest?.(".react-flow[data-viewport-moving]");
+  const Observer = container.ownerDocument?.defaultView?.MutationObserver;
+  if (!canvas || !Observer) return null;
+  const contextKey = imageAssetThumbnailContextKey(state);
+  const resume = () => {
+    const current = container.__hmbImageAssetLatestState || state;
+    if (canvas.contains(container) && imageAssetThumbnailContextKey(current) === contextKey) {
+      hmbScheduleImageAssetThumbnailRequest(container, current, props, options);
+    }
+  };
+  const pending = container.__hmbImageAssetThumbnailViewportWake;
+  if (pending?.canvas === canvas) {
+    pending.resume = resume;
+    return canvas;
+  }
+  hmbClearImageAssetThumbnailViewportWake(container);
+  const observer = new Observer(() => {
+    if (canvas.hasAttribute("data-viewport-moving")) return;
+    const wake = container.__hmbImageAssetThumbnailViewportWake;
+    hmbClearImageAssetThumbnailViewportWake(container);
+    wake?.resume();
+  });
+  container.__hmbImageAssetThumbnailViewportWake = { canvas, observer, resume };
+  observer.observe(canvas, { attributes: true, attributeFilter: ["data-viewport-moving"] });
+  return canvas;
+}
+
 export function hmbScheduleImageAssetThumbnailRequest(
   container,
   state,
@@ -5066,15 +5120,18 @@ export function hmbScheduleImageAssetThumbnailRequest(
   if (imageAssetThumbnailRequestMatchesState(liveState, liveState.thumbnail_request)) {
     return false;
   }
-  const requestIds = hmbImageAssetThumbnailRequestIds(
-    liveState,
-    options.limit ?? container.__hmbImageAssetRenderLimit ?? IMAGE_ASSET_RENDER_WINDOW,
-    options.offset ?? container.__hmbImageAssetRenderOffset ?? 0,
-    { ...options, excludeIds: tracking.requested,
-      batchSize: container.__hmbImageAssetThumbnailFirstBatchStarted
-        ? IMAGE_ASSET_THUMBNAIL_REQUEST_BATCH : IMAGE_ASSET_THUMBNAIL_FIRST_BATCH },
-  );
-  if (!requestIds.length) return false;
+  const movingCanvas = hmbDeferImageAssetThumbnailHydration(container, liveState, props, options);
+  if (!movingCanvas) {
+    const requestIds = hmbImageAssetThumbnailRequestIds(
+      liveState,
+      options.limit ?? container.__hmbImageAssetRenderLimit ?? IMAGE_ASSET_RENDER_WINDOW,
+      options.offset ?? container.__hmbImageAssetRenderOffset ?? 0,
+      { ...options, excludeIds: tracking.requested,
+        batchSize: container.__hmbImageAssetThumbnailFirstBatchStarted
+          ? IMAGE_ASSET_THUMBNAIL_REQUEST_BATCH : IMAGE_ASSET_THUMBNAIL_FIRST_BATCH },
+    );
+    if (!requestIds.length) return false;
+  }
 
   const token = (Number(container.__hmbImageAssetThumbnailScheduleToken) || 0) + 1;
   container.__hmbImageAssetThumbnailScheduleToken = token;
@@ -5093,12 +5150,20 @@ export function hmbScheduleImageAssetThumbnailRequest(
       || imageAssetThumbnailRequestMatchesState(current, current.thumbnail_request)
       || container.__hmbImageAssetThumbnailPendingRequestId
     ) return;
+    const canvas = hmbDeferImageAssetThumbnailHydration(container, current, props, options);
+    const viewportIds = canvas
+      ? hmbImageAssetMovingThumbnailIds(container, canvas, options.includeWindow !== false)
+      : options.includeWindow === false ? null : hmbImageAssetViewportIds(container);
+    if (canvas && !viewportIds?.size) return;
+    const viewportAssets = canvas && container.__hmbImageAssetByLibraryId
+      ? [...viewportIds].map(key => container.__hmbImageAssetByLibraryId.get(key)).filter(Boolean)
+      : null;
     const currentIds = hmbImageAssetThumbnailRequestIds(
       current,
       options.limit ?? container.__hmbImageAssetRenderLimit ?? IMAGE_ASSET_RENDER_WINDOW,
       options.offset ?? container.__hmbImageAssetRenderOffset ?? 0,
       { ...options, excludeIds: currentTracking.requested,
-        viewportIds: options.includeWindow === false ? null : hmbImageAssetViewportIds(container),
+        viewportIds, viewportAssets, onlyViewport: Boolean(canvas), includeCatalog: !canvas && options.includeCatalog,
         batchSize: container.__hmbImageAssetThumbnailFirstBatchStarted
           ? IMAGE_ASSET_THUMBNAIL_REQUEST_BATCH : IMAGE_ASSET_THUMBNAIL_FIRST_BATCH },
     );
@@ -5199,11 +5264,46 @@ function imageAssetBrowseKey(state) {
   return JSON.stringify([imageAssetThumbnailRuntimeId(state), state.project_uid, state.project_root]);
 }
 
-function hmbImageAssetViewportIds(container) {
+function hmbImageAssetBoundsOverlap(bounds, clip) {
+  return bounds?.width > 0 && bounds.height > 0 && bounds.right > clip.left
+    && bounds.left < clip.right && bounds.bottom > clip.top && bounds.top < clip.bottom;
+}
+
+function hmbImageAssetMovingThumbnailIds(container, canvas, includeWindow) {
+  const clip = canvas.getBoundingClientRect();
+  if (!hmbImageAssetBoundsOverlap(container.getBoundingClientRect(), clip)) return null;
+  const viewportIds = (includeWindow && hmbImageAssetViewportIds(container, clip)) || new Set();
+  const selected = container.__hmbImageAssetSelectedCardByLibraryId;
+  const compact = container.__hmbImageAssetCompactCardsByLibraryId;
+  const workspace = container.__hmbImageAssetBashCardsByLibraryId;
+  const trayBounds = new Map();
+  const cardIsVisible = card => {
+    const bounds = card.getBoundingClientRect();
+    if (!hmbImageAssetBoundsOverlap(bounds, clip)) return false;
+    const tray = card.closest("[data-shot-tray],[data-compact-shot-assets],.tray-scroll");
+    if (!tray) return true;
+    if (!trayBounds.has(tray)) trayBounds.set(tray, tray.getBoundingClientRect());
+    const trayClip = trayBounds.get(tray);
+    return hmbImageAssetBoundsOverlap(trayClip, clip) && hmbImageAssetBoundsOverlap(bounds, trayClip);
+  };
+  selected?.forEach((card, key) => {
+    if (cardIsVisible(card)) viewportIds.add(key);
+  });
+  for (const index of [compact, workspace]) {
+    index?.forEach((cards, key) => {
+      if (cards.some(cardIsVisible)) viewportIds.add(key);
+    });
+  }
+  return viewportIds;
+}
+
+function hmbImageAssetViewportIds(container, clip = null) {
   const scroll = container.querySelector?.("[data-asset-scroll]");
   if (!scroll?.getBoundingClientRect) return null;
   const viewport = scroll.getBoundingClientRect();
-  if (!viewport.height) return null;
+  if (!viewport.height || (clip && !hmbImageAssetBoundsOverlap(viewport, clip))) return null;
+  const top = clip ? Math.max(viewport.top, clip.top) : viewport.top;
+  const bottom = clip ? Math.min(viewport.bottom, clip.bottom) : viewport.bottom;
   const cards = Array.from(container.__hmbImageAssetCardByLibraryId || []).filter(([, card]) => !card.hidden);
   // The CSS grid keeps cards in row order. Locate the viewport edges only when
   // a real hydration batch is about to run, without measuring the whole page.
@@ -5217,9 +5317,11 @@ function hmbImageAssetViewportIds(container) {
     }
     return first;
   };
-  const first = boundary(bounds => bounds.bottom <= viewport.top);
-  const end = boundary(bounds => bounds.top < viewport.bottom);
-  return new Set(cards.slice(first, end).map(([key]) => key));
+  const first = boundary(bounds => bounds.bottom <= top);
+  const end = boundary(bounds => bounds.top < bottom);
+  const rows = cards.slice(first, end);
+  const visible = clip ? rows.filter(([, card]) => hmbImageAssetBoundsOverlap(card.getBoundingClientRect(), clip)) : rows;
+  return new Set(visible.map(([key]) => key));
 }
 
 function imageAssetGridVisible(container, state) {
@@ -5465,7 +5567,7 @@ function hmbCreateSelectedAssetTrayEmpty(tray, state, factory = null) {
 export function hmbReconcileImageAssetSelectionTray(tray, selected, state, options = {}) {
   if (!tray) return { created: 0, removed: 0, retained: 0 };
   const ordered = Array.isArray(selected) ? selected : [];
-  const scrollLeft = Number(tray.scrollLeft || 0);
+  const scrollLeft = options.shotSwitch ? null : Number(tray.scrollLeft || 0);
   const existingCards = Array.from(tray.querySelectorAll?.("[data-selected-key]") || []);
   const cardsByKey = new Map(existingCards.map((card) => [
     clean(card.getAttribute?.("data-selected-key")),
@@ -5475,7 +5577,7 @@ export function hmbReconcileImageAssetSelectionTray(tray, selected, state, optio
   let created = 0;
   let retained = 0;
   const empty = tray.querySelector?.(".tray-empty");
-  if (ordered.length) empty?.remove?.();
+  if (ordered.length || tray.querySelector?.(".shot-link-notice")) empty?.remove?.();
   const wanted = new Set(ordered.map(asset => clean(asset.asset_library_id)));
   for (const [key, card] of cardsByKey) {
     if (wanted.has(key)) continue;
@@ -5517,7 +5619,9 @@ export function hmbReconcileImageAssetSelectionTray(tray, selected, state, optio
     );
     if (trayEmpty) tray.appendChild?.(trayEmpty);
   }
-  try { tray.scrollLeft = scrollLeft; } catch (_error) {}
+  if (scrollLeft !== null) {
+    try { tray.scrollLeft = scrollLeft; } catch (_error) {}
+  }
   return { created, removed, retained };
 }
 
@@ -5817,27 +5921,31 @@ export function hmbApplyImageAssetSelectionFeedback(container, state, options = 
     : imageAssetShotAssets(state, shot);
   const selectedCount = selected.length;
   publishShotPreview(container, state.shot_routing, shot, selected);
-  const master = selectedAssets(state);
-  publishDirectPreview(container, state, master);
-  state.status = {
-    ...(state.status || {}),
-    selected_count: master.length,
-  };
+  // Switching the active Shot leaves the master selection and its preview intact.
+  if (!options.shotSwitch) {
+    const master = selectedAssets(state);
+    publishDirectPreview(container, state, master);
+    state.status = {
+      ...(state.status || {}),
+      selected_count: master.length,
+    };
+  }
   const previousSelectedCount = Number(options.previousSelectedCount);
   const crossedSelectionLimit = Number.isFinite(previousSelectedCount) && (
     (previousSelectedCount < MAX_SHOT_IMAGES && selectedCount >= MAX_SHOT_IMAGES)
     || (previousSelectedCount >= MAX_SHOT_IMAGES && selectedCount < MAX_SHOT_IMAGES)
   );
   let cardScanCount = 0;
-  if (Array.isArray(options.changedAssets) && !crossedSelectionLimit) {
-    const cardMap = options.cardByLibraryId instanceof Map
-      ? options.cardByLibraryId
-      : container.__hmbImageAssetCardByLibraryId;
+  const cardMap = options.cardByLibraryId instanceof Map
+    ? options.cardByLibraryId
+    : container.__hmbImageAssetCardByLibraryId;
+  const updateVisibleCards = crossedSelectionLimit || options.lockChanged;
+  if (Array.isArray(options.changedAssets) && !updateVisibleCards) {
     options.changedAssets.forEach((asset) => {
       const card = cardMap?.get?.(clean(asset?.asset_library_id));
       if (card && asset) hmbApplyImageAssetCardFeedback(card, asset, selectedCount, state, shot);
     });
-  } else if (options.changedCard && options.changedAsset && !crossedSelectionLimit) {
+  } else if (options.changedCard && options.changedAsset && !updateVisibleCards) {
     hmbApplyImageAssetCardFeedback(
       options.changedCard,
       options.changedAsset,
@@ -5849,16 +5957,20 @@ export function hmbApplyImageAssetSelectionFeedback(container, state, options = 
     const assetsByLibraryId = options.assetsByLibraryId instanceof Map
       ? options.assetsByLibraryId
       : new Map(state.assets.map((asset) => [clean(asset.asset_library_id), asset]));
-    container.querySelectorAll?.("[data-asset-key]").forEach((card) => {
+    const visibleCards = options.shotSwitch && cardMap instanceof Map
+      ? cardMap
+      : hmbIndexImageAssetGrid(container);
+    visibleCards.forEach((card, key) => {
       cardScanCount += 1;
-      const asset = assetsByLibraryId.get(clean(card.getAttribute?.("data-asset-key")));
+      const asset = assetsByLibraryId.get(key);
       if (asset) hmbApplyImageAssetCardFeedback(card, asset, selectedCount, state, shot);
     });
   }
 
   const trayCount = container.querySelector?.(".shot-panel.active .shot-panel-toggle em")
     || container.querySelector?.(".tray-head em");
-  if (trayCount) trayCount.textContent = `${selectedCount}/${MAX_SHOT_IMAGES}`;
+  const countText = `${selectedCount}/${MAX_SHOT_IMAGES}`;
+  if (trayCount && trayCount.textContent !== countText) trayCount.textContent = countText;
   const tray = container.querySelector?.("[data-shot-tray]") || container.querySelector?.(".tray-scroll");
   const trayResult = hmbReconcileImageAssetSelectionTray(tray, selected, state, {
     ...options,
@@ -5870,36 +5982,64 @@ export function hmbApplyImageAssetSelectionFeedback(container, state, options = 
     if (key) selectedCardById.set(key, card);
   });
   container.__hmbImageAssetSelectedCardByLibraryId = selectedCardById;
-  const status = container.querySelector?.(".toolbar-status strong");
-  if (status && !state.error && !state.asset_registration_result?.message) {
-    const summary = hmbImageAssetDisplayStatus(state);
-    status.textContent = summary;
-    status.setAttribute?.("title", hmbImageAssetDisplayStatusTitle(state));
+  if (!options.shotSwitch && !state.error && !state.asset_registration_result?.message) {
+    const status = container.querySelector?.(".toolbar-status strong");
+    if (status) {
+      status.textContent = hmbImageAssetDisplayStatus(state);
+      status.setAttribute?.("title", hmbImageAssetDisplayStatusTitle(state));
+    }
   }
   return { cardScanCount, selectedCount, tray: trayResult };
 }
 
 export function hmbApplyImageAssetShotSwitchFeedback(container, state, options = {}) {
   if (!container || !state) return false;
-  const shot = activeImageAssetShot(state);
-  if (!shot) return false;
+  const shot = options.activeShot || activeImageAssetShot(state);
   const root = container.querySelector?.(".hmb-image-assets");
+  if (!shot || !root) return false;
+  const compact = options.compact === true;
+  const tab = compact ? "data-compact-shot-tab" : "data-shot-tab";
+  const panelSelector = compact ? "[data-compact-shot-row]" : "[data-shot-panel]";
+  const activePanel = root.querySelector?.(`[${tab}="${shot.shot_uuid}"]`)?.closest?.(panelSelector);
+  if (!activePanel) return false;
+  const previousPanel = root.querySelector?.(`${panelSelector}.active`);
+  const updatePanel = (panel, active) => {
+    if (!panel) return;
+    panel.classList?.toggle?.("active", active);
+    if (!compact) panel.classList?.toggle?.("collapsed", !active);
+    panel.querySelector?.(`[${tab}]`)?.setAttribute?.(compact ? "aria-pressed" : "aria-expanded", String(active));
+  };
+  if (previousPanel !== activePanel) {
+    updatePanel(previousPanel, false);
+    updatePanel(activePanel, true);
+  }
   const palette = hmbImageAssetShotPalette(shot.number);
-  root?.setAttribute?.("data-shot-number", String(shot.number));
-  root?.style?.setProperty?.("--active-shot-accent", palette.accent);
-  root?.style?.setProperty?.("--active-shot-rgb", palette.rgb);
+  root.setAttribute?.("data-shot-number", String(shot.number));
+  root.style?.setProperty?.("--active-shot-accent", palette.accent);
+  root.style?.setProperty?.("--active-shot-rgb", palette.rgb);
+
+  const assetsBySourceUid = options.assetsBySourceUid instanceof Map
+    ? options.assetsBySourceUid
+    : new Map(state.assets.map((asset) => [clean(asset.source_uid), asset]));
+  const selected = imageAssetShotAssets(state, shot, assetsBySourceUid).filter(asset => asset.selected);
+  if (compact) {
+    publishShotPreview(container, state.shot_routing, shot, selected);
+    container.__hmbImageAssetExpandedDirty = true;
+    return true;
+  }
 
   const tray = container.querySelector?.("[data-shot-tray]") || null;
-  let activePanel = null;
-  container.querySelectorAll?.("[data-shot-panel]").forEach((panel) => {
-    const active = clean(panel.getAttribute?.("data-shot-uuid")) === shot.shot_uuid;
-    panel.classList?.toggle?.("active", active);
-    panel.classList?.toggle?.("collapsed", !active);
-    panel.querySelector?.("[data-shot-tab]")?.setAttribute?.("aria-expanded", active ? "true" : "false");
-    if (active) activePanel = panel;
-  });
-  if (tray && activePanel && tray.parentElement !== activePanel) {
-    activePanel.appendChild?.(tray);
+  if (tray && tray.parentElement !== activePanel) {
+    if (typeof activePanel.moveBefore === "function" && activePanel.isConnected && tray.isConnected) {
+      activePanel.moveBefore(tray, null);
+    } else {
+      activePanel.appendChild?.(tray);
+    }
+    // The visible tray is reused, but link notices belong to its owning Shot.
+    tray.querySelectorAll?.(".shot-link-notice").forEach(notice => notice.remove());
+    if (shot.image_link_notices?.length) {
+      tray.insertAdjacentHTML?.("beforeend", renderShotLinkNotices(shot, state));
+    }
   }
   tray?.setAttribute?.("data-shot-tray", shot.shot_uuid);
   const previousUids = new Set(options.previousShot?.selected_source_uids || []);
@@ -5908,16 +6048,16 @@ export function hmbApplyImageAssetShotSwitchFeedback(container, state, options =
     ...[...previousUids].filter((uid) => !nextUids.has(uid)),
     ...[...nextUids].filter((uid) => !previousUids.has(uid)),
   ]);
-  const assetsBySourceUid = options.assetsBySourceUid instanceof Map
-    ? options.assetsBySourceUid
-    : new Map(state.assets.map((asset) => [clean(asset.source_uid), asset]));
   hmbApplyImageAssetSelectionFeedback(container, state, {
     assetsByLibraryId: options.assetsByLibraryId,
     cardByLibraryId: options.cardByLibraryId || container.__hmbImageAssetCardByLibraryId,
     changedAssets: [...changedUids].map((uid) => assetsBySourceUid.get(uid)).filter(Boolean),
     previousSelectedCount: previousUids.size,
-    selectedAssets: imageAssetShotAssets(state, shot),
+    selectedAssets: selected,
     activeShot: shot,
+    shotSwitch: true,
+    lockChanged: imageShotStatus(state, options.previousShot?.shot_uuid)
+      !== imageShotStatus(state, shot.shot_uuid),
   });
   return true;
 }
@@ -8798,9 +8938,11 @@ function installEvents(container, state, props, remount, listeners) {
   on(container, "wheel", scrollCardStrip, {passive:false});
   hmbInstallImageAssetScrollGestures(container, on);
 
-  const commitShotMutation = (mutate, paint = null) => {
+  const commitShotMutation = (mutate, paint = null, { activeShotOnly = false } = {}) => {
     const startsBurst = !container.__hmbImageAssetSelectionCommitPending;
-    const baseSelection = startsBurst ? hmbImageAssetSelectionSnapshot(state) : null;
+    const needsSelectionBase = !activeShotOnly
+      && (startsBurst || !container.__hmbImageAssetSelectionBase);
+    const baseSelection = needsSelectionBase ? hmbImageAssetSelectionSnapshot(state) : null;
     const baseAuthority = startsBurst ? imageAssetAuthorityStamp(state) : 0;
     const basePropValue = startsBurst ? props?.value : undefined;
     const baseRouting = startsBurst
@@ -8817,8 +8959,8 @@ function installEvents(container, state, props, remount, listeners) {
       : null;
     if (typeof mutate !== "function" || !mutate()) return false;
     hmbInvalidateImageAssetPublication(container);
+    if (startsBurst || needsSelectionBase) container.__hmbImageAssetSelectionBase = baseSelection;
     if (startsBurst) {
-      container.__hmbImageAssetSelectionBase = baseSelection;
       container.__hmbImageAssetSelectionBaseAuthority = baseAuthority;
       container.__hmbImageAssetSelectionBasePropValue = basePropValue;
       container.__hmbImageAssetShotRoutingBase = baseRouting;
@@ -8851,7 +8993,7 @@ function installEvents(container, state, props, remount, listeners) {
     }
     hmbScheduleImageAssetSelectionCommit(container, () => {
       const pending = container.__hmbImageAssetPendingAuthoritativeProps;
-      const baseSelection = container.__hmbImageAssetSelectionBase || [];
+      const baseSelection = container.__hmbImageAssetSelectionBase;
       const baseAuthority = Number(container.__hmbImageAssetSelectionBaseAuthority) || 0;
       const baseRouting = container.__hmbImageAssetShotRoutingBase;
       const baseCurrentScanRevision = container.__hmbImageAssetSelectionBaseCurrentScanRevision;
@@ -8869,11 +9011,9 @@ function installEvents(container, state, props, remount, listeners) {
       let publishedState = state;
       let rollbackState = null;
       if (pending) {
-        publishedState = hmbMergeImageAssetSelectionDelta(
-          pending.state,
-          baseSelection,
-          state,
-        );
+        publishedState = baseSelection
+          ? hmbMergeImageAssetSelectionDelta(pending.state, baseSelection, state)
+          : hmbMergeImageAssetActiveShot(pending.state, state);
         if (JSON.stringify(publishedState) !== JSON.stringify(state)) {
           state = remount(publishedState);
         }
@@ -8888,7 +9028,7 @@ function installEvents(container, state, props, remount, listeners) {
             );
         } else if (imageAssetAuthorityStamp(state) === baseAuthority) {
           if (baseRouting) state.shot_routing = cloneImageAssetShotRouting(baseRouting);
-          hmbRestoreImageAssetSelectionSnapshot(state, baseSelection);
+          if (baseSelection) hmbRestoreImageAssetSelectionSnapshot(state, baseSelection);
           state[IMAGE_ASSET_UI_EDIT_REVISION_KEY] = hmbNormalizeImageAssetRevision(
             baseCurrentUiEditRevision ?? state[IMAGE_ASSET_UI_EDIT_REVISION_KEY],
           );
@@ -9208,18 +9348,28 @@ function installEvents(container, state, props, remount, listeners) {
       event.preventDefault();
       event.stopPropagation();
       if (event.target?.closest?.("[data-shot-rename],[data-shot-rename-input]")) return;
+      state = container.__hmbImageAssetLatestState || state;
       if (state.image_bash_active) {
         commitImageBashMutation(candidate => { candidate.image_bash_active = false; hmbActivateImageAssetShot(candidate, shotUuid); return true; });
         return;
       }
-      const previousShot = activeImageAssetShot(state);
+      const routing = state.shot_routing;
+      const previousShot = routing.shots.find(shot => shot.shot_uuid === routing.active_shot_uuid);
+      const nextShot = routing.shots.find(shot => shot.shot_uuid === shotUuid);
+      if (!nextShot || nextShot === previousShot) return;
       commitShotMutation(
-        () => hmbActivateImageAssetShot(state, shotUuid),
-        () => container.__hmbImageAssetCompact ? hmbPatchCompactImageAssetState(container, state) : hmbApplyImageAssetShotSwitchFeedback(container, state, {
-          assetsByLibraryId,
-          assetsBySourceUid,
-          previousShot,
-        }),
+        () => activateImageAssetShot(routing, shotUuid),
+        () => {
+          const applied = hmbApplyImageAssetShotSwitchFeedback(container, state, {
+            assetsByLibraryId: container.__hmbImageAssetByLibraryId || assetsByLibraryId,
+            assetsBySourceUid: container.__hmbImageAssetBySourceUid || assetsBySourceUid,
+            activeShot: nextShot,
+            previousShot,
+            compact: container.__hmbImageAssetCompact,
+          });
+          if (!applied) state = remount(state);
+        },
+        { activeShotOnly: true },
       );
   });
   on(container, "click", event => {
@@ -9499,8 +9649,10 @@ function installEvents(container, state, props, remount, listeners) {
     if (!activeShot) return;
     const selected = imageAssetShotAssets(state, activeShot);
     hmbInvalidateImageAssetPublication(container);
-    if (!container.__hmbImageAssetSelectionCommitPending) {
+    if (!container.__hmbImageAssetSelectionCommitPending || !container.__hmbImageAssetSelectionBase) {
       container.__hmbImageAssetSelectionBase = hmbImageAssetSelectionSnapshot(state);
+    }
+    if (!container.__hmbImageAssetSelectionCommitPending) {
       container.__hmbImageAssetSelectionBaseAuthority = imageAssetAuthorityStamp(state);
       container.__hmbImageAssetSelectionBasePropValue = props?.value;
       container.__hmbImageAssetShotRoutingBase = cloneImageAssetShotRouting(state.shot_routing);

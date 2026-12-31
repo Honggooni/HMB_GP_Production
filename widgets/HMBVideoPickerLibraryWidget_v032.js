@@ -10148,6 +10148,7 @@ export function hmbEnsureVideoPickerCompactThumbnailController(container) {
   let retryWakeHandle = null;
   let nextHandle = null;
   let observer = null;
+  let viewportWake = null;
   let probe = null;
   let activeSource = "";
   let jobGeneration = 0;
@@ -10393,8 +10394,30 @@ export function hmbEnsureVideoPickerCompactThumbnailController(container) {
       settle(source, generation, jobProbe, "", "canvas_error");
     }
   };
+  const clearViewportWake = () => {
+    viewportWake?.observer.disconnect();
+    viewportWake = null;
+  };
+  const waitForViewportIdle = () => {
+    const canvas = container.closest?.(".react-flow[data-viewport-moving]");
+    const Observer = ownerDocument.defaultView?.MutationObserver;
+    if (!canvas || !Observer) return false;
+    if (viewportWake?.canvas === canvas) return true;
+    clearViewportWake();
+    const observer = new Observer(() => {
+      if (canvas.hasAttribute("data-viewport-moving")) return;
+      clearViewportWake();
+      if (canvas.contains(container)) scheduleNext();
+    });
+    viewportWake = { canvas, observer };
+    observer.observe(canvas, { attributes: true, attributeFilter: ["data-viewport-moving"] });
+    return true;
+  };
   function processNext() {
-    if (disposed || busy || container.__hmbVideoPickerExpanded === true) return;
+    if (disposed || busy || container.__hmbVideoPickerExpanded === true || !queue.length) return;
+    // These detached probes only generate card posters. Leave the real
+    // preview player and its source, playback clock and events alone.
+    if (waitForViewportIdle()) return;
     let source = "";
     while (queue.length && !source) {
       const priorityIndex = queue.findIndex((candidate) => prioritySources.has(candidate));
@@ -10564,6 +10587,7 @@ export function hmbEnsureVideoPickerCompactThumbnailController(container) {
     controller.disposed = true;
     observer?.disconnect?.();
     observer = null;
+    clearViewportWake();
     if (retryWakeHandle != null && typeof clearTimeout === "function") {
       clearTimeout(retryWakeHandle);
     }
@@ -17083,6 +17107,7 @@ function hmbNativeUiImplementation(container, props) {
   // Late native rows share the settled fit with Picker updates. Observing
   // allocator styles would cause React/HMB to repeatedly overwrite each other.
   schedulePickerFit(true, true);
+  let renderedPickerReceipt = null;
   container.__hmbVideoPickerControllerUpdate = (nextProps) => {
     const nextRawValue = hmbPickerStateFromProps(nextProps || {});
     const sameValue = nextRawValue === latestRawPickerValue;
@@ -17090,6 +17115,30 @@ function hmbNativeUiImplementation(container, props) {
     const previousStatus = container.__hmbPickerShotStatus;
     nextProps = hmbPickerShotStatusProps(container, nextProps || {}, latestPickerBackendRevision);
     let paintPendingShotLocks;
+    // Compare the effective receipt after the scoped status overlay. A
+    // repeated host publication can refresh callbacks without reprojecting
+    // cards, but a local edit, a new ACK or missing host body still wins.
+    const receivedValue = hmbPickerStateFromProps(nextProps);
+    let receiptKey = null;
+    if (typeof receivedValue === "string") receiptKey = receivedValue;
+    else if (receivedValue && typeof receivedValue === "object") {
+      try { receiptKey = JSON.stringify(receivedValue); } catch (_error) {}
+    }
+    if (typeof receiptKey === "string" && renderedPickerReceipt?.key === receiptKey
+      && renderedPickerReceipt.state === state
+      && Boolean(props.disabled) === Boolean(nextProps.disabled)
+      && !container.__hmbPendingPickerState && !container.__hmbPickerPaintFirstState
+      && !container.__hmbPickerWorkspacePublicationPending
+      && !container.__hmbPickerInteractionDraft?.fields?.size && !container.__hmbPickerOutlinerDraft
+      && hmbVideoPickerHasMountedBody(container)) {
+      const previousReceipt = typeof receivedValue === "string" ? JSON.parse(receivedValue) : receivedValue;
+      const ack = hmbReconcilePickerCommandAcknowledgements(container, previousReceipt);
+      if (!ack.operationSubmissionReleased && !ack.readReleased && !ack.originalReleased) {
+        props = { ...nextProps, value: props.value };
+        return;
+      }
+    }
+    renderedPickerReceipt = null;
     // An ACK belongs to the raw backend receipt, not the protected media
     // projection below (which may keep state_writer="widget" for a newer
     // selection in another Shot). Consume only this runtime's receipt.
@@ -17185,7 +17234,10 @@ function hmbNativeUiImplementation(container, props) {
       return;
     }
     hmbClearPendingPickerStateEcho(container);
-    patchMountedPicker(nextProps || {});
+    if (patchMountedPicker(nextProps || {}) && typeof receiptKey === "string"
+      && receiptRuntime && receiptRuntime === clean(state.runtime_instance_id)) {
+      renderedPickerReceipt = { key: receiptKey, state };
+    }
   };
   if (!desiredPickerExpanded) {
     container.__hmbVideoPickerExpandedGeometry = container.__hmbVideoPickerExpandedGeometry

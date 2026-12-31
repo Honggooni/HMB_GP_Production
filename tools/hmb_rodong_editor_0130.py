@@ -538,6 +538,89 @@ function hmb132Request(type, payload, options, workflowId = null) {
     return source
 
 
+VIEWPORT_ZOOM_HINT = """
+function hmbUseViewportMotion(marker) {
+    const ref = Y.useRef(null);
+    const handlers = Y.useMemo(() => {
+        let root = null;
+        let startZoom = null;
+        let zoomHandled = false;
+        let releaseHint = null;
+        function end() {
+            root?.removeAttribute(marker);
+            releaseHint?.();
+            root = null;
+            startZoom = null;
+            zoomHandled = false;
+            releaseHint = null;
+        }
+        return {
+            ref,
+            onMoveStart(_event, viewport) {
+                end();
+                root = ref.current;
+                root?.setAttribute(marker, "");
+                startZoom = Number.isFinite(viewport?.zoom) ? viewport.zoom : null;
+            },
+            onMove(_event, viewport) {
+                if (!root || root !== ref.current || zoomHandled || !Number.isFinite(viewport?.zoom)) return;
+                if (startZoom === null) startZoom = viewport.zoom;
+                if (Math.abs(viewport.zoom - startZoom) < 0.00001) return;
+                const target = root.querySelector(".react-flow__viewport");
+                if (!target) return;
+                zoomHandled = true;
+                const style = target.style;
+                const property = "will-change";
+                const prior = style.getPropertyValue(property);
+                if (prior.split(",").some(value => value.trim() === "transform")) return;
+                const priority = style.getPropertyPriority(property);
+                const hint = prior && prior !== "auto" ? prior + ", transform" : "transform";
+                style.setProperty(property, hint, priority);
+                releaseHint = () => {
+                    if (style.getPropertyValue(property) !== hint || style.getPropertyPriority(property) !== priority) return;
+                    if (prior) style.setProperty(property, prior, priority);
+                    else style.removeProperty(property);
+                };
+            },
+            onMoveEnd(event, viewport) {
+                // A delayed completion from a layout fit has no input event.
+                // It can arrive while a newer pointer gesture is still active.
+                if (event || !viewport) end();
+            },
+        };
+    }, [marker]);
+    Y.useEffect(() => {
+        const onVisibility = () => { if (document.hidden) handlers.onMoveEnd(); };
+        window.addEventListener("blur", handlers.onMoveEnd);
+        document.addEventListener("visibilitychange", onVisibility);
+        return () => {
+            window.removeEventListener("blur", handlers.onMoveEnd);
+            document.removeEventListener("visibilitychange", onVisibility);
+            handlers.onMoveEnd();
+        };
+    }, [handlers]);
+    return handlers;
+}
+"""
+
+
+def integrate_viewport_zoom_hint(source: str, *, editor_1350: bool) -> str:
+    """Keep the stock viewport motion marker while hinting only scaling."""
+    hook, marker, root, begin, end = (
+        ("zbe", "Rbe", "er", "tr", "nr") if editor_1350 else ("ube", "lbe", "Zn", "Qn", "$n")
+    )
+    stock = (
+        f"function {hook}(){{let e=(0,X.c)(3),t=(0,Y.useRef)(null),n;"
+        f"e[0]===Symbol.for(`react.memo_cache_sentinel`)?(n=()=>t.current?.setAttribute({marker},``),e[0]=n):n=e[0];"
+        f"let r=n,i;e[1]===Symbol.for(`react.memo_cache_sentinel`)?(i=()=>t.current?.removeAttribute({marker}),e[1]=i):i=e[1];"
+        "let a=i,o;return e[2]===Symbol.for(`react.memo_cache_sentinel`)?(o={ref:t,onMoveStart:r,onMoveEnd:a},e[2]=o):o=e[2],o}"
+    )
+    source = replace_once(source, stock, VIEWPORT_ZOOM_HINT + f"function {hook}(){{return hmbUseViewportMotion({marker})}}")
+    motion = f"ref:{root},onMoveStart:{begin},onMoveEnd:{end}"
+    source = replace_once(source, "{" + motion + "}=" + hook + "()", "{" + motion + ",onMove:hmbViewportMove}=" + hook + "()")
+    return replace_once(source, "{" + motion + ",className:", "{" + motion + ",onMove:hmbViewportMove,className:")
+
+
 def build_0133(source: str, components: str, basket: str, transport: str, *, editor_1350: bool = False) -> str:
     """Port the HMB surfaces to the separately verified Desktop 0.32 editor."""
     def patch(old: str, new: str) -> None:
@@ -608,7 +691,7 @@ def build_0133(source: str, components: str, basket: str, transport: str, *, edi
           "S(current=>Array.from(new Map([...current,...graph.nodes].map(node=>[node.id,node])).values()));"
           "O(current=>Array.from(new Map([...current,...graph.connections].map(edge=>[edge.id,edge])).values()));"
           "await y();}}),(0,Z.jsx)(X1t,{isLoading:Qt||!n,workflowReady:n,")
-    return source
+    return integrate_viewport_zoom_hint(source, editor_1350=editor_1350)
 
 
 def verify_installed(editor: Path) -> Path:
