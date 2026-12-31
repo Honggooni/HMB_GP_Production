@@ -1135,15 +1135,36 @@ function hmbSeedanceOnlyShotDialog(trigger, request, current, {initialProject = 
   return dialog;
 }
 
+// One sheet per identical Generator style block in the document. Installing
+// the full stack selectors on every visible AND measuring row invalidates
+// every other node each time the workflow is restored. Detached roots and
+// collisions retain their own styles. Shot colours stay on each header.
+function hmbGeneratorMarkup(container, html, id) {
+  const doc = container.ownerDocument;
+  if (!doc?.head || container.getRootNode?.() !== doc) return html;
+  const start = html.indexOf("<style>"), stop = html.indexOf("</style>");
+  if (start < 0 || stop < start || html.slice(0, start).trim()) return html;
+  const css = html.slice(start + 7, stop);
+  let sheet = doc.getElementById(id);
+  if (!sheet) {
+    sheet = doc.createElement("style");
+    sheet.id = id;
+    sheet.textContent = css;
+    doc.head.append(sheet);
+  }
+  return sheet.parentNode === doc.head && sheet.tagName === "STYLE" &&
+    !sheet.disabled && sheet.textContent === css ? html.slice(stop + 8) : html;
+}
+
 function hmbSeedanceOnlyShotWidget(container, initialProps) {
-  container.innerHTML = `<style>
+  container.innerHTML = hmbGeneratorMarkup(container, `<style>
     .hmb-seedance-project-shot{display:flex;align-items:center;justify-content:center;width:100%;min-height:34px;padding:5px 12px;color:#f1e9f5;background:#5a3d65;border:1px solid #8b6395;border-radius:8px;font:500 13px system-ui;cursor:pointer}
     .hmb-seedance-project-shot:hover:not(:disabled){background:#6a4b75}
     .hmb-seedance-project-shot:disabled{opacity:.5;cursor:default}
     .hmb-seedance-project-shot span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
     .hmb-seedance-project-shot [data-hmb-project-shot-status]{color:#ffcbad}
     .hmb-seedance-project-shot [data-hmb-project-shot-status]:empty{display:none}
-  </style><button type="button" class="hmb-seedance-project-shot nodrag nopan" data-hmb-project-shot aria-haspopup="dialog"><span></span><span data-hmb-project-shot-status role="status"></span></button>`;
+  </style><button type="button" class="hmb-seedance-project-shot nodrag nopan" data-hmb-project-shot aria-haspopup="dialog"><span></span><span data-hmb-project-shot-status role="status"></span></button>`, "hmb-seedance-project-style");
   const button = container.querySelector("[data-hmb-project-shot]");
   const label = button.querySelector("span");
   const status = button.querySelector("[data-hmb-project-shot-status]");
@@ -1569,7 +1590,7 @@ function render(state) {
       /* HMB_SHOT_PROGRESS_END */
       .hmb-seedance-shot :is(button,input,select,textarea):not(:where([data-hmb-native-identity] *,[data-hmb-native-actions] *)){font-family:inherit}
       .hmb-seedance-preview-overlay :is(button,input,select,textarea){font-family:inherit}
-      .hmb-seedance-shot{--shot-accent:${accent};--shot-rgb:${theme.rgb};--shot-soft:${theme.soft};position:relative;width:100%;height:64px;overflow:hidden;box-sizing:border-box;border:1px solid rgba(var(--shot-rgb),.5);border-radius:11px;background:radial-gradient(circle at 8% -45%,rgba(var(--shot-rgb),.25),transparent 54%),linear-gradient(90deg,rgba(var(--shot-rgb),.2),rgba(14,23,38,.96) 46%,#060912);color:#e6edf7;box-shadow:inset 0 1px 0 rgba(255,255,255,.04),0 8px 24px rgba(0,0,0,.24),0 0 18px rgba(var(--shot-rgb),.18);font-family:"Pretendard Variable",Pretendard,Inter,"Noto Sans KR",system-ui,-apple-system,"Segoe UI",sans-serif;user-select:none}
+      .hmb-seedance-shot{position:relative;width:100%;height:64px;overflow:hidden;box-sizing:border-box;border:1px solid rgba(var(--shot-rgb),.5);border-radius:11px;background:radial-gradient(circle at 8% -45%,rgba(var(--shot-rgb),.25),transparent 54%),linear-gradient(90deg,rgba(var(--shot-rgb),.2),rgba(14,23,38,.96) 46%,#060912);color:#e6edf7;box-shadow:inset 0 1px 0 rgba(255,255,255,.04),0 8px 24px rgba(0,0,0,.24),0 0 18px rgba(var(--shot-rgb),.18);font-family:"Pretendard Variable",Pretendard,Inter,"Noto Sans KR",system-ui,-apple-system,"Segoe UI",sans-serif;user-select:none}
       .hmb-seedance-shot *:not(:where([data-hmb-native-identity] *,[data-hmb-native-actions] *)){box-sizing:border-box;min-width:0}.hmb-seedance-shot__row{height:100%;display:flex;align-items:center;gap:11px;padding:8px 13px}.hmb-seedance-shot__mark{flex:0 0 35px;width:35px;height:35px;display:grid;place-items:center;border:1px solid rgba(var(--shot-rgb),.52);border-radius:8px;background:linear-gradient(145deg,rgba(var(--shot-rgb),.14),rgba(5,9,16,.86));color:var(--shot-accent);box-shadow:inset 0 1px 0 rgba(255,255,255,.06),0 0 12px rgba(var(--shot-rgb),.19);font-size:9px;font-weight:950;letter-spacing:.06em}.hmb-seedance-shot__title{flex:1 1 auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#e6edf7;font-size:14px;font-weight:850}.hmb-seedance-shot__status{flex:0 1 190px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#fb7185;font-size:8px;font-weight:800;text-align:right}.hmb-seedance-shot__status:empty{display:none}.hmb-seedance-shot__select{flex:0 1 210px;width:210px;height:29px;margin-left:auto;padding:0 28px 0 10px;border:1px solid rgba(var(--shot-rgb),.52);border-radius:7px;outline:none;background:linear-gradient(180deg,rgba(255,255,255,.04),transparent),rgba(var(--shot-rgb),.16);color:var(--shot-soft);box-shadow:inset 0 1px 0 rgba(255,255,255,.045),0 0 12px rgba(var(--shot-rgb),.18);font:inherit;font-size:10px;font-weight:850;letter-spacing:.035em}.hmb-seedance-shot__select:focus{border-color:var(--shot-accent);box-shadow:0 0 0 2px rgba(var(--shot-rgb),.18)}.hmb-seedance-shot__select option{background:#0b1020;color:#e6edf7}@container(max-width:360px){.hmb-seedance-shot__status{display:none}.hmb-seedance-shot__select{flex-basis:120px;width:120px}.hmb-seedance-shot__title{font-size:12px}}
       /* Match the Prompt header while preserving the existing selector position and responsive width. */
       .hmb-seedance-shot__title{font-size:15px;font-weight:800;letter-spacing:.01em;line-height:normal}
@@ -1673,7 +1694,14 @@ function decorateSeedanceFooter(container) {
     [data-hmb-seedance-footer] [data-hmb-footer-counts]::after{content:attr(data-hmb-footer-counts);font:500 13px/20px "HMB Hangul UI","Malgun Gothic",system-ui,sans-serif}
     [data-hmb-seedance-footer]:hover [data-hmb-footer-counts]{color:#e3e8f3}
   `;
-  container.append(style);
+  const id = "hmb-seedance-footer-style";
+  const doc = node.ownerDocument;
+  const existing = doc.getElementById(id);
+  if (!existing && node.getRootNode() === doc) {
+    style.id = id;
+    doc.head.append(style);
+  } else if (!existing || existing.parentNode !== doc.head || existing.textContent !== style.textContent ||
+             existing.disabled || node.getRootNode() !== doc) container.append(style);
   let footer;
   const clear = () => {
     footer?.removeAttribute("data-hmb-seedance-footer");
@@ -1702,7 +1730,7 @@ function decorateSeedanceFooter(container) {
   const observer = new Observer(sync);
   observer.observe(node, {subtree:true, childList:true, characterData:true});
   sync();
-  return () => { observer.disconnect(); clear(); style.remove(); };
+  return () => { observer.disconnect(); clear(); if (style.parentNode === container) style.remove(); };
 }
 
 function compactHost(container, rowCount = 0) {
@@ -3486,6 +3514,35 @@ function syncPreviewElapsedClock(container, element, state, generation, presenta
   clock.paint();
 }
 
+// Read sibling galleries together before updating any of their controls.
+// Separate batches keep jump sizing independent from activity publication.
+function galleryLayoutBatch() {
+  const pending = new WeakMap();
+  return (doc, read) => {
+    let batch = pending.get(doc);
+    if (!batch) {
+      batch = [];
+      pending.set(doc, batch);
+      queueMicrotask(() => {
+        pending.delete(doc);
+        const writes = [];
+        const run = fn => {
+          try { return fn(); }
+          catch (error) { queueMicrotask(() => { throw error; }); }
+        };
+        for (const measure of batch) {
+          const write = run(measure);
+          if (write) writes.push(write);
+        }
+        for (const write of writes) run(write);
+      });
+    }
+    batch.push(read);
+  };
+}
+const measureGalleryActivity = galleryLayoutBatch();
+const measureGalleryJump = galleryLayoutBatch();
+
 function visibleGalleryPreview(node) {
   const win = node?.ownerDocument?.defaultView;
   for (const header of node?.querySelectorAll?.(".hmb-seedance-shot") || []) {
@@ -4380,7 +4437,7 @@ function hmbGalleryMarkup(container) {
   return `<style>${HMB_GALLERY_STYLE}</style>${HMB_GALLERY_MARKUP}`;
 }
 
-function hmbSeedanceGalleryWidget(container, initialProps) {
+function hmbSeedanceGalleryWidget(container, initialProps, full = false) {
   const previous = container.__hmbSeedanceGallery;
   if (previous?.root.parentNode === container) {
     previous.update(initialProps);
@@ -4391,7 +4448,42 @@ function hmbSeedanceGalleryWidget(container, initialProps) {
   const root = doc.createElement("section");
   root.className = "hmb-video-gallery nodrag nopan";
   root.setAttribute("aria-label", "생성 영상 모아보기");
-  root.innerHTML = hmbGalleryMarkup(container);
+  // XYFlow's permanently hidden, separately keyed measurement row only
+  // needs the container-unit height. It must not play media, listen for
+  // preview events, or compete with the visible gallery for recovery.
+  const sizing = container.closest(".absolute.left-0.right-0.pointer-events-none");
+  const markup = hmbGalleryMarkup(container);
+  if (!full && sizing?.style.visibility === "hidden" && markup === HMB_GALLERY_MARKUP &&
+      container.matches(".widget-container")) {
+    root.setAttribute("aria-hidden", "true");
+    container.replaceChildren(root);
+    const layout = galleryLayout(container);
+    let latest = initialProps, promoted = null;
+    const sizeOnly = { root, update(props) {
+      if (promoted) return promoted.update(props);
+      latest = props;
+      if (container.__hmbSeedanceGallery === sizeOnly) layout.apply();
+    }, cleanup() {
+      if (promoted) return promoted.cleanup();
+      if (container.__hmbSeedanceGallery !== sizeOnly) return;
+      delete root.__hmbOpenSizingGallery;
+      layout.restore();
+      root.remove();
+      delete container.__hmbSeedanceGallery;
+    } };
+    // Very short restored nodes can have no painted row. Their header
+    // must still open the full board, with the most recent command owner.
+    root.__hmbOpenSizingGallery = () => {
+      if (container.__hmbSeedanceGallery !== sizeOnly || !root.isConnected) return null;
+      sizeOnly.cleanup();
+      promoted = hmbSeedanceGalleryWidget(container, latest, true);
+      return promoted.root;
+    };
+    container.__hmbSeedanceGallery = sizeOnly;
+    hmbSeedanceNodeRoot(container)?.dispatchEvent(new win.Event("hmb-gallery-change"));
+    return sizeOnly;
+  }
+  root.innerHTML = markup;
   container.replaceChildren(root);
   const q = selector => root.querySelector(selector);
   const rail = q("[data-gallery-rail]"), status = q("[role=status]");
@@ -4501,9 +4593,9 @@ function hmbSeedanceGalleryWidget(container, initialProps) {
     tick();
     return timed && !held ? tick : null;
   };
-  const paintActivity = (projecting = false) => {
+  const paintActivity = (projecting = false, measured) => {
     if (ticker) { win.clearInterval(ticker); ticker = 0; }
-    const visible = projecting ? null : headerPreview();
+    const visible = projecting ? null : measured === undefined ? headerPreview() : measured;
     if (node) node.__hmbGalleryPreviewOwner = visible?.owner;
     // The gallery may finish before the old header unmounts. Never revive
     // that particular recovery action over a successfully saved result.
@@ -4762,7 +4854,7 @@ function hmbSeedanceGalleryWidget(container, initialProps) {
     else syncActivity();
   }) : null;
   let initialActivityPending = false;
-  const syncActivity = () => {
+  const syncActivity = (_event, measured) => {
     initialActivityPending = false;
     const switching = stack?.closest('[data-hmb-generator-stack="switching"]') || null;
     if (revealObserver && switching !== revealStack) {
@@ -4776,7 +4868,7 @@ function hmbSeedanceGalleryWidget(container, initialProps) {
     const target = (switching || stack?.closest("[data-hmb-generator-stack]"))?.__hmbGalleryTarget;
     if (awaitTarget(target)) return;
     if (revealObserver && switching?.hasAttribute("data-hmb-generator-hold") && !board.open) return;
-    paintActivity(Boolean(switching && target));
+    paintActivity(Boolean(switching && target), measured);
     setElementAttribute(root, "data-summary", [activity.hidden ? "" : q("[data-activity-phase]").textContent,"영상 "+peer.rows.length+"개"].filter(Boolean).join(" · "));
     setElementFlag(empty, "hidden", peer.rows.length || !activity.hidden);
     if (isExpanded()) setElementFlag(boardEmpty, "hidden", items.length);
@@ -5559,7 +5651,11 @@ function hmbSeedanceGalleryWidget(container, initialProps) {
     if (nativeRow && !items.length && savedOnly && !expanded
         && !nativeRow.closest('[data-hmb-generator-stack="switching"]') && node?.querySelector(".hmb-seedance-shot")) {
       initialActivityPending = true;
-      win.queueMicrotask(() => { if (initialActivityPending && !disposed) syncActivity(); });
+      measureGalleryActivity(root.ownerDocument, () => {
+        if (!initialActivityPending || disposed) return;
+        const preview = headerPreview();
+        return () => { if (initialActivityPending && !disposed) syncActivity(null, preview); };
+      });
     } else syncActivity();
     fit();
     if (dragging && !playableFrame()) endFrameDrag();
@@ -5683,17 +5779,23 @@ function hmbGeneratorGalleryJump(container) {
   const visible = item => item.ownerDocument.defaultView.getComputedStyle(item).visibility !== "hidden";
   const gallery = () => {
     const items = Array.from(node.querySelectorAll(".hmb-video-gallery"));
-    const shown = items.find(visible);
-    return {target:shown || items[0], shown};
+    const shown = items.find(item => !item.__hmbOpenSizingGallery && visible(item));
+    // Prefer the regular gallery even when a clipped row is hidden.
+    const target = shown || items.find(item => !item.__hmbOpenSizingGallery) || items[0];
+    return {target:target?.__hmbOpenSizingGallery?.() || target, shown};
   };
-  const refreshJump = () => {
+  const measureJump = () => {
     const {target, shown} = gallery();
     // A saved short node may expose only the gallery's measurement copy.
     const row = target?.closest('[data-parameter-name="HMB_SEEDANCE_GALLERY"]') || target;
-    const waiting = target?.querySelector("[data-gallery-track][data-await-shot]");
-    setElementFlag(jump, "hidden", !target || (!!shown && row.clientHeight >= 160));
-    setElementFlag(jump, "disabled", jump.hidden || waiting);
-    if (!jump.hidden) setElementText(jump, "▦  " + (waiting ? "전환 중…" : target.dataset.summary || "생성 영상"));
+    const hide = !target || (!!shown && row.clientHeight >= 160);
+    return () => {
+      if (disposed) return;
+      const waiting = target?.querySelector("[data-gallery-track][data-await-shot]");
+      setElementFlag(jump, "hidden", hide);
+      setElementFlag(jump, "disabled", jump.hidden || waiting);
+      if (!jump.hidden) setElementText(jump, "▦  " + (waiting ? "전환 중…" : target.dataset.summary || "생성 영상"));
+    };
   };
   const open = () => {
     const {target} = gallery();
@@ -5705,14 +5807,15 @@ function hmbGeneratorGalleryJump(container) {
   const scheduleJump = () => {
     if (scheduled || disposed) return;
     scheduled = true;
-    queueMicrotask(() => {
+    measureGalleryJump(node.ownerDocument, () => {
       scheduled = false;
-      if (!disposed) refreshJump();
+      if (!disposed) return measureJump();
     });
   };
   jump.addEventListener("click", open);
   node.addEventListener("hmb-gallery-change", scheduleJump);
-  refreshJump();
+  const paintInitialJump = measureJump();
+  paintInitialJump();
   return () => {
     disposed = true;
     jump.removeEventListener("click", open);
@@ -6332,7 +6435,10 @@ function hmbNativeUiImplementation(container, props) {
   const initialSource = resolved.source ?? hmbSeedanceShotSource(resolved.props);
   const initialState = resolved.state ?? hmbSeedanceStateFromSource(initialSource);
   container.__hmbSeedanceProductionShotRunToken = hmbSeedanceProductionShotRunToken(initialSource);
-  container.innerHTML = render(initialState);
+  // The palette lives on each header and is refreshed when its shot changes.
+  // Reuse the same sheet across all five shots without reordering its rules.
+  const head = hmbGeneratorMarkup(container, render(initialState), "hmb-seedance-header-style");
+  container.innerHTML = hmbGeneratorMarkup(container, head, "hmb-seedance-stack-style");
   syncLockedParameterRows(container, initialState);
   // Publish the selected row, controls and actual slot height together. The
   // header bridge can synchronously measure the slot when it announces ready.

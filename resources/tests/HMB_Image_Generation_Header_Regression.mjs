@@ -944,7 +944,20 @@ try {
     });
     window.pushBilling = (billing,extra) => f.gallery.update(props(billing,extra));
     f.gallery=headerModule.default(f.carrier,props({projects:[]},{gallery_runtime_id:""}));
-    document.querySelector("[data-hmb-native-identity]").textContent="HMB Image Generation";
+    // Match the nested native title flex containers, including the nonshrinking
+    // icon and the outer overflow clip that can hide the rename button.
+    const identity=document.querySelector("[data-hmb-native-identity]");
+    identity.innerHTML='<div style="display:flex;align-items:center">'+
+      '<div style="display:flex;align-items:center;min-width:0;gap:12px">'+
+      '<span style="flex:none;width:32px"></span><span style="flex:none;width:16px"></span>'+
+      '<span style="display:flex;overflow:hidden;gap:8px;margin-right:16px">'+
+      '<span style="display:flex;align-items:center;gap:2px">'+
+      '<span data-test-title style="min-width:0;max-width:320px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis"></span>'+
+      '<button type="button" aria-label="Rename node" style="width:16px;height:16px;margin-left:4px;padding:0">✎</button>'+
+      '</span></span></div></div>';
+    window.renameClicks=0;
+    identity.querySelector('button').onclick=()=>renameClicks++;
+    if(!document.querySelector("[data-hmb-native-actions]").childElementCount)throw Error("Native controls missing");
   });
   const billingProject = page.locator("[data-image-billing-project]");
   const billingEpisode = page.locator("[data-image-billing-episode]");
@@ -953,6 +966,29 @@ try {
   const schema = "hmb-image-gallery-action-v1", gallery_runtime_id = "a".repeat(32);
   assert.deepEqual(await billingRequests(), [{schema,action:"billing_refresh",gallery_runtime_id:"",billing_revision:0}]);
   assert.equal(await headerGenerate.isDisabled(),true);
+  // ElementHandle.click() can scroll a hidden ancestor and mask this defect.
+  // Use the screen coordinates before any automation has revealed the button.
+  let expectedClicks=0;
+  for (const width of [600,620,650,680,700,750,800]) {
+    for (const label of ["HMB Image Generation","프로젝트 이름이 아주 긴 이미지 생성 노드 ".repeat(5)]) {
+      const center=await page.evaluate(({width,label})=>{
+        document.querySelector("#host").style.width=width+"px";
+        const identity=document.querySelector("[data-hmb-native-identity]");
+        identity.querySelector("[data-test-title]").textContent=label;
+        const pencil=identity.querySelector('[aria-label="Rename node"]');
+        const rect=pencil.getBoundingClientRect();
+        const clip=pencil.parentElement.parentElement;
+        const bounds=clip.getBoundingClientRect();
+        const x=rect.left+rect.width/2,y=rect.top+rect.height/2;
+        return {x,y,hit:document.elementFromPoint(x,y)===pencil,
+          fits:rect.width===16 && rect.left>=bounds.left && rect.right<=bounds.right && clip.scrollLeft===0};
+      },{width,label});
+      assert.ok(center.fits && center.hit,"Rename target clipped by billing at "+width);
+      await page.mouse.click(center.x,center.y);
+      assert.equal(await page.evaluate(()=>renameClicks),++expectedClicks);
+    }
+  }
+  report.cases.push("Pending billing and short/long titles preserve direct rename clicks at seven widths");
   await page.evaluate(()=>pushBilling({projects:[],revision:1,message:"정산 목록을 확인하세요."}));
   assert.equal((await billingRequests()).length,1);
   await billingRefresh.click();

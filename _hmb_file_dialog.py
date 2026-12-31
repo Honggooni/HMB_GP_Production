@@ -84,10 +84,68 @@ def _work_area(root, owner):
     return 0, 0, root.winfo_screenwidth(), root.winfo_screenheight(), 1
 
 
-def _geometry(area):
+def _layout_path():
+    base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / ".config")
+    return base / "HMB_GP_Production" / "file-dialog-layout.json"
+
+
+def _read_layout():
+    try:
+        state = json.loads(_layout_path().read_bytes())
+        w, h, ratio = state["width"], state["height"], state["ratio"]
+        if (type(w) is int and type(h) is int and 660 <= w <= 32768 and 400 <= h <= 32768
+                and type(ratio) in (int, float) and 0 < ratio < 1):
+            return w, h, ratio
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return 900, 620, 0.28
+
+
+def _write_layout(width, height, ratio):
+    """Save only window dimensions and the divider, never the selected paths."""
+    import tempfile
+    path = _layout_path()
+    tmp = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".dialog-", delete=False) as tmp:
+            tmp.write(json.dumps(dict(width=width, height=height, ratio=ratio)).encode())
+        os.replace(tmp.name, path)
+    except OSError:
+        # A read-only profile must still allow file selection.
+        if tmp is not None:
+            try:
+                os.unlink(tmp.name)
+            except OSError:
+                pass
+
+
+def _drive_label(letter):
+    """Resolve drive metadata off the Tk thread without enumerating share contents."""
+    import ctypes as c
+    from ctypes import wintypes as w
+    drive = letter + ":"
+    kernel = c.WinDLL("kernel32")
+    kind = kernel.GetDriveTypeW(drive + "\\")
+    if kind == 4:
+        remote = c.create_unicode_buffer(32768)
+        size = w.DWORD(len(remote))
+        if c.WinDLL("mpr").WNetGetConnectionW(drive, remote, c.byref(size)) == 0:
+            host, _, share = remote.value.rstrip("\\").rpartition("\\")
+            if host and share:
+                return f"{share} ({host}) ({drive})"
+    elif kind == 3:
+        volume = c.create_unicode_buffer(261)
+        if kernel.GetVolumeInformationW(drive + "\\", volume, len(volume), None, None, None, None, 0):
+            return f"{volume.value or '로컬 디스크'} ({drive})"
+    kind_name = {2: "이동식 디스크", 3: "로컬 디스크", 4: "네트워크 드라이브", 5: "광 디스크"}
+    return f"{kind_name.get(kind, '드라이브')} ({drive})"
+
+
+def _geometry(area, size=(900, 620)):
     x, y, w, h, scale = area
     scale = min(scale, w / 700, h / 490)
-    width, height = min(round(900 * scale), w - 36), min(round(620 * scale), h - 76)
+    width, height = min(round(size[0] * scale), w - 36), min(round(size[1] * scale), h - 76)
     return width, height, x + (w - width) // 2, y + (h - height) // 2, scale
 
 
@@ -148,7 +206,10 @@ class _Browser:
         root.bind("<Escape>", self.cancel)
         root.bind("<Alt-Up>", lambda _e: self.up())
         root.bind("<F5>", lambda _e: self.refresh())
-        width, height, x, y, scale = _geometry(_work_area(root, request["owner"]))
+        self.saved_layout = _read_layout()
+        self.size, self.ratio = self.saved_layout[:2], self.saved_layout[2]
+        width, height, x, y, scale = _geometry(_work_area(root, request["owner"]), self.size)
+        self.scale = scale
         px = lambda n: max(1, round(n * scale))
         # Tk interprets "-N" as a distance from the far edge. "+-N" is absolute.
         root.geometry(f"{width}x{height}+{x}+{y}")
@@ -224,28 +285,32 @@ class _Browser:
             tk.Label(fields, text="파일 이름", bg=bg, fg=muted).pack(side="left", padx=px(4))
             entry(fields, self.name).bind("<Return>", self.confirm)
         self.pattern = self.filters[0][1]
-        main = tk.Frame(body, bg=bg)
-        main.pack(fill="both", expand=True, pady=px(10))
-        side = tk.Frame(main, bg=panel)
-        side.pack(side="left", fill="y", padx=(0, px(10)))
-        places = [("내 폴더", Path.home()), ("바탕 화면", Path.home() / "Desktop"),
-                  ("문서", Path.home() / "Documents"), ("다운로드", Path.home() / "Downloads")]
-        if os.name == "nt":
-            import ctypes
-            drives = ctypes.WinDLL("kernel32").GetLogicalDrives()
-            places.extend((f"{chr(65+i)} 드라이브", f"{chr(65+i)}:/") for i in range(26) if drives & (1 << i))
-        else:
-            places.append(("최상위", Path("/")))
-        shortcuts = tk.Listbox(side, width=13, bg=panel, fg=muted, selectbackground=border, activestyle="none",
-                               bd=0, highlightthickness=0, exportselection=False, cursor="hand2")
-        shortcuts.pack(fill="both", expand=True, padx=px(6), pady=px(6))
-        for label, _ in places:
-            shortcuts.insert("end", label)
-        shortcuts.bind("<<ListboxSelect>>", lambda _e: shortcuts.curselection() and
-                       self.visit(str(places[shortcuts.curselection()[0]][1])))
-        view = tk.Frame(main, bg=border, padx=1, pady=1)
-        view.pack(fill="both", expand=True)
-        self.tree = ttk.Treeview(view, columns=("name", "type"), show="headings",
+        self.panes = tk.PanedWindow(body, orient="horizontal", bg=border, bd=0, relief="flat",
+                                    sashwidth=px(6), sashrelief="flat", opaqueresize=True)
+        self.panes.pack(fill="both", expand=True, pady=px(10))
+        self.panes.bind("<Enter>", lambda _e: self.panes.configure(bg="#8ba2c6"))
+        self.panes.bind("<Leave>", lambda _e: self.panes.configure(bg=border))
+        side = tk.Frame(self.panes, bg=panel, padx=px(10), pady=px(8))
+        view = tk.Frame(self.panes, bg=border, padx=1, pady=1)
+        self.panes.add(side, minsize=px(138), width=round((width - px(34)) * self.ratio))
+        self.panes.add(view, minsize=px(300))
+        self.panes.bind("<Configure>", self._resize_panes)
+        self.panes.bind("<ButtonRelease-1>", self._save_split)
+        style.layout("Places.Treeview", [("Treeview.treearea", {"sticky": "nswe"})])
+        style.configure("Places.Treeview", background=panel, fieldbackground=panel, foreground=muted,
+                        rowheight=px(23), indent=px(10), padding=0, borderwidth=0)
+        style.map("Places.Treeview", background=[("selected", border)], foreground=[("selected", fg)])
+        self.shortcuts = ttk.Treeview(side, show="tree", style="Places.Treeview", selectmode="browse",
+                                      cursor="hand2", height=1)
+        self.shortcuts.column("#0", width=px(100), minwidth=1)
+        rail = ttk.Scrollbar(side, orient="vertical", command=self.shortcuts.yview)
+        self.shortcuts.configure(yscrollcommand=rail.set)
+        rail.pack(side="right", fill="y")
+        self.shortcuts.pack(fill="both", expand=True)
+        self._populate_places(tk, px, font)
+        style.configure("Files.Treeview", bordercolor=panel, lightcolor=panel, darkcolor=panel,
+                        padding=(px(14), px(2), px(10), px(2)))
+        self.tree = ttk.Treeview(view, style="Files.Treeview", columns=("name", "type"), show="headings",
                                  selectmode="extended" if self.multiple else "browse")
         scroll = ttk.Scrollbar(view, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=scroll.set)
@@ -264,6 +329,115 @@ class _Browser:
             self.note.set("샷 원본을 선택하거나 이동을 눌러 직접 찾아보세요.")
         else:
             self.visit(self.current, initial=request["initialfile"])
+
+    def _resize_panes(self, event):
+        # Use the original ratio on every resize. A temporary minimum width
+        # on a smaller monitor should not replace the user's preference.
+        span = event.width - self.panes.winfo_pixels(self.panes["sashwidth"])
+        if span > 0:
+            self.panes.sash_place(0, round(span * self.ratio), 0)
+
+    def _save_split(self, _event):
+        span = self.panes.winfo_width() - self.panes.winfo_pixels(self.panes["sashwidth"])
+        if span > 0:
+            self.ratio = self.panes.sash_coord(0)[0] / span
+            self._save_layout()
+
+    def _save_layout(self):
+        width, height = self.root.winfo_width(), self.root.winfo_height()
+        if self.root.state() == "normal" and width > 1 and height > 1:
+            self.size = max(660, round(width / self.scale)), max(400, round(height / self.scale))
+        layout = (*self.size, self.ratio)
+        if layout != self.saved_layout:
+            _write_layout(*layout)
+            self.saved_layout = layout
+
+    def _populate_places(self, tk, px, font):
+        import queue
+        import threading
+        from tkinter.font import Font
+        tree = self.shortcuts
+        places = {}
+        for title, path in [("내 폴더", Path.home()), ("바탕 화면", Path.home() / "Desktop"),
+                            ("문서", Path.home() / "Documents"), ("다운로드", Path.home() / "Downloads")]:
+            places[tree.insert("", "end", text=title)] = str(path)
+
+        def navigate(_event):
+            selection = tree.selection()
+            if selection and selection[0] in places:
+                self.visit(places[selection[0]])
+
+        tree.bind("<<TreeviewSelect>>", navigate)
+        if os.name != "nt":
+            places[tree.insert("", "end", text="최상위")] = "/"
+            return
+
+        import ctypes
+        drives = ctypes.WinDLL("kernel32").GetLogicalDrives()
+        group = tree.insert("", "end", text="내 PC", open=True)
+        labels = {}
+        measure = Font(root=self.root, font=font).measure
+        self.disk = tk.PhotoImage(master=tree, width=px(19), height=px(14))
+        self.disk.put("#9faec4", to=(0, px(3), px(15), px(11)))
+        self.disk.put("#556784", to=(0, px(7), px(15), px(11)))
+        self.disk.put("#5ee5b6", to=(px(10), px(8), px(14), px(10)))
+        for i in range(26):
+            if drives & (1 << i):
+                letter = chr(65 + i)
+                key = tree.insert(group, "end", iid="drive-" + letter, text=f"({letter}:)", image=self.disk)
+                places[key] = letter + ":/"
+                labels[letter] = f"({letter}:)"
+
+        def display(_event=None):
+            # Keep the drive letter visible even when the share name is long.
+            available = tree.winfo_width() - px(35) - 22
+            if available <= 0:
+                return
+            for letter, label in labels.items():
+                text = label
+                if measure(label) > available:
+                    prefix = label.split(" (")[0]
+                    text = f"{prefix} ({letter}:)"
+                    if measure(text) > available:
+                        suffix = f"… ({letter}:)"
+                        lo, hi = 0, len(prefix)
+                        while lo < hi:
+                            mid = (lo + hi + 1) // 2
+                            if measure(prefix[:mid] + suffix) <= available:
+                                lo = mid
+                            else:
+                                hi = mid - 1
+                        text = prefix[:lo] + suffix if lo else f"({letter}:)"
+                tree.item("drive-" + letter, text=text)
+
+        tree.bind("<Configure>", display)
+        results = queue.SimpleQueue()
+
+        def resolve():
+            for letter in tuple(labels):
+                try:
+                    results.put((letter, _drive_label(letter)))
+                except (OSError, AttributeError):
+                    continue
+            results.put(None)
+
+        def receive():
+            changed = False
+            while True:
+                try:
+                    item = results.get_nowait()
+                except queue.Empty:
+                    self.root.after(60, receive)
+                    break
+                if item is None:
+                    break
+                labels[item[0]] = item[1]
+                changed = True
+            if changed:
+                display()
+
+        threading.Thread(target=resolve, daemon=True).start()
+        self.root.after(1, receive)
 
     def change_filter(self, item):
         self.pattern = item[1]
@@ -406,10 +580,12 @@ class _Browser:
             self.address.set(self.current)
             return
         self.result = paths
+        self._save_layout()
         self.root.quit()
 
     def cancel(self, _event=None):
         self.result = []
+        self._save_layout()
         self.root.quit()
 
 

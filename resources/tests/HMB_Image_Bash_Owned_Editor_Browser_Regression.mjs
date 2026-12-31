@@ -35,6 +35,23 @@ async function assertCanvasHistory(page, dialog) {
   await undo.click();
 }
 
+async function assertZoomBounds(dialog) {
+  const zoomIn = dialog.locator('[data-zoom-in]'), zoomOut = dialog.locator('[data-zoom-out]');
+  const fit = dialog.locator('[data-zoom-fit]'), canvas = dialog.locator('canvas');
+  for (const [toward, away, width] of [[zoomIn, zoomOut, 20], [zoomOut, zoomIn, 1]]) {
+    assert.equal(await toward.isEnabled(), true);
+    for (let i = 0; i < 10 && await toward.isEnabled(); i++) await toward.click();
+    assert.equal(await toward.isDisabled(), true, 'No further zoom beyond the limit');
+    assert.equal((await canvas.boundingBox()).width, width);
+    assert.equal(await away.isEnabled(), true);
+    await away.click();
+    assert.equal(await toward.isEnabled(), true);
+    await fit.click();
+    assert.equal((await canvas.boundingBox()).width, 4);
+  }
+  assert.equal(await dialog.locator('[data-undo]').isDisabled(), true);
+}
+
 async function assertLayerSelection(dialog) {
   const metrics = await dialog.evaluate(root => {
     const group = root.querySelector('[data-layers]');
@@ -60,21 +77,31 @@ async function assertLayerSelection(dialog) {
   assert.equal(metrics.focused, 40);
   assert.equal(metrics.correct, 40);
   const rows = dialog.locator('[data-layer]');
+  const checkMoves = async (up, down) => {
+    assert.equal(await dialog.locator('[data-up]').isEnabled(), up);
+    assert.equal(await dialog.locator('[data-down]').isEnabled(), down);
+  };
+  await checkMoves(false, true);
   const visible = dialog.locator('[data-field=visible]');
   await visible.uncheck();
   assert.deepEqual(await rows.allTextContents(), ['숨김 · brush', 'asset']);
   await visible.check();
   await dialog.locator('[data-down]').click();
+  await checkMoves(true, false);
   assert.deepEqual(await rows.allTextContents(), ['asset', 'brush']);
   await dialog.locator('[data-undo]').click();
+  await checkMoves(false, true);
   assert.deepEqual(await rows.allTextContents(), ['brush', 'asset']);
   await dialog.locator('[data-redo]').click();
+  await checkMoves(true, false);
   assert.deepEqual(await rows.allTextContents(), ['asset', 'brush']);
   await dialog.locator('[data-up]').click();
   await dialog.locator('[data-copy]').click();
+  await checkMoves(false, true);
   assert.deepEqual(await rows.allTextContents(), ['brush', 'brush', 'asset']);
   assert.equal(await rows.first().getAttribute('aria-pressed'), 'true');
   await dialog.locator('[data-delete]').click();
+  await checkMoves(false, false);
   assert.deepEqual(await rows.allTextContents(), ['brush', 'asset']);
 }
 
@@ -114,6 +141,7 @@ try {
   await page.evaluate(() => widget.update(props({...input,HMB_IMAGE_BASH_UI:authority('ready','snapshot-original')})));
   await open.click();
   const dialog = page.getByRole('dialog');
+  await assertZoomBounds(dialog);
   await assertCanvasHistory(page, dialog);
   await assertLayerSelection(dialog);
   await dialog.getByRole('button', {name:'brush',exact:true}).click();

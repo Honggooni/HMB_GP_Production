@@ -12,6 +12,7 @@ const sdk = JSON.parse(fs.readFileSync(process.env.HMB_INDEPENDENT_SDK_DATA, 'ut
 // Optional combined run. The SDK fixture may be populated with saved UI values
 // inside HMB_RUN_TEMP. No workflow code is imported and all traffic is intercepted.
 const includeGrid = process.env.HMB_MULTI_NODE_CHECK === "1";
+const latency = process.env.HMB_WIDGET_LATENCY==='1' ? await import('../../tools/audit_hmb_widget_latency.mjs') : null;
 const widgets = new Map(manifest.widgets.map(row => [row.name, path.resolve(library, row.path)]));
 const hash = value => createHash('sha256').update(value).digest('hex');
 assert.equal(widgets.size, 14);
@@ -80,7 +81,7 @@ import {a as e,t as n} from "./rolldown-runtime-DSDNlrLa.js";
 import {t as ${profile.react}} from "./react-Cwox1F5v.js";
 import {${profile.imports}} from "./${profile.context}";
 ${stock.slice(reactStart, reactEnd)};`;
-const runtime = (bindings,combined) => `
+const runtime = (bindings,combined,acknowledge) => `
 ${reactRuntime}
 const reactHooks=${profile.inline?'x':'Y'},jsxRuntime=${profile.jsx}(),fstore={liveValues:new Map,synced:new Map,clearNode(node){this.synced.delete(node)},
   registerSynced(node,keys){this.synced.set(node,keys);return ()=>this.synced.delete(node)}};
@@ -119,15 +120,18 @@ function App(){
   const [limit,setLimit]=reactHooks.useState(11);window.setLimit=setLimit;
   const [revision,setRevision]=reactHooks.useState(0);window.refreshAll=()=>setRevision(n=>n+1);
   const [promptFixture,setPromptFixture]=reactHooks.useState(null);window.setPromptFixture=setPromptFixture;
+  ${acknowledge ? 'const [response,setResponse]=reactHooks.useState({}),acknowledge='+acknowledge+';' : ''}
   const renderRow=(row,i)=>{
     const url=broken&&row.name==="HMBSeedanceGenerationWidget"?"/broken.js":"/observe/"+row.name;
-    const value=combined ? structuredClone(row.value) :
+    const value=${acknowledge ? 'i in response ? response[i] :' : ''}combined ? structuredClone(row.value) :
       row.name==="HMBPromptLibraryScopedBindingWidget"&&promptFixture ? promptFixture : revision?nextValues[i]:row.value;
     return jsxRuntime.jsx("section",{className:combined?undefined:"react-flow__node","data-id":row.node,"data-widget":row.name,
       "data-field":row.parameter,children:
       jsxRuntime.jsx(${profile.component},{nodeName:row.node,parameterName:row.parameter,ui_options:row.options,value,
         label:undefined,probeRevision:revision,
-        onChange:v=>{window.changes.push(row.name);if(row.name==="HMBPromptLibraryScopedBindingWidget")window.promptOutput=v;},
+        onChange:v=>{window.changes.push(row.name);
+          ${acknowledge ? 'const next=acknowledge(row,v);if(next!==undefined)setResponse(old=>({...old,[i]:next}));' : ''}
+          if(row.name==="HMBPromptLibraryScopedBindingWidget")window.promptOutput=v;},
         widgetUrl:url,widgetName:row.name,FallbackComponent:()=>null},url)},i)
   };
   const children=combined ? nodeNames.slice(0,limit).map(node=>
@@ -143,6 +147,13 @@ try {
   await runWidgets("created",sdk.widgets,false);
   await runWidgets("reopened",sdk.reopened_widgets,false);
   if (includeGrid) await runWidgets("reopened",sdk.reopened_widgets,true);
+  if (latency) {
+    const runs = [];
+    for (let i=0;i<5;i++) {
+      runs.push(await runWidgets('latency',latency.withSampleImages(sdk.reopened_widgets),false));
+    }
+    latency.reportLatency(runs);
+  }
 } finally {
   await browser.close();
 }
@@ -150,12 +161,16 @@ try {
 async function runWidgets(phase,bindings,combined) {
   const page = await browser.newPage({viewport:{width:1500,height:1000},serviceWorkers:"block"});
   const errors = [], foreign = [];
+  const acknowledge = phase==='latency' && latency.acknowledge;
   page.on('pageerror', e => errors.push(e.message));
   await page.routeWebSocket('**/*', socket => socket.close());
   await page.route('**/*', route => {
     const u = new URL(route.request().url());
     if (u.origin !== 'http://127.0.0.1') { foreign.push(u.hostname); return route.abort(); }
     const name = u.pathname.slice(1);
+    if (phase==='latency' && name==='images/latency.png') {
+      return route.fulfill({contentType:'image/png',body:Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=','base64')});
+    }
     const js = body => route.fulfill({contentType:'application/javascript',body});
     if (!name) {
       const layout = combined
@@ -163,7 +178,7 @@ async function runWidgets(phase,bindings,combined) {
         : "section{width:900px;position:relative}";
       return route.fulfill({contentType:'text/html',body:'<style>'+layout+'.widget-container{width:100%}</style><div id="app"></div><script type="module" src="/test.js"></script>'});
     }
-    if (name === 'test.js') return js(runtime(bindings,combined));
+    if (name === 'test.js') return js(runtime(bindings,combined,acknowledge));
     if (name === 'broken.js') return js('export default function(){throw Error("fixture: sibling mount failed")}');
     const [kind, id] = name.split('/');
     if (kind === 'observe' && widgets.has(id)) return js(`import mount from "/widget/${id}";
@@ -179,9 +194,10 @@ async function runWidgets(phase,bindings,combined) {
     return route.fulfill({status:404});
   });
   await page.goto('http://127.0.0.1');
-  if (combined) await checkCombined(page, errors, bindings);
-  else await checkIndividual(page, errors, foreign, bindings, phase);
+  const result = combined ? await checkCombined(page,errors,bindings)
+    : await checkIndividual(page,errors,foreign,bindings,phase);
   await page.close();
+  return result;
 }
 
 async function checkSurfaces(page, bindings, phase) {
@@ -298,6 +314,14 @@ async function checkIndividual(page, errors, foreign, bindings, phase) {
   await page.evaluate(()=>window.refreshAll());
   await page.waitForFunction(count=>new Set(window.updated.filter(row=>row[1]===1).map(row=>JSON.stringify(row[0]))).size===count, bindings.length);
   await checkSurfaces(page, bindings, phase+' update');
+  if (phase==='latency') {
+    const result = await latency.auditWidgetLatency(page,bindings);
+    await page.evaluate(()=>window.unmountAll());
+    await page.waitForFunction(()=>window.cleaned.length===window.mounted.length);
+    assert.deepEqual(errors,[]);
+    assert.deepEqual(foreign,[]);
+    return result;
+  }
   const promptRow=bindings.find(row=>row.name==="HMBPromptLibraryScopedBindingWidget");
   const promptValue=JSON.parse(promptRow.value);
   const channel="10000000-0000-4000-8000-000000000001";

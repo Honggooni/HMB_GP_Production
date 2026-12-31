@@ -56,7 +56,8 @@ async def exercise(engine,_phase,out):
     from griptape_nodes.retained_mode.events.node_events import CreateNodeRequest
     from griptape_nodes.retained_mode.events.workflow_events import RunWorkflowWithCurrentStateRequest,SaveWorkflowFileFromSerializedFlowRequest
     schema=harness.register(engine,{"HMBSeedanceGeneration":t,"HMBImageAssetLibrary":images,
-        "HMBFinishLookLibrary":finishes,"HMBColorLUTLibrary":luts})
+        "HMBFinishLookLibrary":finishes,"HMBColorLUTLibrary":luts,
+        "HMBVideoPickerLibrary":importlib.import_module("HMBVideoPickerLibrary")})
     library=LibraryRegistry.get_library_for_node_type(node_type="HMBSeedanceGeneration",specific_library_name=schema.name)
     engine.event_manager.initialize_queue()
     registration=bootstrap._Registration(engine,engine.event_manager)
@@ -96,6 +97,36 @@ async def exercise(engine,_phase,out):
             registry = {"schema": "hmb-image-assets", "version": 1, "project_cache_uid": "hmbpc1:" + "7" * 32,
                         "assets": [{"path": "Hero.png", "asset_id": "Hero", "image_name": "Before save"}]}
             manifest.write_text(json.dumps(registry), encoding="utf-8")
+            key = "HMB_TRAY_PREPARE_UNTIL"
+            baseline = snapshot(engine)
+            sound = importlib.import_module("_hmb_sound")
+            for hint in ("", "bad", "inf", "nan", "99", "161", "160"):
+                probe_owner = object.__new__(bootstrap.HMBProductionLibrary)
+                probe_library = mock.Mock()
+
+                def resolve(name):
+                    if name == "HMBAgentLibrary":
+                        raise ImportError("unavailable")
+                    return mock.Mock()
+
+                probe_library.get_node_class.side_effect = resolve
+                with (mock.patch.dict(bootstrap.os.environ, {key: hint}),
+                      mock.patch.object(bootstrap, "monotonic", return_value=100),
+                      mock.patch.object(sound, "start_sound_catalog_warmup"),
+                      mock.patch("griptape.artifacts.TextArtifact.get_schema") as schema_loader):
+                    probe_owner.after_library_nodes_loaded(schema, probe_library)
+                    probe_owner.after_library_nodes_loaded(schema, probe_library)
+                    assert key not in bootstrap.os.environ
+                    assert schema_loader.call_count == int(hint == "160")
+                    calls = [call.args[0] for call in probe_library.get_node_class.call_args_list]
+                    assert calls.count("HMBImageAssetLibrary") == 1
+                    if hint == "160":
+                        assert len(calls) == len(set(calls)) == 8
+                        assert {"HMBPromptLibrary", "HMBVideoPickerLibrary", "HMBAgentLibrary", "HMBAnalysisAgent"} <= set(calls)
+                    else:
+                        assert calls == ["HMBImageAssetLibrary"]
+                    assert snapshot(engine) == baseline
+            harness.record("tray_prepares_registered_classes_once_without_creating_nodes_or_changing_workflow")
             lifecycle = object.__new__(bootstrap.HMBProductionLibrary)
             lifecycle.after_library_nodes_loaded(schema, library)
             for _ in range(500):
@@ -238,8 +269,23 @@ async def exercise(engine,_phase,out):
 
             # A busy refusal is temporary. Normal native save and cold graph
             # restore remain available after the exact request posts release.
+            # Exercise full-file serialization AND the SDK's own file loader.
+            # A manual setter replay could miss host-side parameter conversion.
+            picker_name="Large picker"
+            created=harness.send(engine,CreateNodeRequest(node_type="HMBVideoPickerLibrary",
+                specific_library_name=schema.name,node_name=picker_name,initial_setup=True,
+                create_error_proxy_on_failure=False))
+            picker=engine.node_manager.get_node_by_name(created.node_name)
+            field="HMB_PICKER_STATE"
+            original_value=picker.parameter_values[field]
+            expected=[{"name":f"그룹 {i}", "path":f"|root|마야 {i}",
+                       "tags":[True,None,-1,i/4,"{inputs}/a\\b.mov"]} for i in range(1500)]
+            original_value["outliner_nodes"]=expected
+            expected=json.loads(json.dumps(expected))
             new_saved=out/"after-busy-native-save.py"
             final_commands=harness.send(engine,SerializeFlowToCommandsRequest(flow_name=flow_name)).serialized_flow_commands
+            assert picker.parameter_values[field] is original_value
+            assert original_value["outliner_nodes"] == expected
             await harness.asend(engine,SaveWorkflowFileFromSerializedFlowRequest(serialized_flow_commands=final_commands,
                 file_name=new_saved.stem,file_path=str(new_saved),display_name="Save after refusal"))
             await settle()
@@ -254,6 +300,15 @@ async def exercise(engine,_phase,out):
                 guards.enter_context(engine.bind_workflow(engine.open_workflows.get(reopened.workflow_id)))
             await settle()
             assert snapshot(engine)["flows"]==1
+            restored=engine.node_manager.get_node_by_name(picker_name).parameter_values[field]
+            assert type(restored) is dict and restored["outliner_nodes"] == expected
+            if hasattr(bootstrap.node_events.SerializeNodeToCommandsRequest(), "parameter_value_overrides"):
+                import ast
+                literals = (n.value for n in ast.walk(ast.parse(new_saved.read_bytes()))
+                            if isinstance(n, ast.Constant) and type(n.value) is str)
+                assert any(item.startswith("{") and len(item)>65536 and '"outliner_nodes":' in item
+                           and json.loads(item)["outliner_nodes"] == expected for item in literals)
+            harness.record("large_picker_rehydrates_as_dict_with_all_authored_objects")
             harness.record("native_save_and_file_reopen_after_busy_releases_remain_normal")
             for node_type,name in (("HMBSeedanceGeneration","Generator after reopen"),
                                   ("HMBFinishLookLibrary","Finish after reopen"),

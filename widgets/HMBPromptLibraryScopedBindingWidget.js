@@ -4,6 +4,7 @@ const MAX_VIDEOS = 10;
 const MAX_SHOTS = 5;
 const HMB_EAGER_PROMPT_IMAGE_LIMIT = 24;
 const HMB_EAGER_PROMPT_TARGET_OPTIONS_LIMIT = 24;
+const HMB_PROMPT_NAVIGATION_FRAME_MS = 16;
 const MAX_COLOR_PICKS = 3;
 const MAX_IDENTIFIER_CHARS = 256;
 const MAX_DESCRIPTION_CHARS = 6000;
@@ -3493,6 +3494,9 @@ export function hmbSchedulePromptInteractionCommit(
     props,
     state,
     onFinalFailure,
+    // A pure Shot switch is already painted in the navigation frame. A
+    // second queued switch or an edit must keep the normal coalescing path.
+    navigationPaint: container.__hmbPromptShotSwitchInProgress && container.__hmbPromptNavigationOnlyState === state,
     phase: 0,
     fallbackTimer: null,
   };
@@ -3524,10 +3528,20 @@ export function hmbSchedulePromptInteractionCommit(
       || container.__hmbPromptLibraryInteractionCommit !== job
     ) return;
     job.phase = 1;
-    hmbPromptLifecycleFrame(container, publish);
+    if (job.navigationPaint && container.__hmbPromptNavigationOnlyState === job.state) publish();
+    else hmbPromptLifecycleFrame(container, publish);
   };
-  // Hidden/minimized windows can suspend RAF entirely. Never strand a draft.
-  job.fallbackTimer = setTimeout(publish, 120);
+  // A cold GPU can block the next frame for several hundred milliseconds.
+  // Save the already attached Shot after one frame interval even then. If an
+  // edit or a newer selection took ownership, retain the normal batching delay.
+  const publishNavigation = () => {
+    if (job.cancelled || container.__hmbPromptLibraryInteractionCommit !== job) return;
+    if (job.navigationPaint && container.__hmbPromptNavigationOnlyState === job.state) publish();
+    else job.fallbackTimer = setTimeout(publish, 120 - HMB_PROMPT_NAVIGATION_FRAME_MS);
+  };
+  job.fallbackTimer = job.navigationPaint
+    ? setTimeout(publishNavigation, HMB_PROMPT_NAVIGATION_FRAME_MS)
+    : setTimeout(publish, 120);
   hmbPromptLifecycleFrame(container, afterFirstPaint);
   return true;
 }
@@ -6303,14 +6317,14 @@ function hmbInstallFrameRangeInteractions(container, state, props, listeners) {
   });
 }
 
-function renderColorPickControls(item, state, renderColorOptions, deferColors) {
+function renderColorPickControls(item, state, renderColorOptions, deferColors, deferVideos) {
   const title = escapeHtml(uiText(state, "video_marker_source", "video marker source"));
-  return `<div class="video-color-pick-wrap"><div class="color-pick-stack">${item.color_picks.map((pick, pickIndex) => `<div class="color-binding-entry"><select class="source-select image-video-index binding-video-index" data-field="binding_video_slots" data-binding-index="${pickIndex}" title="${title}" aria-label="${title}">${videoNumberOptions(state, item.binding_video_slots[pickIndex])}</select><select class="source-select color-pick-select" data-field="color_picks" data-color-index="${pickIndex}"${deferColors ? " data-hmb-color-options-pending" : ""} aria-label="${escapeHtml(uiText(state, "video_color_pick", "Video / Color Pick"))}">${renderColorOptions(pick)}</select></div>`).join("")}</div></div>`;
+  return `<div class="video-color-pick-wrap"><div class="color-pick-stack">${item.color_picks.map((pick, pickIndex) => `<div class="color-binding-entry"><select class="source-select image-video-index binding-video-index" data-field="binding_video_slots" data-binding-index="${pickIndex}"${deferVideos ? " data-hmb-video-options-pending" : ""} title="${title}" aria-label="${title}">${videoNumberOptions(state, item.binding_video_slots[pickIndex], deferVideos)}</select><select class="source-select color-pick-select" data-field="color_picks" data-color-index="${pickIndex}"${deferColors ? " data-hmb-color-options-pending" : ""} aria-label="${escapeHtml(uiText(state, "video_color_pick", "Video / Color Pick"))}">${renderColorOptions(pick)}</select></div>`).join("")}</div></div>`;
 }
 
-function videoNumberOptions(state, current) {
+function videoNumberOptions(state, current, deferred) {
   const selection = hmbPromptVideoBindingSlotSelection(state, current);
-  return options(selection.choices, selection.value, "—", state);
+  return options(deferred ? [selection.value] : selection.choices, selection.value, "—", state);
 }
 
 function promptImageOrderOwner(state) {
@@ -6673,13 +6687,14 @@ function refreshImageTargetControls(container, state) {
         uiText(state, "blank_target", "— blank / no target —"),
         state,
       );
-      select.disabled = false;
-      select.setAttribute?.("data-hmb-base-disabled", "0");
+      if (select.disabled) select.disabled = false;
+      if (select.getAttribute("data-hmb-base-disabled") !== "0") select.setAttribute?.("data-hmb-base-disabled", "0");
       const customInstruction = row.querySelector?.('[data-field="look_custom_instruction"]');
       if (customInstruction) {
         const customVisible = hmbImageCustomTargetInstructionVisible(item);
         hmbSetVisible(customInstruction, customVisible);
-        customInstruction.value = clean(item.look_custom_instruction);
+        const instruction = clean(item.look_custom_instruction);
+        if (customInstruction.value !== instruction) customInstruction.value = instruction;
       }
     });
   } catch (_e) {}
@@ -6721,7 +6736,8 @@ function renderVideoCustomPanel(item, state) {
 function hmbSetVisible(element, visible) {
   if (!element) return;
   element.classList?.toggle("is-hidden", !visible);
-  element.setAttribute?.("aria-hidden", visible ? "false" : "true");
+  const hidden = visible ? "false" : "true";
+  if (element.getAttribute?.("aria-hidden") !== hidden) element.setAttribute?.("aria-hidden", hidden);
 }
 
 export function hmbImageRowHasExpandedLeftFields(item) {
@@ -6786,13 +6802,15 @@ function hmbRefreshVideoDependentControls(row, item, index, state) {
   hmbSyncSourceRowActivation(row);
 }
 
-function hmbRefreshImageColorControls(container, state) {
+function hmbRefreshImageColorControls(container, state, changedRow = null) {
   const images = Array.isArray(state && state.images) ? state.images : [];
-  const count = MAX_VIDEOS;
-  images.forEach((item, rowIndex) => {
-    normalizeImageBindingFields(item, count);
-    const row = container.querySelector?.(`.source-row.image[data-index="${rowIndex}"]`);
-    if (!row) return;
+  // Video activation can affect every row. A single image edit only changes
+  // that image's bindings. Target lists are reconciled separately across rows.
+  const rows = changedRow ? [changedRow] : container.querySelectorAll('.source-row.image[data-index]');
+  rows.forEach((row) => {
+    const item = images[Number(row.getAttribute("data-index"))];
+    if (!item) return;
+    normalizeImageBindingFields(item, MAX_VIDEOS);
     const sourceType = row.querySelector?.('select[data-field="source_type"]');
     if (sourceType) sourceType.value = clean(item.source_type);
     row.querySelectorAll?.('select[data-field="binding_video_slots"]').forEach((select) => {
@@ -6801,7 +6819,7 @@ function hmbRefreshImageColorControls(container, state) {
       const selection = hmbPromptVideoBindingSlotSelection(state, videoSlot);
       hmbSyncSelectOptions(
         select,
-        selection.choices,
+        select.hasAttribute?.("data-hmb-video-options-pending") ? [selection.value] : selection.choices,
         selection.value,
         "—",
         state,
@@ -6812,14 +6830,17 @@ function hmbRefreshImageColorControls(container, state) {
     row.querySelectorAll?.('select[data-field="color_picks"]').forEach((select) => {
       const pickIndex = Number(select.getAttribute("data-color-index") || 0);
       const pick = clean(item.color_picks[pickIndex]);
-      hmbSyncSelectOptions(
-        select,
-        colorPickChoices(pick),
-        pick,
-        "—",
-        state,
-      );
-      select.removeAttribute?.("data-hmb-color-options-pending");
+      // Keep cold palettes dormant until activation, unless their value changed.
+      if (!select.hasAttribute?.("data-hmb-color-options-pending") || select.value !== pick) {
+        hmbSyncSelectOptions(
+          select,
+          colorPickChoices(pick),
+          pick,
+          "—",
+          state,
+        );
+        select.removeAttribute?.("data-hmb-color-options-pending");
+      }
       select.disabled = false;
       select.setAttribute?.("data-hmb-base-disabled", "0");
     });
@@ -6861,17 +6882,13 @@ function hmbSyncSourceSelectDom(container, state, row, kind, index, field) {
   if (kind === "image") {
     const sourceType = row.querySelector?.('select[data-field="image_main_type"]');
     if (sourceType) sourceType.value = clean(item.image_main_type);
-    hmbRefreshImageSurfaceControl(row, item);
     if (field === "image_main_type" || field === "image_sub_type" || field === "owner") {
       refreshImageTargetControls(container, state);
     }
     if (field === "image_main_type" || field === "image_sub_type" || field === "color_picks" || field === "binding_video_slots") {
-      hmbRefreshImageColorControls(container, state);
-    }
-    if (field === "image_main_type" || field === "image_sub_type") {
-      hmbRefreshImageSubtypeControls(row, item, state);
-      hmbRefreshImageCustomPanel(row, item);
-      hmbSyncSourceRowActivation(row);
+      hmbRefreshImageColorControls(container, state, row);
+    } else {
+      hmbRefreshImageSurfaceControl(row, item);
     }
   } else {
     hmbRefreshVideoDependentControls(row, item, index, state);
@@ -6904,7 +6921,7 @@ function hmbRefreshImageSurfaceControl(row, item) {
   checkbox.setAttribute?.("data-hmb-base-disabled", checkbox.disabled ? "1" : "0");
 }
 
-function renderImageRow(item, index, images, state, renderTargetOptions, deferredTargets, renderColorOptions, deferColors = false) {
+function renderImageRow(item, index, images, state, renderTargetOptions, deferredTargets, renderColorOptions, deferColors = false, deferVideos = false) {
   // All child controls consume this one normalized binding, including legacy rows.
   normalizeImageBindingFields(item, videoSlotCount(state));
   const sourceTypeChoices = uniqueList([...IMAGE_MAIN_TYPES, clean(item.image_main_type)].filter(Boolean));
@@ -6933,7 +6950,7 @@ function renderImageRow(item, index, images, state, renderTargetOptions, deferre
     <div class="source-role image-main-type-cell"><select class="source-select" data-field="image_main_type" ${verifiedAsset ? "disabled" : ""}>${options(sourceTypeChoices, item.image_main_type, "", state)}</select></div>
     <div class="source-role binding-scope-cell">${renderSubtypeControls(item, state)}</div>
     <div class="source-role image-target-cell">${renderImageTargetControls(item, renderTargetOptions, state, deferredTargets)}</div>
-    <div class="source-role color-pick-cell image-video-surface-columns"><div class="image-video-color-controls">${renderColorPickControls(item, state, renderColorOptions, deferColors)}</div>${renderImageSurfaceControl(item, state)}</div>
+    <div class="source-role color-pick-cell image-video-surface-columns"><div class="image-video-color-controls">${renderColorPickControls(item, state, renderColorOptions, deferColors, deferVideos)}</div>${renderImageSurfaceControl(item, state)}</div>
     <div class="source-status image-actions-cell">${renderImageActions(item, state, index, images.length)}</div>
     ${renderFrameRangeRow(item, index, state)}
     ${renderImageCustomPanel(item, state)}
@@ -7967,7 +7984,7 @@ export function hmbRenderPromptSoundSources(state) {
   return markup || `${empty}${promptControl()}`;
 }
 
-function render(state, includeStyle = true, deferredColorMarkup = null) {
+function render(state, includeStyle = true, deferredColorMarkup = null, deferVideos = false) {
   const paletteShotNumber = hmbPromptPaletteShotNumber(state);
   const images = state.images || [];
   const deferredTargets = images.length >= HMB_EAGER_PROMPT_TARGET_OPTIONS_LIMIT;
@@ -7984,7 +8001,7 @@ function render(state, includeStyle = true, deferredColorMarkup = null) {
   const hVideoText = groupHeightStyle(state, "videoText");
   const editorMarkup = `<div class="layout nodrag"${state.manual_rebind?.required ? ' inert aria-disabled="true"' : ""}>
       <main class="center">
-        <section class="group-card image-card" data-group-id="imageSources" ${hImageSources}><h3>${escapeHtml(uiText(state, "image_source_binding", "IMAGE SOURCE BINDING"))} <b>${state.status.active_images} / ${state.status.max_images}</b></h3><div class="group-body source-scrollbox" data-scroll-id="imageSources" data-hmb-scroll-viewport ${state.shot?.shot_uuid ? `data-hmb-wheel-key="${escapeHtml(JSON.stringify(["prompt-images", state.shot.channel_uuid, state.shot.shot_uuid]))}"` : ""}><div class="source-header image-header"><span>#</span><span>${escapeHtml(uiText(state, "name", "NAME"))}</span><span>${escapeHtml(uiText(state, "main_type", "MAIN TYPE"))}</span><span>${escapeHtml(uiText(state, "sub_type", "SUB TYPE"))}</span><span>${escapeHtml(uiText(state, "target", "TARGET"))}</span><span class="image-video-surface-columns"><span>${escapeHtml(uiText(state, "video_color_pick", "VIDEO / COLOR PICK"))}</span><span class="image-surface-heading">${escapeHtml(uiText(state, "surface_2d", "2DSurface"))}</span></span><span></span></div>${images.map((item, idx) => renderImageRow(item, idx, images, state, renderTargetOptions, deferredTargets, renderColorOptions, Boolean(deferredColorMarkup))).join("")}${renderImageAddRow(images, state)}${renderImageLinkNotices(state)}</div><div class="group-resize-bar nodrag" data-resize-group="imageSources" title="${escapeHtml(uiText(state, "resize_group", "Drag down/up to resize this center group"))}"></div></section>
+        <section class="group-card image-card" data-group-id="imageSources" ${hImageSources}><h3>${escapeHtml(uiText(state, "image_source_binding", "IMAGE SOURCE BINDING"))} <b>${state.status.active_images} / ${state.status.max_images}</b></h3><div class="group-body source-scrollbox" data-scroll-id="imageSources" data-hmb-scroll-viewport ${state.shot?.shot_uuid ? `data-hmb-wheel-key="${escapeHtml(JSON.stringify(["prompt-images", state.shot.channel_uuid, state.shot.shot_uuid]))}"` : ""}><div class="source-header image-header"><span>#</span><span>${escapeHtml(uiText(state, "name", "NAME"))}</span><span>${escapeHtml(uiText(state, "main_type", "MAIN TYPE"))}</span><span>${escapeHtml(uiText(state, "sub_type", "SUB TYPE"))}</span><span>${escapeHtml(uiText(state, "target", "TARGET"))}</span><span class="image-video-surface-columns"><span>${escapeHtml(uiText(state, "video_color_pick", "VIDEO / COLOR PICK"))}</span><span class="image-surface-heading">${escapeHtml(uiText(state, "surface_2d", "2DSurface"))}</span></span><span></span></div>${images.map((item, idx) => renderImageRow(item, idx, images, state, renderTargetOptions, deferredTargets, renderColorOptions, Boolean(deferredColorMarkup), deferVideos)).join("")}${renderImageAddRow(images, state)}${renderImageLinkNotices(state)}</div><div class="group-resize-bar nodrag" data-resize-group="imageSources" title="${escapeHtml(uiText(state, "resize_group", "Drag down/up to resize this center group"))}"></div></section>
         <section class="group-card video-card" data-group-id="videoSources" ${hVideoSources}><h3>${escapeHtml(uiText(state, "video_source_binding", "VIDEO SOURCE BINDING"))} <b>${state.status.active_videos} / ${state.status.max_videos}</b></h3><div class="group-body source-scrollbox" data-scroll-id="videoSources"><div class="source-header video-header"><span>#</span><span>${escapeHtml(uiText(state, "name", "NAME"))}</span><span>${escapeHtml(uiText(state, "main_type", "MAIN TYPE"))}</span><span>${escapeHtml(uiText(state, "sub_type", "SUB TYPE"))}</span><span>${escapeHtml(uiText(state, "keep_out", "KEEP OUT"))}</span><span></span></div>${videos.map((item, idx) => renderVideoRow(item, idx, images, state)).join("")}${renderVideoAddRow(videos, state)}</div><div class="group-resize-bar nodrag" data-resize-group="videoSources" title="${escapeHtml(uiText(state, "resize_group", "Drag down/up to resize this center group"))}"></div></section>
         <section class="group-card sound-card" data-group-id="soundSources" ${hSoundSources}><h3>${escapeHtml(uiLanguage(state) === "ko" ? "사운드 / 발화 / 립싱크 바인딩" : "SOUND / SPEECH / LIP-SYNC BINDING")} <b>${state.sound_sources?.length || 0} / 64</b></h3><div class="group-body source-scrollbox" data-scroll-id="soundSources">${hmbRenderPromptSoundSources(state)}</div><div class="group-resize-bar nodrag" data-resize-group="soundSources" title="Resize sound binding"></div></section>
         <section class="group-card imgtext" data-group-id="imageText" ${hImageText}><h3>${escapeHtml(uiText(state, "image_text_context", "SHOT TEXT DIRECTION / EXACT LITERALS"))} <b>${escapeHtml(uiText(state, "scene_level_notes", "scene-level notes"))}</b></h3><div class="group-body"><div class="text-grid">${groupBFields}</div></div><div class="group-resize-bar nodrag" data-resize-group="imageText" title="${escapeHtml(uiText(state, "resize_group", "Drag down/up to resize this center group"))}"></div></section>
@@ -8115,13 +8132,14 @@ function render(state, includeStyle = true, deferredColorMarkup = null) {
       .source-row.image>.image-actions-cell{grid-column:7;grid-row:1}
       .source-row.image>.frame-binding-row{grid-column:1/5;grid-row:1;align-self:start;margin-top:38px}
       .source-row.image.image-expanded-left-fields>.frame-binding-row{margin-top:72px}
-      /* Wide single-pick rows have a 38px offset and a 28px Range track.
-         Keep that exact scroll extent while offscreen controls skip layout. */
-      .prompt-shot-content .source-row.image[data-index]:nth-child(n+8):not(.image-expanded-left-fields):not(.image-source-missing):not(:has(.look-custom-instruction:not(.is-hidden))):not(:has([data-color-index="1"])){
-        content-visibility:auto;contain-intrinsic-block-size:66px
+      /* Range takes 66px. Three 30px bindings with two 4px gaps take
+         98px. Preserve the actual track when layout is skipped. */
+      .prompt-shot-content .source-row.image[data-index]:nth-child(n+8):not(.image-expanded-left-fields):not(.image-source-missing):not(:has(.look-custom-instruction:not(.is-hidden))):not(:has(.custom-fields-panel:not(.is-hidden))){
+        content-visibility:auto;contain-intrinsic-block-size:var(--hmb-image-track,66px)
       }
+      .prompt-shot-content .source-row.image:has([data-color-index="2"]){--hmb-image-track:98px}
       .prompt-shot-content .source-row.image[data-hmb-offscreen]:not(:focus-within){
-        content-visibility:hidden!important;contain-intrinsic-block-size:66px
+        content-visibility:hidden!important;contain-intrinsic-block-size:var(--hmb-image-track,66px)
       }
     }
     @container (max-width:1250px) and (min-width:931px){
@@ -8483,8 +8501,8 @@ function hmbReadPromptHostGeometry(container) {
   const shell = hmbFindSafeReactFlowNode(container);
   if (shell) {
     try {
-      const scale = hmbElementVisualScaleY(shell) || 1;
       const shellRect = shell.getBoundingClientRect();
+      const scale = hmbElementVisualScaleY(shell, shellRect) || 1;
       const shellHeight = Number(shell.clientHeight) || shellRect.height / Math.max(.05,scale);
       const style = window.getComputedStyle(shell);
       const bottom = 8+(parseFloat(style.paddingBottom)||0)+(parseFloat(style.borderBottomWidth)||0);
@@ -8526,6 +8544,7 @@ function hmbInstallFluidLayoutSync(container, getState) {
   hostRow?.style.setProperty("transition-property", feedback);
   const sync = () => {
     if (stopped || applying || hmbIsGroupResizeDragging(container)) return;
+    delete container.__hmbPromptInitialLayoutPending;
     applying = true;
     try {
       container.__hmbPromptRevealImageRows?.();
@@ -8580,8 +8599,14 @@ function hmbInstallFluidLayoutSync(container, getState) {
   // The initial ResizeObserver notification already covers the first paint.
   // Schedule a fallback only when the host has no observer.
   if (!observer) apply();
+  else if (hostRow && hmbFindSafeReactFlowNode(container)) {
+    // The native allocator knows the shell height. Read it after the browser's
+    // initial layout instead of flushing sibling widgets during each mount.
+    container.__hmbPromptInitialLayoutPending = true;
+  }
   return () => {
     stopped = true;
+    delete container.__hmbPromptInitialLayoutPending;
     if (container.__hmbPromptScheduleFluidLayout === apply) delete container.__hmbPromptScheduleFluidLayout;
     try { observer && observer.disconnect(); } catch (_e) {}
     if (hostRow?.style.getPropertyValue("transition-property") === feedback) {
@@ -8611,10 +8636,10 @@ function hmbCurrentGroupHeight(card) {
   return 0;
 }
 
-function hmbElementVisualScaleY(el) {
+function hmbElementVisualScaleY(el, measuredRect = null) {
   if (!el) return 1;
   try {
-    const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+    const rect = measuredRect || (el.getBoundingClientRect ? el.getBoundingClientRect() : null);
     const cssHeight = Number(el.offsetHeight || 0);
     const visualHeight = rect && Number(rect.height || 0);
     if (Number.isFinite(cssHeight) && cssHeight > 0 && Number.isFinite(visualHeight) && visualHeight > 0) {
@@ -8952,8 +8977,10 @@ function hmbFitGroupHeightsToCenter(container, state, measuredHosts = null) {
     const card = container.querySelector(`.group-card[data-group-id="${key}"]`);
     changed = hmbApplyExactGroupFlex(card, value) || changed;
   });
-  changed = hmbApplyDashboardHostSizing(container, state, measuredHosts) || changed;
-  hmbEnsureOuterNodeFitsGroups(container, state, false, true);
+  if (!container.__hmbPromptInitialLayoutPending) {
+    changed = hmbApplyDashboardHostSizing(container, state, measuredHosts) || changed;
+    hmbEnsureOuterNodeFitsGroups(container, state, false, true);
+  }
   return changed;
 }
 
@@ -10396,7 +10423,8 @@ function hmbNativeUiImplementation(container, props) {
   let sourceOptionWarmup = null;
   const pendingTargetSelector = "select[data-hmb-target-options-pending]";
   const pendingColorSelector = "select[data-hmb-color-options-pending]";
-  const pendingOptionSelector = `${pendingTargetSelector}, ${pendingColorSelector}`;
+  const pendingVideoSelector = "select[data-hmb-video-options-pending]";
+  const pendingOptionSelector = [pendingTargetSelector, pendingColorSelector, pendingVideoSelector].join(", ");
   // Retain the exact rendered palette/translation with the cold editor. A
   // different Prompt can load another taxonomy before this menu receives focus.
   const colorMarkupByEditor = new WeakMap();
@@ -10406,6 +10434,13 @@ function hmbNativeUiImplementation(container, props) {
       if (markup !== undefined) select.innerHTML = markup;
       else hmbSyncSelectOptions(select, colorPickChoices(select.value), select.value, "—", state);
       select.removeAttribute("data-hmb-color-options-pending");
+    } else if (select.hasAttribute("data-hmb-video-options-pending")) {
+      // The displayed value may be blank when its saved video slot is inactive.
+      // Build the active choices from this shot and its exact binding address.
+      const image = state.images[Number(select.closest(".source-row.image").dataset.index)];
+      const slot = image.binding_video_slots[Number(select.dataset.bindingIndex)];
+      select.innerHTML = videoNumberOptions(state, slot, false);
+      select.removeAttribute("data-hmb-video-options-pending");
     } else hmbFillPromptTargetOptions(select, state, context);
   };
   const warmCurrentSourceOptions = () => {
@@ -10419,7 +10454,7 @@ function hmbNativeUiImplementation(container, props) {
       if (deadline.timeRemaining() >= 3) {
         // Query a dense Shot once per editor generation. Skip controls that
         // have since been activated, replaced, or detached by a shot switch.
-        pending ??= [...editor.querySelectorAll(pendingTargetSelector), ...editor.querySelectorAll(pendingColorSelector)];
+        pending ??= [...editor.querySelectorAll(pendingTargetSelector), ...editor.querySelectorAll(pendingColorSelector), ...editor.querySelectorAll(pendingVideoSelector)];
         let context = null;
         for (let remaining = 2; remaining > 0 && deadline.timeRemaining() >= 2; remaining--) {
           if (index >= pending.length) return;
@@ -10488,25 +10523,30 @@ function hmbNativeUiImplementation(container, props) {
     }
   };
   // Chromium expands content-visibility:auto well beyond the inner scrollbox.
-  // During pointer navigation, stage only uniform rows outside that scrollbox.
+  // During pointer navigation, stage only known-height rows outside that scrollbox.
   // Keyboard/assistive activation and restored editors with focus stay complete.
   const stageImageRows = (editor) => {
     if (state.images.length < HMB_EAGER_PROMPT_IMAGE_LIMIT || container.__hmbPromptLibraryTextFocus
       || container.__hmbPromptLibraryCompositionActive) return;
     const box = editor.querySelector(".image-card .source-scrollbox");
     if (!box || box.querySelector('.image-expanded-left-fields,.image-source-missing,.look-custom-instruction:not(.is-hidden),'
-      + '[data-color-index="1"],[data-hmb-image-selection-hidden],[data-hmb-image-selection-pending],.custom-fields-panel:not(.is-hidden)')) return;
+      + '[data-hmb-image-selection-hidden],[data-hmb-image-selection-pending],.custom-fields-panel:not(.is-hidden)')) return;
     const rows = box.querySelectorAll(".source-row.image[data-index]");
     const top = hmbReadStoredSourceScroll(container, "imageSources");
     const height = Math.max(HMB_GROUP_MIN_HEIGHTS.imageSources, parseFloat(box.parentElement.style.flexBasis) || 0,
       Number(state.ui?.group_heights?.imageSources) || HMB_GROUP_START_HEIGHTS.imageSources);
-    // Compact rows have a 66px track, 12px of padding and a 1px border.
-    // A saved narrow layout can scroll much further than the current wide one.
-    const first = Math.min(Math.floor(top / 79), rows.length - Math.ceil(height / 79)) - 3;
-    const end = Math.ceil((top + height) / 79) + 2;
+    // One or two bindings fit the 66px Range track. Three need 98px.
+    // Include 12px padding and 1px border, without reading the new DOM's layout.
+    const offsets = [0];
+    for (const row of rows) {
+      offsets.push(offsets.at(-1) + (row.querySelector('[data-color-index="2"]') ? 111 : 79));
+    }
+    // Clamp a position restored from the taller narrow layout, with a buffer
+    // for the sticky header and for wheel events arriving on the same frame.
+    const start = Math.min(top, Math.max(0, offsets.at(-1) - height));
     const pending = [];
     rows.forEach((row, index) => {
-      if (index >= first && index < end) return;
+      if (offsets[index + 1] > start - 237 && offsets[index] < start + height + 158) return;
       row.setAttribute("data-hmb-offscreen", "");
       pending.push(row);
     });
@@ -10624,6 +10664,12 @@ function hmbNativeUiImplementation(container, props) {
       hmbCommitLocalPromptStructure(container, props, state, remount, () => {
         if (showPreparedView(pointer && navigationOnly)) return;
         remount(null, true, false, { coldShotVisit: true });
+        // A first pointer visit benefits from the same offscreen layout
+        // budget as a retained Shot. Keep focused and keyboard pages intact.
+        if (pointer && navigationOnly) {
+          const editor = container.querySelector(".prompt-shot-content");
+          if (editor) stageImageRows(editor);
+        }
       });
     } finally {
       container.__hmbPromptShotSwitchInProgress = false;
@@ -10655,6 +10701,8 @@ function hmbNativeUiImplementation(container, props) {
       return;
     }
     if (uuid === state.shot?.shot_uuid) return;
+    const previous = container.__hmbPromptLibraryInteractionCommit;
+    if (previous) previous.navigationPaint = false;
     const job = {
       uuid,
       focus,
@@ -10668,9 +10716,9 @@ function hmbNativeUiImplementation(container, props) {
     const run = () => {
       if (pendingShotNavigation === job) flushShotNavigation();
     };
-    // Keep one callback per frame. The existing Prompt publication fallback
-    // also uses this deadline when a suspended window stops receiving frames.
-    job.timer = setTimeout(run, 120);
+    // Coalesce a burst until the next frame, with a bounded wait when the
+    // compositor is busy. Retain the longer grace period for pending text.
+    job.timer = setTimeout(run, hasPendingShotText() ? 120 : HMB_PROMPT_NAVIGATION_FRAME_MS);
     scheduleLifecycleFrame(run);
   };
   const remount = (nextState = null, stateIsNormalized = false, replaceEditor = false, {coldShotVisit = false, capturedUiFor = null} = {}) => {
@@ -10685,7 +10733,7 @@ function hmbNativeUiImplementation(container, props) {
     // The bounded host depends on its outer SDK shell, not on the source rows
     // being patched. Measure it before mutating those rows and consume this
     // snapshot only in this synchronous paint; resize callbacks read afresh.
-    const measuredHosts = hmbPromptUsesFluidLayout(container, state)
+    const measuredHosts = hmbPromptUsesFluidLayout(container, state) && !container.__hmbPromptInitialLayoutPending
       ? hmbMeasurePromptHostHeights(container) : null;
     hmbClearActivePromptResize(container);
     try { container.__hmbPromptRangeDragCleanup?.(); } catch (_e) {}
@@ -10720,19 +10768,23 @@ function hmbNativeUiImplementation(container, props) {
       container.querySelector?.(".hmb-dashboard-clip .hmb-dashboard")
       || container.querySelector?.(".hmb-dashboard"),
     );
-    // Dense first mounts can use the same selected-value placeholders as a
-    // cold Shot visit. Fill the exact menu on interaction or during idle time.
-    const colorMarkup = (!dashboardMounted || coldShotVisit) && state.images.length >= HMB_EAGER_PROMPT_TARGET_OPTIONS_LIMIT
-      ? new Map() : null;
-    if (!dashboardMounted || !hmbPatchPromptDashboard(container, render(state, false, colorMarkup), replaceEditor)) {
+    // Keep dense source updates on the same selected-value rendering path
+    // as a first Shot visit. Reordering rows should not parse every unused
+    // menu again. Focus, pointer and keyboard activation fill the exact list.
+    const colorMarkup = state.images.length >= HMB_EAGER_PROMPT_TARGET_OPTIONS_LIMIT ? new Map() : null;
+    // First visits with 50 images and three bindings otherwise create up to
+    // 1,500 video options. Populate each menu on focus, just like Color Pick.
+    // A full workflow open or replacement still restores all video options.
+    const deferVideos = coldShotVisit && Boolean(colorMarkup) && activeVideoSlotChoices(state).length > 1;
+    if (!dashboardMounted || !hmbPatchPromptDashboard(container, render(state, false, colorMarkup, deferVideos), replaceEditor)) {
       hmbReplacePromptDashboardMarkup(container, hmbPromptFullDashboardMarkup(state, colorMarkup));
     }
     if (colorMarkup) {
       const editor = container.querySelector(".layout");
       if (editor) colorMarkupByEditor.set(editor, colorMarkup);
-      // Restored bindings must have their real option list even when idle
-      // callbacks are unavailable. Empty cells and cold tab visits stay lazy.
-      if (editor && !coldShotVisit) {
+      // A newly opened or replaced workflow must still restore bound menus
+      // synchronously, even when idle callbacks are unavailable.
+      if (editor && !coldShotVisit && (!dashboardMounted || replaceEditor)) {
         for (const select of editor.querySelectorAll(pendingColorSelector)) {
           if (select.value) fillPendingOptions(select);
         }
@@ -10851,7 +10903,11 @@ function hmbNativeUiImplementation(container, props) {
       if (ownRenderRevision !== renderRevision) return;
       hmbApplyStoredGroupHeightsToDom(container, state);
       hmbEnsureOuterNodeFitsGroups(container, state, false, hmbPromptUsesFluidLayout(container, state));
-      if (dashboardMounted) hmbRestoreSourceScroll(container);
+      // A fresh editor already restored explicit offsets before its first
+      // paint. Skip the repeat layout read for untouched zero-scroll pages.
+      if (dashboardMounted && (!coldShotVisit || hmbInteractedScrollHosts.has(container))) {
+        hmbRestoreSourceScroll(container);
+      }
       hmbRestorePromptControlFocus(container);
       hmbRestoreTextEditingState(container);
     });
@@ -10864,6 +10920,7 @@ function hmbNativeUiImplementation(container, props) {
       const liveHandler = () => {
         const target = kind === "image" ? state.images : state.videos;
         if (target[index]) {
+          const wasActive = kind === "video" && field === "label" && isActiveVideo(target[index]);
           target[index][field] = input.value;
           if (field === "label") {
             if (kind === "video") target[index].picker_auto_label = "";
@@ -10872,7 +10929,9 @@ function hmbNativeUiImplementation(container, props) {
               ? hasImageMeaning(target[index])
               : hasVideoMeaning(target[index]);
             hmbSyncSourceRowActivation(row);
-            if (kind === "video") hmbRefreshImageColorControls(container, state);
+            // The pickers display slot numbers, not the video label. Refresh
+            // every image row immediately only when a slot appears/disappears.
+            if (kind === "video" && wasActive !== isActiveVideo(target[index])) hmbRefreshImageColorControls(container, state);
             if (kind === "image") refreshImageTargetControls(container, state);
           }
           hmbRememberPromptDirtyTextControl(container, input, state);
@@ -12773,7 +12832,9 @@ function hmbMountPromptNativeMeasurement(container, props, geometryHost) {
     },
   };
   HMB_PROMPT_NATIVE_MEASUREMENTS.set(container, controller);
-  resize();
+  // A hidden copy does not need a synchronous layout in every native node's
+  // mount. Coalesce its initial measurement with updates before painting.
+  schedule();
   return controller;
 }
 

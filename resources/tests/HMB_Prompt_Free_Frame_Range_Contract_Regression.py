@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import sys
 from typing import Any
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -679,6 +680,45 @@ expected_default_intent = intent(
 )
 assert canonical_once["images"][0]["frame_range_intent"] == expected_default_intent
 assert canonical_twice["images"][0]["frame_range_intent"] == expected_default_intent
+
+# A canonical immutable snapshot should need only one fresh projection. The
+# migrated output must retain independent authoring lists and addressed ranges.
+canonical_input = copy.deepcopy(canonical_once["images"][0])
+canonical_input["manual"] = True
+canonical_input["present"] = prompt._has_image_meaning(canonical_input)
+expected = prompt._normalize_image_item(prompt._normalize_image_item(canonical_input, 1), 1)
+expected.update(manual=True, present=prompt._has_image_meaning(expected))
+with mock.patch.object(prompt, "_normalize_image_item", wraps=prompt._normalize_image_item) as normalize:
+    restored = prompt._normalize_items({"images": [canonical_input]}, "images", prompt.MAX_IMAGES)[0]
+    assert normalize.call_count == 1, normalize.call_count
+assert restored == expected
+restored["color_picks"].append("Changed")
+restored["frame_range_bindings"].clear()
+assert canonical_input == expected
+
+# Normalized addresses and slot lists are reused only within one row.
+# Changing the projection must not modify the draft or any other binding.
+addressed = {
+    "color_picks": ["Lime", "CustomPink"],
+    "binding_video_slots": [1, 2],
+    "frame_range_color_index": 1,
+    "frame_range_intent": intent(ranges=[{"start": 4, "end": 12}], selected_index=0),
+    "frame_range_bindings": {"@video1::Lime": {"ranges": [{"start": 7, "end": 11}]}},
+    "frame_range_binding": {"video_slot": "@video3", "color_pick": "Ice", "start_frame": 8},
+}
+untouched = copy.deepcopy(addressed)
+with (mock.patch.object(prompt, "_normalize_frame_range_bindings", wraps=prompt._normalize_frame_range_bindings) as bindings,
+      mock.patch.object(prompt, "_normalize_frame_range_intent", wraps=prompt._normalize_frame_range_intent) as draft):
+    projected = prompt._normalize_image_item(addressed, 1)
+    assert bindings.call_count == draft.call_count == 1, (bindings.call_count, draft.call_count)
+assert projected["frame_range_binding"] == prompt._current_frame_range_binding(projected)
+by_address = projected["frame_range_bindings"]
+assert by_address[prompt._frame_binding_key(1, "Lime")]["ranges"] == [{"start": 7, "end": 11}]
+assert by_address[prompt._frame_binding_key(3, "Ice")]["start_frame"] == 8
+projected["frame_range_binding"]["ranges"][0]["end"] = 10
+assert by_address[prompt._frame_binding_key(2, "CustomPink")]["ranges"][0]["end"] == 12
+assert projected["frame_range_intent"]["ranges"][0]["end"] == 12
+assert addressed == untouched
 
 
 print(

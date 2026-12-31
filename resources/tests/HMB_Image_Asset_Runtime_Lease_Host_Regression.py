@@ -123,6 +123,31 @@ async def exercise(engine):
 
     state['image_bash_active']=True;state=product._normalize_state(state)
 
+    # The normalizer can omit a second asset scan only after collecting
+    # the complete parent set. Direct tree callers still supply raw folders.
+    for parent, limit, passes in (("group/part", product.MAX_FOLDERS, 1),
+                                  ("group /part", product.MAX_FOLDERS, 2),
+                                  ("group/part", 3, 2)):
+        source = deepcopy(state)
+        source["folders"] = ["Empty/Leaf", "A1", "a01", "Empty/Leaf", "../unsafe"]
+        for index, row in enumerate(source["assets"]):
+            row["relative_path"] = f"{parent}/{index}.png"
+        original = deepcopy(source)
+        with mock.patch.object(product, "MAX_FOLDERS", limit):
+            with mock.patch.object(product, "_normalize_folder_paths", wraps=product._normalize_folder_paths) as collect:
+                normalized = product._normalize_state(source)
+            assert sum(bool(call.args[1]) for call in collect.call_args_list) == passes
+            assert source == original
+            direct = product._build_asset_tree(normalized["project_root"], normalized["project_id"],
+                                               normalized["folders"], normalized["assets"])
+            assert normalized["tree"] == direct
+            if passes == 1:
+                assert {"Empty", "Empty/Leaf", "group", parent} <= set(normalized["folders"])
+                raw_tree = product._build_asset_tree("", "", [], source["assets"])
+                assert raw_tree["children"][0]["folder_path"] == "group"
+                assert raw_tree["children"][0]["children"][0]["asset_count"] == 2
+    cases.append("normalized_folder_reuse_preserves_direct_tree_ancestors_order_and_limits")
+
     old3=deepcopy(state);old3['ui_edit_revision']=5;old3['image_bash_workspace']['revision']=3
 
     old3['image_bash_workspace']['instances'].append({'instance_id':str(uuid4()),'source_uid':'import:b'})
@@ -212,9 +237,78 @@ async def exercise(engine):
 
             cases.append('offline_empty_authority_immediate')
 
-            setstate(node,state,initial=True)
+            with mock.patch.object(product, "_normalize_state", wraps=product._normalize_state) as normalize:
+                setstate(node,state,initial=True)
+                restored = [call for call in normalize.call_args_list if isinstance(call.args[0], dict)
+                            and call.args[0].get("image_bash_workspace") == state["image_bash_workspace"]]
+                assert len(restored) == 1, len(restored)
+            assert node._hmb_normalized_widget_json == node._hmb_last_accepted_widget_state
+            cases.append('native_immutable_initial_echo_normalizes_once')
 
-            setstate(node,state,initial=True,output=True)
+            # The retained SDK sets a large saved input after the load hook.
+            # Dimensions need the same authored input, before normalizing it.
+            from _hmb_legacy_shared_media import stage_saved_image_dimensions
+            sample = create("SavedDimensions")
+            authored = deepcopy(state)
+            authored["assets"][0].update(width=721, height=359)
+            large = product._json_text(authored) + " " * 65536
+            with mock.patch.object(product.json, "loads", wraps=product.json.loads) as decode:
+                stage_saved_image_dimensions(sample, large)
+                setstate(sample, large, initial=True)
+                assert sum(call.args[0] is large for call in decode.call_args_list) == 1
+            assert sample._hmb_pending_image_dimensions_wire is None
+            assert (721, 359) in sample._hmb_legacy_saved_image_dimensions.values()
+            send(DeleteNodeRequest(node_name=sample.name))
+            cases.append("large_initial_wire_keeps_authored_dimensions_with_a_single_decode")
+            raw = node.get_parameter_value(product.WIDGET_STATE_PARAMETER)
+            with mock.patch.object(product.json, "loads", side_effect=AssertionError("decoded the catalog")):
+                fields = node._hmb_normalized_project_fields(raw)
+                assert fields["project_root"] == state["project_root"]
+                fields["project_root"] = "changed"
+                assert node._hmb_normalized_project_fields(raw)["project_root"] == state["project_root"]
+                assert node._hmb_normalized_project_fields(raw + " ") is None
+            cases.append("exact_initial_project_fields_detached_without_redecode")
+
+            with (mock.patch.object(node, "_admit_widget_state", wraps=node._admit_widget_state) as admit,
+                  mock.patch.object(product, "_widget_assignment_digest", wraps=product._widget_assignment_digest) as digest):
+                setstate(node,product._json_text(state),initial=True,output=True)
+                assert admit.call_count == 1, admit.call_count
+                assert digest.call_count == 1, digest.call_count
+
+            # A copied SDK echo may differ from the originally admitted wire.
+            # It must match the normalized snapshot, even after a conflict.
+            copied = create("CopiedEcho")
+            observed = []
+            cache = copied._cache_project_fields
+            def verify_echo(value, normalized):
+                assignment = copied._widget_initial_assignment(product.WIDGET_STATE_PARAMETER)
+                if assignment and not observed:
+                    observed.append(assignment)
+                    assert assignment["pending_normalized_wires"][-1] is value
+                    assert product._widget_assignment_digest(value) not in assignment["allowed"]
+                    changed = json.loads(value)
+                    changed["assets"][0]["image_name"] = "different"
+                    try:
+                        copied._admit_widget_state(changed)
+                    except ValueError:
+                        pass
+                    else:
+                        raise AssertionError("changed initial echo bypassed conflict guard")
+                    assert copied._admit_widget_state(" " + value) == normalized
+                return cache(value, normalized)
+            with mock.patch.object(copied, "_cache_project_fields", side_effect=verify_echo):
+                incoming = dict(state, __hmb_manifest_poll_nonce="")
+                setstate(copied, product._json_text(incoming), initial=True)
+            assert len(observed) == 1 and not observed[0]["active"], len(observed)
+            assert "pending_normalized_wires" not in observed[0]
+            assert current(copied)["assets"] == state["assets"]
+            send(DeleteNodeRequest(node_name=copied.name))
+            cases.append("deferred_digest_admits_copied_projection_rejects_changed_asset")
+
+            # Caller-owned mutable values still need the second admission.
+            with mock.patch.object(node, "_admit_widget_state", wraps=node._admit_widget_state) as admit:
+                setstate(node,state,initial=True,output=True)
+                assert admit.call_count >= 2, admit.call_count
 
             assert current(node)['image_bash_workspace']==state['image_bash_workspace']
 

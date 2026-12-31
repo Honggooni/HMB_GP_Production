@@ -6,6 +6,7 @@ from pathlib import Path
 import sys
 import tempfile
 import threading
+from unittest.mock import patch
 
 from PIL import Image
 
@@ -181,3 +182,86 @@ with tempfile.TemporaryDirectory(prefix="hmb_import_preview_bounded_") as temp:
         library._asset_thumbnail_url = original_thumbnail
 
 print("ImageAsset bounded preview worker/latest-queue regression: PASS")
+
+
+def check_private_preview_delta():
+    """Exercise the actual setter and both commits, including the host echo."""
+    node = library.HMBImageAssetLibrary(name="import_preview_private_delta")
+    with tempfile.TemporaryDirectory(prefix="hmb_preview_delta_") as temp:
+        root = Path(temp).resolve()
+        state = node._current_state()
+        state["assets"] = [
+            dict(asset_library_id=f"asset-{i}", source_uid=f"uid-{i}", asset_id=f"art-{i}",
+                 image_name=f"Image {i}", source_kind="project" if i else "user",
+                 path=(root / f"image-{i}.png").as_posix(), registered=bool(i),
+                 relative_path=f"folder/art-{i}.png", import_index=0 if i else 1,
+                 selected=i < 2, selection_order=i + 1)
+            for i in range(996)
+        ]
+        node._publish_state(state, preserve_outputs=True, reconcile_graph=False)
+        node._ensure_import_thumbnail_runtime_state()
+        previous = node._current_state()
+        origin = previous["assets"][0]["path"]
+        old_view = node._hmb_catalog_search_authority
+        old_revision = node._hmb_catalog_search_catalog_revision
+        updates = {"uid-0": (origin, "signature-a", "https://example.invalid/preview.webp"),
+                   "uid-1": (previous["assets"][1]["path"], "ignored", "https://example.invalid/other.webp")}
+        expected = library._merge_live_import_thumbnail_result(previous, updates)
+        assert expected is not None
+
+        def full_trees(tree):
+            # _default_state also builds an empty placeholder.
+            return sum(bool(call.args[3]) for call in tree.call_args_list)
+
+        def deliver(results):
+            node._hmb_import_thumbnail_generation += 1
+            node._hmb_import_thumbnail_pending_result = (node._hmb_import_thumbnail_generation, results)
+            assert node._consume_pending_import_thumbnail_result()
+
+        with (patch.object(library, "_normalize_asset", wraps=library._normalize_asset) as normalize,
+              patch.object(library, "_build_asset_tree", wraps=library._build_asset_tree) as tree):
+            deliver(updates)
+            assert normalize.call_count == len(previous["assets"]) + 1, normalize.call_count
+            assert full_trees(tree) == 1, full_trees(tree)
+        assert old_view == previous and node._current_state() == expected
+        assert node._hmb_catalog_search_catalog_revision == old_revision
+        assert node._hmb_catalog_search_assets["asset-0"]["thumbnail_url"] == updates["uid-0"][2]
+        assert node._hmb_catalog_search_assets["asset-1"]["thumbnail_url"] == ""
+        assert node._current_state()["shot_routing"] == previous["shot_routing"]
+
+        # Late refreshes of another path are inert, and missing previews can
+        # still be retried. Direct/copy writes have no private-wire identity.
+        deliver({"uid-0": (origin + ".old", "late", "")})
+        assert node._current_state() == expected
+        failure = {"uid-0": (origin, "signature-b", "")}
+        wire = node.get_parameter_value(library.WIDGET_STATE_PARAMETER)
+        copy_wire = (" " + wire)[1:]
+        assert copy_wire == wire and copy_wire is not wire
+        getter = node.get_parameter_value
+        with (patch.object(node, "get_parameter_value",
+                           side_effect=lambda name: copy_wire if name == library.WIDGET_STATE_PARAMETER
+                           and getter(name) is wire else getter(name)),
+              patch.object(library, "_build_asset_tree", wraps=library._build_asset_tree) as tree):
+            deliver(failure)
+            assert full_trees(tree) == 2, full_trees(tree)
+        assert node._current_state() == library._merge_live_import_thumbnail_result(expected, failure)
+        assert node._current_state()["assets"][0]["import_thumbnail_failed"]
+        # A noncanonical signature must take the complete normalization path.
+        with patch.object(library, "_build_asset_tree", wraps=library._build_asset_tree) as tree:
+            deliver({"uid-0": (origin, "s" * 80, updates["uid-0"][2])})
+            assert full_trees(tree) == 2, full_trees(tree)
+        final = node._current_state()
+        assert final["assets"][0]["media_signature"] == "s" * 64
+        assert "import_thumbnail_failed" not in final["assets"][0]
+        assert final["shot_routing"] == previous["shot_routing"]
+        # Ownership must survive both acquisition and the post-merge check.
+        node._hmb_import_thumbnail_generation += 1
+        node._hmb_import_thumbnail_pending_result = (node._hmb_import_thumbnail_generation, failure)
+        with patch.object(node, "_scan_owner_is_current", side_effect=[True, False]) as owner:
+            assert not node._consume_pending_import_thumbnail_result()
+            assert owner.call_count == 2
+        assert node._current_state() == final
+
+
+check_private_preview_delta()
+print("ImageAsset private thumbnail publication, detached view, full fallback: PASS")

@@ -26,6 +26,37 @@ if(['0135','0136'].includes(profile.editor)){
   // Exercise the patched history accessors with isolated storage. The iframe
   // below still runs the full unmodified candidate.
   const source=fs.readFileSync(overlayPath,'utf8');
+  if(inline){
+    // Run the reviewed 0.136 WidgetLoader's actual JSX return path. A hidden
+    // button alone would still reserve space above every 42px shot row.
+    const begin=source.indexOf('let F=!!a.label&&!a.ui_options?.is_full_width&&!a.ui_options?.hide_label,I=');
+    const end=source.indexOf('},Ken=bd(',begin);
+    assert.ok(begin>=0&&end>begin);
+    const jsx=(type,props)=>({type,props});
+    const view=runInNewContext('(t,a,T)=>{'+source.slice(begin,end)+'}',{
+      Y:{jsx,jsxs:jsx},Z:'button',N_:'icon',jen:'modal',p:false,o:{},h(){},k:[],E:'Agent',g(){},m(){},d:false,
+    });
+    const synced=['prompt','additional_context','output'];
+    const agent='HMBAgentLibraryWidget';
+    function check(widget,parameterName,fields,enlarge){
+      const [,body,modal]=view(widget,{parameterName,height:42},fields).props.children;
+      const [toolbar,container]=body.props.children;
+      assert.equal(container.props.style.height,'42px');
+      assert.match(container.props.className,/widget-container/);
+      if(enlarge){
+        assert.equal(toolbar.props.children.props.children[1].trim(),'Enlarge');
+        assert.equal(modal.props.syncedParams,fields);
+      }else{
+        assert.equal(toolbar,null);
+        assert.equal(modal,null);
+      }
+    }
+    for(let i=1;i<=5;i++)check(agent,'HMB_AGENT_SHOT_ROW_'+i,synced,false);
+    check(agent,'HMB_AGENT_SHOT_ROW_10',synced,true);
+    check(agent,'output_language',synced,true);
+    check('OtherWidget','HMB_AGENT_SHOT_ROW_1',synced,true);
+    check('OtherWidget','custom',[],false);
+  }
   // Only the initial empty list may hide retired HMB nodes. A later
   // deletion or preview must not disable rendering in this same canvas.
   const opening=source.indexOf('const HmbOpeningEmpty =');
@@ -93,7 +124,11 @@ const evidence=process.env.HMB_LIFECYCLE_REPORT_DIR;
 if(evidence)fs.mkdirSync(evidence,{recursive:true});
 const browser=await nativeTestPlaywright().chromium.launch({headless:true,executablePath:nativeTestBrowserPath()});
 
-function parentBridge(engineVersion,restoreExisting) {
+const checkBoot=profile.editor==='0136';
+function parentBridge(engineVersion,restoreExisting,holdBoot) {
+  // Hold each initial response until the test has observed a rendered frame.
+  const handshake=holdBoot && new Promise(resolve=>window.releaseHandshake=resolve);
+  const session=holdBoot && new Promise(resolve=>window.releaseSession=resolve);
   const origin=location.origin;
   window.calls=[];
   const workflow={workflow_id:'00000000-0000-4000-8000-000000000132',name:'workflow_1',display_name:'workflow_1',is_saved:false};
@@ -125,10 +160,11 @@ function parentBridge(engineVersion,restoreExisting) {
       default:return {};
     }
   }
-  addEventListener('message',({data,source,origin:sender})=>{
+  addEventListener('message',async ({data,source,origin:sender})=>{
     if(sender!==origin||source!==document.querySelector('iframe')?.contentWindow||!data) return;
     const send=message=>source.postMessage(message,origin);
     if(data.type==='IFRAME_READY'){
+      if(holdBoot) await handshake;
       send({type:'IFRAME_READY_ACK',requestId:data.requestId,config:{parentOrigin:origin,apiBaseUrl:origin,wsUrl:'ws://127.0.0.1:12732/ws',sessionId:'fixture-session'},user:{id:'fixture'},isAuthenticated:true});
       send({type:'CONNECTION_STATE',isConnected:true});
       send({type:'SESSION_STATE',sessionId:'fixture-session',connectionState:'connected',isBeating:true,engineVersion,engineReady:true,engineGeneration:1,engineRunId:'fixture-run',engineOs:'windows',responseTopic:'fixture-response'});
@@ -140,6 +176,7 @@ function parentBridge(engineVersion,restoreExisting) {
       if(!req) return;
       const type=req.request_type, args=req.request??req.payload??{};
       calls.push({type,args,raw:req});
+      if(type==='ListOpenWorkflowsRequest' && holdBoot) await session;
       send({type:'WS_EVENT',subscriptionId:req.request_id,eventType:'RequestSuccess',data:result(type,args),
         request:req,resultType:'success',openWorkflowId:req.open_workflow_id});
     }
@@ -159,7 +196,7 @@ await page.route('**/*',route=>{
   const url=new URL(route.request().url());
   if(url.origin!==origin){external.add(url.hostname);return route.abort();}
   if(url.pathname==='/')return route.fulfill({contentType:'text/html',body:
-    '<!doctype html><script>('+parentBridge.toString()+')('+JSON.stringify(sdkVersion)+','+JSON.stringify(restoreExisting)+')</script><iframe style="width:100%;height:96vh;border:0" src="/index-editor.html"></iframe>'});
+    '<!doctype html><script>('+parentBridge.toString()+')('+JSON.stringify(sdkVersion)+','+JSON.stringify(restoreExisting)+','+Boolean(serveOverlay&&checkBoot)+')</script><iframe style="width:100%;height:96vh;border:0" src="/index-editor.html"></iframe>'});
   if(url.pathname==='/index-editor.html')return route.fulfill({contentType:'text/html',body:editorHtml});
   if(!url.pathname.startsWith('/assets/'))return route.fulfill({status:404,body:''});
   const name=path.basename(url.pathname),file=serveOverlay&&name===path.basename(stockPath)?overlayPath:path.join(assets,name);
@@ -174,9 +211,54 @@ try{
   await frame.getByRole('heading',{name:'Workflows',exact:true}).waitFor({timeout:12000});
   assert.equal(await startup.count(),0);
   assert.equal(await frame.getByRole('button',{name:'HMB 로동마트',exact:true}).count(),0);
+  if(checkBoot) await page.addInitScript(()=>{
+    if(window===window.top)return;
+    // Detect transient editor frames even if the final dialog is correct.
+    window.hmbBootLeaks=[];
+    const sample=()=>{
+      if(document.querySelector('[data-hmb-rodong-startup][open], [data-workflow-id][aria-selected=true]')) return;
+      const el=document.elementFromPoint(innerWidth/2,innerHeight/2);
+      if(document.body?.innerText.trim() && !el?.closest('[data-hmb-startup-preview]'))
+        window.hmbBootLeaks.push(document.body.innerText.slice(0,90));
+      requestAnimationFrame(sample);
+    };
+    requestAnimationFrame(sample);
+  });
+  const cardState=el=>{
+    const button=el.querySelector('.hmb-shot-basket-launcher button');
+    const {x,y,width,height}=button.getBoundingClientRect();
+    return [button.dataset.hmbLauncherArtwork,x,y,width,height];
+  };
+  const verifyBoot=async ()=>{
+    const banner=frame.locator('[data-hmb-startup-preview]');
+    await banner.getByText('Desktop 연결 중…').waitFor({timeout:6000});
+    const card=await banner.evaluate(cardState);
+    assert.ok(card[0] && card[3]>0 && card[4]>0);
+    await page.evaluate(()=>window.releaseHandshake());
+    await page.waitForFunction(()=>window.calls.some(row=>row.type==='ListOpenWorkflowsRequest'),null,{timeout:6000});
+    await banner.getByText('열린 작업 확인 중…').waitFor({timeout:6000});
+    assert.deepEqual(await banner.evaluate(cardState),card,'Do not replace the card during engine startup');
+    assert.equal(await startup.count(),0);
+    assert.equal(await banner.locator('button:enabled').count(),0);
+    assert.equal(await banner.evaluate(async el=>{
+      const doc=el.ownerDocument,win=doc.defaultView;
+      await new Promise(resolve=>win.requestAnimationFrame(()=>win.requestAnimationFrame(resolve)));
+      return [[5,5],[win.innerWidth/2,win.innerHeight/2],[win.innerWidth-5,win.innerHeight-5]]
+        .every(([x,y])=>el.contains(doc.elementFromPoint(x,y)));
+    }),true,'The editor or a blank canvas covered the pending banner');
+    assert.equal(await page.evaluate(()=>window.calls.some(row=>/^(Open|Close|Save|Delete)Workflow/.test(row.type))),false);
+    await page.evaluate(()=>window.releaseSession());
+    return card;
+  };
   serveOverlay=true;
   await page.reload();
+  const firstCard=checkBoot ? await verifyBoot() : null;
   await startup.waitFor({timeout:12000});
+  if(checkBoot) {
+    assert.deepEqual(await startup.evaluate(el=>el.ownerDocument.defaultView.hmbBootLeaks),[]);
+    assert.deepEqual(await startup.evaluate(cardState),firstCard,'Keep the original artwork and geometry at handoff');
+    assert.equal(await frame.locator('[data-hmb-startup-preview]').count(),0);
+  }
   assert.equal(await frame.getByRole('heading',{name:'Workflows',exact:true}).count(),0);
   assert.equal(await page.evaluate(()=>window.calls.filter(row=>row.type==='OpenWorkflowRequest').length),0);
   assert.equal(await startup.evaluate(el=>el.contains(el.ownerDocument.activeElement)),true);
@@ -237,17 +319,19 @@ try{
   // welcome must never replace it or create a blank tab over the user's save.
   restoreExisting=true;
   await page.reload();
+  if(checkBoot) await verifyBoot();
   await page.waitForFunction(()=>window.calls.some(row=>row.type==='ListOpenWorkflowsRequest'),null,{timeout:10000});
   await frame.locator('.react-flow').first().waitFor({timeout:12000});
   assert.equal(await startup.count(),0);
   assert.equal(await workflows.count(),0);
+  assert.equal(await frame.locator('[data-hmb-startup-preview]').count(),0);
   const restored=await page.evaluate(()=>window.calls.map(row=>row.type));
   assert.equal(restored.some(type=>/^(Open|Close|Save|Delete)Workflow/.test(type)),false);
   assert.deepEqual(errors,[]);
   if(evidence)fs.writeFileSync(path.join(evidence,`rodong-launch-${profile.editor}.json`),JSON.stringify({
     passed:true,sdk_version:sdkVersion,stock_sha256:stockHash,candidate_sha256:sha(overlayPath),
     surface:'Complete Desktop Editor in Chromium with an in-memory parent and engine',
-    stock_workflows_lacks_launcher:true,first_focus_mart:true,restored_workflow_preserved:true,startup_continue:true,reopened_from_workflows:true,project_select:true,canvas_reopen_and_escape:true,
+    startup_banner_verified:checkBoot,stock_workflows_lacks_launcher:true,first_focus_mart:true,restored_workflow_preserved:true,startup_continue:true,reopened_from_workflows:true,project_select:true,canvas_reopen_and_escape:true,
     open_workflow_requests:1,prepare_requests:1,prepare_workflow_id:prepared[0].raw.open_workflow_id,
     create_requests:1,accepted_pending_reached_cgt:true,
     external_requests_sent:0,blocked_external_hosts:[...external],page_errors:errors,

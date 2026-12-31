@@ -844,6 +844,56 @@ assert scope_report["excluded_shape_path_count"] == 4
 assert scope_report["proxy_preview_recovery_enabled"] is False
 
 
+class OriginalScopeCmds(AssignedScopeCmds):
+    paths = ["|Hero|Body", "|Hero|Prop|Shape", "|Hero|Prop2|Shape", "|Set|Unassigned"]
+    instanced = False
+
+    def objExists(self, path):
+        return path in self.paths or path in ("|Hero", "|Hero|Prop", "HMB_Picker_Excluded")
+
+    def ls(self, node=None, **kwargs):
+        if kwargs.get("uuid"):
+            return ["prop-id"]
+        if self.instanced and kwargs.get("allPaths") and node in self.paths[1:3]:
+            return self.paths[1:3]
+        return [node] if node else []
+
+
+try:
+    runner.cmds = original_scope = OriginalScopeCmds()
+    runner._all_scope_drawable_shapes = lambda: list(original_scope.paths)
+    for hidden_path, expected in (
+        ("|Hero|Prop", original_scope.paths[1:2]), ("|Hero", original_scope.paths[:3]),
+        ("|Hero|Prop|Shape", original_scope.paths[1:2]),
+    ):
+        job = {"original_hidden_paths": [hidden_path], "hidden_mesh_identities": {hidden_path: "prop-id"}}
+        exclusion = runner._apply_original_hidden_scope(job)
+        assert exclusion["temporary_exclusion_layer"] == "HMB_Picker_Excluded"
+        assert original_scope.members == expected and not original_scope.layer_visible
+        assert job["_original_hidden_shapes"] == expected
+        assert job["_render_scope_shapes"] == [shape for shape in original_scope.paths if shape not in expected]
+        assert job["_viewport_quality_scope_shapes"] == job["_render_scope_shapes"]
+    for path, uid, instanced, reason in (
+        ("|Hero|Prop", "stale", False, "identity changed"),
+        ("|Missing", "prop-id", False, "no longer exists"),
+        ("Prop", "prop-id", False, "exact Maya DAG paths"),
+        ("|Hero|Prop", "prop-id", True, "instances of the same Maya shape"),
+    ):
+        original_scope.instanced = instanced
+        original_scope.set_calls.clear()
+        try:
+            runner._apply_original_hidden_scope({
+                "original_hidden_paths": [path], "hidden_mesh_identities": {path: uid},
+            })
+        except RuntimeError as exc:
+            assert reason in str(exc) and not original_scope.set_calls
+        else:
+            raise AssertionError("Original visibility accepted " + reason)
+finally:
+    for name, value in scope_originals.items():
+        setattr(runner, name, value)
+
+
 class DepthShaderCmds:
     def __init__(self):
         self.nodes = []

@@ -191,7 +191,7 @@ function bridgeOwnerRank(container) {
 }
 
 function bridgeLiveOwner(owners, nodeName = "", lease = "", nodeRoot = null) {
-  let chosen = null, chosenRank = -Infinity;
+  const eligible = [];
   for (const owner of owners.values()) {
     if (!owner.live()) continue;
     owner.refreshScope?.();
@@ -201,7 +201,29 @@ function bridgeLiveOwner(owners, nodeName = "", lease = "", nodeRoot = null) {
     if (owner.container?.isConnected === false) continue;
     // Visibility only breaks ties between mounted transports. A sole hidden
     // carrier is valid after the visible one has been retired.
-    if (owners.size === 1) return owner;
+    eligible.push(owner);
+  }
+  if (eligible.length < 2) return eligible[0] || null;
+  // The native stack mounts a second carrier solely to measure the same
+  // parameter. Its inline-hidden sibling can never be the interactive copy.
+  // Use structural ownership only for this exact pair. A sidebar, separate
+  // view, or multiple live rows still need the full visibility comparison.
+  if (eligible.length === 2) {
+    const [first, second] = eligible;
+    const root = first.nodeRoot;
+    if (root && root === second.nodeRoot && first.nodeName === second.nodeName) {
+      for (const [main, clone] of [[first, second], [second, first]]) {
+        const selector = '[data-parameter-name="HMB_IMAGE_ASSET_THUMBNAIL_PATCH"]';
+        const row = main.container?.closest?.(selector)?.parentElement;
+        const measure = clone.container?.closest?.(selector)?.parentElement?.parentElement;
+        if (row?.matches?.("[data-stack-row]") && measure?.style?.visibility === "hidden" &&
+            measure.matches?.(".absolute.left-0.right-0.pointer-events-none") &&
+            row.parentElement === measure.parentElement && root.contains?.(measure)) return main;
+      }
+    }
+  }
+  let chosen = null, chosenRank = -Infinity;
+  for (const owner of eligible) {
     const rank = bridgeOwnerRank(owner.container);
     // Equal ranks retain the previous last-writer behavior. Real visible
     // native rows win over later hidden measurement/footer copies.

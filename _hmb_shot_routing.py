@@ -1183,7 +1183,10 @@ def restored_shot_catalog_generation_floor(
             or bool(getattr(publisher, "_hmb_node_deleted", False))):
         return floor
     try:
-        state = publisher._current_state()
+        # This check only needs the publisher and channel. ImageAsset can
+        # lend its exact committed catalog or read live state when it changed.
+        read_view = getattr(publisher, "_basket_status_state", None)
+        state = read_view() if callable(read_view) else publisher._current_state()
         routing = state.get("shot_routing") if isinstance(state, Mapping) else None
     except Exception:
         return floor
@@ -2160,8 +2163,16 @@ def _reconcile_color_lut_projects(nodes: list[Any], project_source: Any = None, 
             _LOGGER.exception("Could not read the ImageAsset project for Color LUT.")
             return False
         if isinstance(raw, str):
+            # The Image publisher can prove the exact normalized wire. Older
+            # publishers may omit the UID from their projection, so read the
+            # original in that case to preserve UID-over-path precedence.
             try:
-                raw = json.loads(raw)
+                reader = getattr(source, "_hmb_normalized_project_fields", None)
+                fields = reader(raw) if callable(reader) else None
+            except Exception:
+                fields = None
+            try:
+                raw = fields if isinstance(fields, dict) and "project_uid" in fields else json.loads(raw)
             except ValueError:
                 raw = {}
         if isinstance(raw, dict):
@@ -3652,6 +3663,7 @@ def reconcile_shot_routing(
                 and item.enabled
                 and id(item.node) not in unresolved_prompt_ids
             ]
+            verified_inputs = []
             for prompt in prompts:
                 prompt_failures: list[str] = []
                 image, image_duplicate = _single(
@@ -3748,6 +3760,9 @@ def reconcile_shot_routing(
                                 code="initial_sync_failed",
                                 details=detail,
                             )
+
+                    if image is not None:
+                        verified_inputs.append((prompt, image.node, picker.node if picker is not None else None))
 
             # Agent input is the exact Prompt selected for the same Shot.
             agents = [
@@ -4302,6 +4317,18 @@ def reconcile_shot_routing(
             # Post-generation finishing is optional and never invalidates the
             # existing generation routes when its own input is unavailable.
             changed += _reconcile_color_lut_routes(routable_values, by_name, nodes)
+
+            # A publisher can complete the whole pass before the pending Prompt
+            # refresh runs. Share only the verified input identities, never media
+            # or compiled outputs. A changed binding still requires a fresh pass.
+            if not failures and not _allow_unready_cleanup:
+                for target, asset, video in verified_inputs:
+                    confirm = getattr(target.node, "_hmb_confirm_prompt_input_topology", None)
+                    if callable(confirm):
+                        try:
+                            confirm(target.channel_uuid, target.shot_uuid, asset, video)
+                        except Exception:
+                            _LOGGER.debug("Prompt input check deferred to refresh", exc_info=True)
 
             if media_route is not None and not changed and not failures and not _allow_unready_cleanup:
                 media_publisher._hmb_verified_media_catalog_route = (media_catalog["generation"], media_route)

@@ -367,12 +367,48 @@ def _isolated_files(gold, binding, receipt):
     return files, entry, editor, tools
 
 
+def _local_updates(selection):
+    # A Team record can never opt in, even if it also carries a Local flag.
+    return "team" not in selection and selection.get("local_updates") is True
+
+
+def _isolated_root(gold, binding, *, for_reset=False):
+    identity = binding["recovery_files"]["hmb-recovery-inventory.json"][:16]
+    base = gold.parent.parent / "isolated"
+    if not binding.get("local_update_runtime"):
+        return base / identity / "ai.griptape.nodes.desktop"
+
+    # Never let Local Velopack replace the Team tree or the retained source.
+    # Keep a newer install/download intact for compatibility testing. On next
+    # launch use a fresh verified copy until the reviewed host is selected.
+    helper = gold / "hmb_start_desktop.py"
+    if helper.resolve() != helper or digest(helper) != binding["helper_sha256"]:
+        raise ValueError("The Local Desktop helper changed.")
+    pending = runpy.run_path(str(helper))["pending_desktop_updates"]
+    approved = tuple(map(int, binding["desktop_version"].split(".")))
+    index = 0
+    while True:
+        slot = f"L{identity}-{index}"
+        root = base / slot / "ai.griptape.nodes.desktop"
+        current = root / "current"
+        if root.resolve() != root or current.resolve() != current:
+            raise ValueError("The Local Desktop slot is redirected.")
+        if not root.exists():
+            return root
+        if (current / "sq.version").resolve() != current / "sq.version":
+            raise ValueError("The Local Desktop version file is redirected.")
+        version = desktop_version(current)
+        if not RELEASE_VERSION.fullmatch(version):
+            raise ValueError("Invalid Local Desktop version.")
+        if tuple(map(int, version.split("."))) <= approved and (for_reset or not pending(current)):
+            return root
+        index += 1
+
+
 def isolated_runtime(gold, binding, receipt, *, prepare=False):
     """Separate current/ and packages/ from Velopack's mutable vendor installation."""
     files, entry, editor, tools = _isolated_files(gold, binding, receipt)
-    home = gold.parent.parent
-    # Short paths are important for the embedded Python distribution on Windows.
-    root = home / "isolated" / binding["recovery_files"]["hmb-recovery-inventory.json"][:16] / "ai.griptape.nodes.desktop"
+    root = _isolated_root(gold, binding)
     if root.resolve() != root:
         raise ValueError("The HMB runtime directory is redirected.")
     installed = {"Update.exe": "Squirrel.exe", DESKTOP_EXE: "griptape-nodes-desktop_ExecutionStub.exe"}
@@ -409,7 +445,9 @@ def _verify_runtime_tree(current, files):
     # Resolve the root once. Check each directory entry before descending;
     # resolving 20,000 deep paths separately dominates cold startup on Windows.
     import stat
+    from concurrent.futures import ThreadPoolExecutor
 
+    jobs = []
     pending = [(current, "")]
     unseen = set(files)
     while pending:
@@ -424,11 +462,40 @@ def _verify_runtime_tree(current, files):
                 if stat.S_ISDIR(info.st_mode):
                     pending.append((row.path, name + "/"))
                     continue
-                if not stat.S_ISREG(info.st_mode) or name not in unseen or digest(Path(row.path)) != files[name]:
+                if not stat.S_ISREG(info.st_mode) or name not in unseen:
                     raise ValueError(f"The retained Desktop file changed: {name}")
                 unseen.remove(name)
+                jobs.append((info.st_size, row.path, name))
     if unseen:
         raise ValueError(f"The retained Desktop file is missing: {min(unseen)}")
+
+    # Read every byte on every launch. Batching avoids allocating a buffer
+    # and a queued task for each of the embedded SDK's thousands of files.
+    def verify(batch):
+        buffer = bytearray(256 * 1024)
+        view = memoryview(buffer)
+        for size, path, name in batch:
+            with open(path, "rb", buffering=0) as stream:
+                if size < len(buffer):
+                    if stream.readinto(buffer) != size:
+                        raise ValueError(f"The retained Desktop file changed: {name}")
+                    actual = sha256(view[:size])
+                else:
+                    actual = sha256()
+                    while count := stream.readinto(buffer):
+                        actual.update(view[:count])
+                if actual.hexdigest() != files[name]:
+                    raise ValueError(f"The retained Desktop file changed: {name}")
+
+    if len(jobs) < 256:
+        verify(jobs)
+        return
+    workers = min(6, os.cpu_count() or 1)
+    jobs.sort(key=lambda item: item[0], reverse=True)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        tasks = [pool.submit(verify, jobs[index::workers]) for index in range(workers)]
+        for task in tasks:
+            task.result()
 
 
 def _verify_baseline(gold, binding, receipt):
@@ -511,6 +578,7 @@ def _approved_transition(gold, library, receipt, candidate, package, preflight, 
         "tested_overlay": profile["overlay_sha256"], "manifest": manifest_sha,
         "preflight": profile["preflight_sha256"], "desktop_evidence": profile["desktop_evidence_sha256"],
     }
+    binding["local_update_runtime"] = True
     _bind_isolated(candidate, binding, receipt)
     return {"gold": candidate.name, "binding": binding, "manifest_sha256": manifest_sha,
             "desktop_evidence_sha256": profile["desktop_evidence_sha256"],
@@ -554,12 +622,18 @@ def verify_updated_local_stock(binding: dict) -> Path:
 def reset_local_update_downloads() -> dict:
     """Move only newer Stable downloads aside so Desktop can fetch them again."""
     _, selection, gold, interpreter, _ = reviewed_selection()
-    if selection.get("local_updates") is not True:
+    if not _local_updates(selection):
         raise ValueError("Download reset is available on the Local update launcher.")
     helper = approved_helper(selection["canonical_host"], gold, interpreter)
     check_closed = runpy.run_path(str(helper))["ensure_desktop_closed"]
     check_closed()
-    current = Path(os.environ["LOCALAPPDATA"]).absolute() / "ai.griptape.nodes.desktop/current"
+    if selection.get("isolated"):
+        binding = selection["canonical_host"]
+        if not binding.get("local_update_runtime"):
+            raise ValueError("An independent Local update slot is required.")
+        current = _isolated_root(gold, binding, for_reset=True) / "current"
+    else:
+        current = Path(os.environ["LOCALAPPDATA"]).absolute() / "ai.griptape.nodes.desktop/current"
     packages = current.parent / "packages"
     active = desktop_version(current)
     if not RELEASE_VERSION.fullmatch(active) or packages.resolve() != packages or current.resolve() != current:
@@ -764,6 +838,76 @@ def _early_library_path_head(lines, index, timestamp, manifest, version, row):
     return None
 
 
+def _batched_good_marker(lines, index, timestamp, manifest, version):
+    """Desktop 0.35 can flush (GOOD) before its OK row or between path fragments."""
+    prefix = timestamp + " | stdout | "
+    status = f"OK - {PRODUCT} v{version}"
+    divider = lines[index]
+    # Accept only one complete, contiguous table record from the same flush.
+    # Path order, version, success message and both dividers must still match.
+    cells = []
+    for i in range(index - 1, max(-1, index - 16), -1):
+        line = lines[i]
+        if line == divider:
+            cells.reverse()
+            if cells.count((status, "No problems detected.")) != 1 or cells.count(("(GOOD)", "")) != 1:
+                return False
+            cells.remove(("(GOOD)", ""))
+            if cells.pop(0) != (status, "No problems detected."):
+                return False
+            return (bool(cells) and all(left and not right for left, right in cells)
+                    and os.path.normcase("".join(left for left, _ in cells)) == os.path.normcase(manifest))
+        if not line.startswith(prefix):
+            break
+        cell = re.fullmatch(r"│ │ +([^│]+?) +│ +([^│]*?) *│ │", line[len(prefix):].strip())
+        if not cell:
+            break
+        cells.append((cell[1].strip(), cell[2].strip()))
+    return False
+
+
+def _ordered_desktop_registration(log, manifest, version, started_at, current):
+    """Read Electron's ordered engine output when session.log interleaves table rows."""
+    if current is None or log.resolve() != log:
+        return None
+    try:
+        with log.open("rb") as stream:
+            data = stream.read(4 * 1024 * 1024 + 1)
+    except (FileNotFoundError, PermissionError):
+        return None
+    if len(data) > 4 * 1024 * 1024:
+        return None
+    # No other launch, a different interpreter, or a partial final record may
+    # contribute any fields. Desktop timestamps use local wall time.
+    command = f"EngineService: Command: {current / PYTHON} -m griptape_nodes_app"
+    lower = started_at.astimezone().replace(tzinfo=None)
+    upper = datetime.now()
+    bound = False
+    lines = []
+    for line in data.rpartition(b"\n")[0].decode("utf-8", errors="replace").splitlines():
+        match = re.fullmatch(r"\[(.{23})\] \[info\]  (.+)", line)
+        if not match:
+            continue
+        try:
+            stamp = datetime.fromisoformat(match[1])
+        except ValueError:
+            continue
+        if stamp.tzinfo is not None or not lower <= stamp <= upper:
+            continue
+        message = match[2]
+        if message.startswith(("__dirname:", "EngineService: Starting engine", "EngineService: Engine process stopped")):
+            bound = False
+            lines.clear()
+        elif message.startswith("EngineService: Command:"):
+            bound = os.path.normcase(message) == os.path.normcase(command)
+            lines.clear()
+        elif bound and message.startswith("[GTN-ENGINE] "):
+            lines.append(f"{stamp.astimezone().isoformat()} | stdout | {message[13:]}")
+    if not bound:
+        return None
+    return _registration_lines_ready(lines, manifest, version, started_at)
+
+
 def _session_registration_ready(log, manifest, version, started_at):
     """Check the Rich library table and subsequent Engine Started banner from this launch."""
     if log.resolve() != log:
@@ -775,12 +919,15 @@ def _session_registration_ready(log, manifest, version, started_at):
         return False
     if len(data) > 4 * 1024 * 1024:
         raise LibraryRegistrationError("Griptape 세션 로그가 확인 가능한 크기를 초과했습니다.")
+    return _registration_lines_ready(data.decode("utf-8", errors="replace").splitlines(), manifest, version, started_at)
+
+
+def _registration_lines_ready(lines, manifest, version, started_at):
     # Never carry a partial record across a session boundary or concatenate
     # path fragments from a different library in the next table row.
     now = datetime.now(timezone.utc)
     row = None
     confirmed = False
-    lines = data.decode("utf-8", errors="replace").splitlines()
     for index, line in enumerate(lines):
         parts = line.split(" | ", 2)
         if len(parts) != 3 or parts[1] != "stdout":
@@ -814,6 +961,9 @@ def _session_registration_ready(log, manifest, version, started_at):
                     row[-2], row[-1] = row[-1], row[-2]
                 elif head := _early_library_path_head(lines, index, parts[0], manifest, version, row):
                     row.insert(1, head)
+                elif (not row or row[0] != "(GOOD)") and _batched_good_marker(lines, index, parts[0], manifest, version):
+                    row, confirmed = None, True
+                    continue
             if not row or row[0] != "(GOOD)" or os.path.normcase("".join(row[1:])) != os.path.normcase(manifest):
                 raise LibraryRegistrationError("Griptape 세션에서 승인된 HMB 등록 경로를 확인하지 못했습니다.")
             row, confirmed = None, True
@@ -844,8 +994,11 @@ def verify_running_hmb_library(library, env, *, wait_seconds=90, started_at=None
         _check_startup_process(desktop)
         if log is not None:
             try:
-                if _session_registration_ready(log, manifest, installed["metadata"]["library_version"], started_at):
-                    print("Verified HMB version, manifest path and Engine Started in this launch's session.log. "
+                version = installed["metadata"]["library_version"]
+                ordered = _ordered_desktop_registration(log.parent.parent / "main.log", manifest, version,
+                                                        started_at, current) if desktop is not None else None
+                if ordered or (ordered is None and _session_registration_ready(log, manifest, version, started_at)):
+                    print(f"Verified HMB version, manifest path and Engine Started in this launch's {'session.log' if ordered is None else 'main.log'}. "
                           f"{log_reason} Node list not verified.")
                     return
             except OSError as error:
@@ -907,16 +1060,18 @@ def _pending_transition(selection, receipt, directory):
     return candidate
 
 
-def _checked_runtime(gold, binding, receipt):
+def _checked_runtime(gold, binding, receipt, prepare_local=False):
     helper = approved_helper(binding, gold, gold / PYTHON)
-    current, editor = isolated_runtime(gold, binding, receipt)
+    current, editor = isolated_runtime(gold, binding, receipt, prepare=prepare_local)
     return current, helper, editor
 
 
-def _run_protected(selection, gold, receipt, registration, *, verify_only):
+def _run_protected(selection, gold, receipt, registration, *, verify_only, login=False):
     if registration is None:
         raise LibraryRegistrationError("The protected HMB launcher requires verified registration.")
     directory = Path(__file__).resolve().parent
+    local_updates = _local_updates(selection)
+    release = receipt["source_manifest_sha256"]
     next_host = _pending_transition(selection, receipt, directory)
     if next_host:
         candidate = gold.parent / next_host["gold"]
@@ -927,10 +1082,11 @@ def _run_protected(selection, gold, receipt, registration, *, verify_only):
         try:
             if candidate.parent != gold.parent or candidate.resolve() != candidate:
                 raise ValueError("The selected candidate is redirected.")
-            runtime = _checked_runtime(candidate, next_host["binding"], receipt)
+            runtime = _checked_runtime(candidate, next_host["binding"], receipt, local_updates and not verify_only)
             if verify_only:
                 return
-            result = launch_current(*runtime, registration=registration, isolated=True)
+            result = launch_current(*runtime, registration=registration, isolated=True,
+                                    local_updates=local_updates, login=login, release=release)
         except (OSError, ValueError, RuntimeError, KeyError, TypeError) as error:
             if verify_only:
                 raise
@@ -947,9 +1103,556 @@ def _run_protected(selection, gold, receipt, registration, *, verify_only):
             if result == 0:
                 marker.unlink()
             return result
-    runtime = _checked_runtime(gold, selection["canonical_host"], receipt)
+    runtime = _checked_runtime(gold, selection["canonical_host"], receipt, local_updates and not verify_only)
     if not verify_only:
-        return launch_current(*runtime, registration=registration, isolated=True)
+        return launch_current(*runtime, registration=registration, isolated=True,
+                              local_updates=local_updates, login=login, release=release)
+
+
+def _desktop_window(executables, pid=None):
+    """Find exactly one approved editor, including a hidden tray window."""
+    import ctypes as c
+    from ctypes import wintypes as w
+
+    user = c.WinDLL("user32", use_last_error=True)
+    kernel = c.WinDLL("kernel32", use_last_error=True)
+    callback = c.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
+    user.EnumWindows.argtypes = [callback, w.LPARAM]
+    user.GetWindow.argtypes = [w.HWND, w.UINT]
+    user.GetWindow.restype = w.HWND
+    user.GetWindowThreadProcessId.argtypes = [w.HWND, c.POINTER(w.DWORD)]
+    user.GetClassNameW.argtypes = user.GetWindowTextW.argtypes = [w.HWND, w.LPWSTR, c.c_int]
+    user.IsWindowVisible.argtypes = [w.HWND]
+    kernel.OpenProcess.argtypes = [w.DWORD, w.BOOL, w.DWORD]
+    kernel.OpenProcess.restype = w.HANDLE
+    kernel.QueryFullProcessImageNameW.argtypes = [w.HANDLE, w.DWORD, w.LPWSTR, c.POINTER(w.DWORD)]
+    kernel.CloseHandle.argtypes = [w.HANDLE]
+    matches = []
+
+    @callback
+    def visit(hwnd, _):
+        if user.GetWindow(hwnd, 4):  # GW_OWNER
+            return True
+        owner = w.DWORD()
+        if not user.GetWindowThreadProcessId(hwnd, c.byref(owner)) or (pid and owner.value != pid):
+            return True
+        text = c.create_unicode_buffer(512)
+        user.GetClassNameW(hwnd, text, len(text))
+        if text.value != "Chrome_WidgetWin_1":
+            return True
+        user.GetWindowTextW(hwnd, text, len(text))
+        if "Griptape Nodes Desktop" not in text.value and not (pid and not text.value):
+            return True
+        handle = kernel.OpenProcess(0x1000, False, owner.value)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if handle:
+            try:
+                path = c.create_unicode_buffer(32768)
+                capacity = w.DWORD(len(path))
+                if (kernel.QueryFullProcessImageNameW(handle, 0, path, c.byref(capacity))
+                        and Path(path.value) in executables):
+                    matches.append((hwnd, owner.value))
+            finally:
+                kernel.CloseHandle(handle)
+        return True
+
+    if user.EnumWindows(visit, 0) and len(matches) == 1:
+        return matches[0]
+    return None
+
+
+def _show_editor(match):
+    import ctypes as c
+    from ctypes import wintypes as w
+
+    hwnd, pid = match
+    window = w.HWND(hwnd)
+    user = c.WinDLL("user32", use_last_error=True)
+    owner = w.DWORD()
+    user.GetWindowThreadProcessId(window, c.byref(owner))
+    if pid != owner.value:
+        return False
+    if user.IsIconic(window):
+        user.ShowWindowAsync(window, 9)  # SW_RESTORE
+    elif not user.IsWindowVisible(window):
+        user.ShowWindowAsync(window, 5)  # SW_SHOW preserves the restored window placement
+    for _ in range(20):
+        if user.IsWindowVisible(window) and not user.IsIconic(window):
+            break
+        sleep(.01)
+    user.SetForegroundWindow(window)
+    return True
+
+
+def _session_window(match, manifest, *, mark=False, clear=False):
+    # A window property dies with its HWND. A different release, launcher
+    # or reboot can never inherit a successful registration from disk.
+    import ctypes as c
+    from ctypes import wintypes as w
+
+    user = c.WinDLL("user32", use_last_error=True)
+    hwnd = w.HWND(match[0])
+    owner = w.DWORD()
+    user.GetWindowThreadProcessId(hwnd, c.byref(owner))
+    if owner.value != match[1]:
+        return False
+    name = "HMB.ready." + Path(__file__).parent.name + "." + manifest
+    if clear:
+        return bool(user.RemovePropW(hwnd, name))
+    if mark:
+        return bool(user.SetPropW(hwnd, name, w.HANDLE(1)))
+    return user.GetPropW(hwnd, name) == 1
+
+
+def _resume_editor(selection, gold, receipt, *, login):
+    if os.name != "nt" or Path(sys.executable).name.lower() != "pythonw.exe":
+        return False
+    # Only focus an existing window. Every new process still needs full validation.
+    allowed = set()
+    for host in (selection, selection.get("next_host")):
+        if not host:
+            continue
+        source = gold.parent / host["gold"]
+        binding = host["binding"] if host is not selection else host["canonical_host"]
+        if source.parent != gold.parent or source.resolve() != source:
+            return False
+        base = source.parent.parent / "isolated"
+        identity = binding["recovery_files"]["hmb-recovery-inventory.json"][:16]
+        if not re.fullmatch("[0-9a-f]{16}", identity):
+            return False
+        # A running Local may have received a pending package. Its verified
+        # window is still valid, even when the next launch needs another slot.
+        if binding.get("local_update_runtime"):
+            slots = [slot for slot in base.glob(f"L{identity}-*")
+                     if re.fullmatch(f"L{identity}-[0-9]+", slot.name)]
+        else:
+            slots = [base / identity]
+        for slot in slots:
+            exe = slot / "ai.griptape.nodes.desktop" / "current" / DESKTOP_EXE
+            if exe.resolve() == exe:
+                allowed.add(exe)
+    existing = _desktop_window(allowed)
+    if not existing:
+        return False
+    if login:
+        return True
+    release = receipt["source_manifest_sha256"]
+    if _session_window(existing, "loading." + release):
+        # Queue an open, never expose a transient connection failure. Recheck
+        # after posting so a simultaneous transition to ready cannot lose it.
+        if _session_window(existing, "open." + release, mark=True) and _session_window(existing, "loading." + release):
+            return True
+    if _session_window(existing, release):
+        return _show_editor(existing)
+    return False
+
+
+def _startup_status(log, current, started_at):
+    """Read this Desktop's startup only. These hints control visibility, never trust."""
+    try:
+        with log.open("rb") as stream:
+            stream.seek(max(0, os.fstat(stream.fileno()).st_size - 512 * 1024))
+            lines = stream.read().rpartition(b"\n")[0].decode("utf-8", "replace").splitlines()
+    except OSError:
+        return None
+    command = os.path.normcase(f"EngineService: Command: {current / PYTHON} -m griptape_nodes_app")
+    lower = started_at.astimezone().replace(tzinfo=None).isoformat(" ", timespec="milliseconds")
+    status = None
+    for line in lines:
+        if not line.startswith("[") or line[1:24] < lower:
+            continue
+        message = line.partition("]  ")[2]
+        if message.startswith(("__dirname:", "EngineService: Starting engine")):
+            status = None
+        elif message.startswith("EngineService: Command:"):
+            status = "starting" if os.path.normcase(message) == command else None
+        elif status and message.startswith(("EngineService: Engine process stopped",
+                                            "EngineService: Failed to start", "EngineService: Engine process exited")):
+            status = "failed"
+        elif status == "starting" and message.startswith("[GTN-ENGINE] ") and "Engine is ready to receive events" in message:
+            status = "engine"
+        elif (status == "engine" and message.startswith("[GTN-ENGINE] ")
+              and re.search(r"payload_type=(?:GetAllInfoForLibrary|LoadMetadataForAllLibraries)ResultSuccess,", message)):
+            # Media permission for the iframe is granted even when the parent
+            # never establishes its session. Require actual editor requests.
+            status = "editor"
+    return status
+
+
+def _startup_decision(status, elapsed, verified_for):
+    # A real failure or a sign-in prompt must remain reachable.
+    if status == "failed" or elapsed >= 90:
+        return "expose"
+    if verified_for is not None:
+        if status == "editor":
+            return "ready"
+        if verified_for >= 2.5 and status != "starting":
+            return "inspect"
+    if status is None and elapsed >= 12 and verified_for is None:
+        return "expose"
+    return "wait"
+
+
+def _check_editor_connection(match, *, ready_engine=None):
+    """One retry on the verified startup window. Never restart a stopped engine."""
+    shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    query = r"""
+$ErrorActionPreference='Stop'
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+$element = [System.Windows.Automation.AutomationElement]
+$scope = [System.Windows.Automation.TreeScope]::Descendants
+$window = $element::FromHandle([IntPtr]([long]$env:HMB_BOOT_HWND))
+$owner = [int]$env:HMB_BOOT_PID
+$retrySent = $false
+for ($i=0; $i -lt 20; $i++) {
+    if ($window.Current.ProcessId -ne $owner -or $window.Current.ClassName -ne 'Chrome_WidgetWin_1') {exit 1}
+    $buttons = @()
+    $failure = $false
+    $startupTitle = $false
+    $startupDetail = $false
+    $logs = $false
+    $manage = $false
+    $items = $window.FindAll($scope,[System.Windows.Automation.Condition]::TrueCondition)
+    foreach ($item in $items) {
+        $type = $item.Current.ControlType.ProgrammaticName
+        $name = $item.Current.Name
+        if ($type -eq 'ControlType.Document' -and $name -eq 'Griptape Nodes Editor') {exit 0}
+        if ($type -eq 'ControlType.Text' -and $name -eq "Can't reach your engine") {$failure=$true}
+        if ($type -eq 'ControlType.Text' -and $name -ceq 'Engine failed to start') {$startupTitle=$true}
+        if ($type -eq 'ControlType.Text' -and $name -ceq 'Something went wrong bringing the engine up. Check the logs for details.') {$startupDetail=$true}
+        if ($type -ne 'ControlType.Button') {continue}
+        if ($name -eq 'View logs') {$logs=$true}
+        if ($name -eq 'Manage engines') {$manage=$true}
+        if ($name -eq 'Try again' -and $item.Current.IsEnabled) {$buttons+=$item}
+    }
+    if (!$retrySent -and $logs -and $manage -and $buttons.Count -eq 1 -and ($failure -or $startupTitle)) {
+        if ($startupTitle) {
+            # Desktop can show a stale startup error while its own engine is
+            # already serving HMB. This button can also mean Start, so require
+            # our fresh ready log, verified registration and exact live child.
+            if ($failure -or !$startupDetail -or !$env:HMB_BOOT_ENGINE) {exit 1}
+            $children = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$owner AND Name='python.exe'" |
+                Where-Object { $_.ExecutablePath -eq $env:HMB_BOOT_ENGINE -and $_.CommandLine -match '\s-m\s+griptape_nodes_app(?:\s|$)' })
+            if ($children.Count -ne 1) {exit 1}
+        }
+        if ($window.Current.ProcessId -ne $owner -or $buttons[0].Current.Name -ne 'Try again') {exit 1}
+        $retrySent=$true
+        $buttons[0].GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+    }
+    Start-Sleep -Milliseconds 350
+}
+exit 1
+"""
+    try:
+        env = {key: value for key, value in os.environ.items() if key != _MCP_TOKEN}
+        env.update(HMB_BOOT_HWND=str(match[0]), HMB_BOOT_PID=str(match[1]),
+                   HMB_BOOT_ENGINE=str(ready_engine) if ready_engine is not None else "")
+        result = subprocess.run([str(shell), "-NoProfile", "-NonInteractive", "-Command", query],
+                                env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, timeout=12, creationflags=subprocess.CREATE_NO_WINDOW)
+        return result.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+class _WindowsTray:
+    """One notification-area icon owned by this GUI launcher, never by the engine."""
+    def __init__(self, executable, login):
+        import ctypes as c
+        from ctypes import wintypes as w
+
+        class Icon(c.Structure):
+            _fields_ = [("cbSize", w.DWORD), ("hWnd", w.HWND), ("uID", w.UINT), ("uFlags", w.UINT),
+                        ("uCallbackMessage", w.UINT), ("hIcon", w.HICON), ("szTip", w.WCHAR * 128),
+                        ("dwState", w.DWORD), ("dwStateMask", w.DWORD), ("szInfo", w.WCHAR * 256),
+                        ("uTimeout", w.UINT), ("szInfoTitle", w.WCHAR * 64), ("dwInfoFlags", w.DWORD),
+                        ("guidItem", c.c_byte * 16), ("hBalloonIcon", w.HICON)]
+
+        self.user = user = c.WinDLL("user32", use_last_error=True)
+        self.shell = shell = c.WinDLL("shell32", use_last_error=True)
+        proc = c.WINFUNCTYPE(c.c_ssize_t, w.HWND, w.UINT, w.WPARAM, w.LPARAM)
+        user.CreateWindowExW.restype = w.HWND
+        user.SetWindowLongPtrW.argtypes = [w.HWND, c.c_int, c.c_void_p]
+        user.SetWindowLongPtrW.restype = c.c_void_p
+        user.CallWindowProcW.argtypes = [c.c_void_p, w.HWND, w.UINT, w.WPARAM, w.LPARAM]
+        user.CallWindowProcW.restype = c.c_ssize_t
+        user.DestroyWindow.argtypes = [w.HWND]
+        user.DestroyIcon.argtypes = [w.HICON]
+        user.SetForegroundWindow.argtypes = [w.HWND]
+        user.CreatePopupMenu.restype = w.HMENU
+        user.AppendMenuW.argtypes = [w.HMENU, w.UINT, w.WPARAM, w.LPCWSTR]
+        user.TrackPopupMenu.argtypes = [w.HMENU, w.UINT, c.c_int, c.c_int, c.c_int, w.HWND, c.c_void_p]
+        user.DestroyMenu.argtypes = [w.HMENU]
+        shell.Shell_NotifyIconW.argtypes = [w.DWORD, c.POINTER(Icon)]
+        self.restart = user.RegisterWindowMessageW("TaskbarCreated")
+        self.rejoin = False
+        self.action = None
+        self.callback = proc(self._message)
+        self.item = item = Icon()
+        item.cbSize = c.sizeof(item)
+        item.uID, item.uCallbackMessage = 1, 0x8001
+        # A non-activating, never shown top-level window also receives Explorer restarts.
+        item.hWnd = user.CreateWindowExW(0x08000080, "STATIC", "HMB Griptape Tray", 0x80000000,
+                                        0, 0, 0, 0, None, None, None, None)
+        if not item.hWnd:
+            raise c.WinError()
+        try:
+            self.previous = user.SetWindowLongPtrW(item.hWnd, -4, self.callback)
+            small = w.HICON()
+            if not self.previous or not shell.ExtractIconExW(str(executable), 0, None, c.byref(small), 1) or not small:
+                raise OSError("Desktop tray icon unavailable")
+            item.hIcon = small.value
+            item.szTip = "HMB Griptape · 엔진 준비 중"
+            if not self._register_icon(login=login):
+                raise OSError("Windows notification area unavailable")
+            if not login:
+                self.notice("작업 환경을 준비하고 있습니다. 준비되면 편집기가 열립니다.")
+        except Exception:
+            self.close()
+            raise
+
+    def _register_icon(self, *, login=False):
+        # Explorer can start after the login shortcut. Never hide Desktop
+        # without an icon. A healthy shell completes on the very first call.
+        for attempt in range(41 if login else 6):
+            if attempt:
+                sleep(.2)
+            if self.notify(0):
+                return True
+        return False
+
+    def notify(self, operation, flags=7):
+        self.item.uFlags = flags  # NIF_MESSAGE | NIF_ICON | NIF_TIP
+        return self.shell.Shell_NotifyIconW(operation, self.item)
+
+    def notice(self, text):
+        self.item.szInfoTitle = "HMB Griptape"
+        self.item.szInfo = text
+        self.item.dwInfoFlags = 1 | 0x10  # NIIF_INFO | NIIF_NOSOUND
+        self.notify(1, 0x10)
+
+    def _message(self, hwnd, message, wp, lp):
+        import ctypes as c
+        from ctypes import wintypes as w
+        user = self.user
+        if self.restart and message == self.restart:
+            # TaskbarCreated also fires on DPI changes. Avoid blocking the
+            # shell broadcast or trying to add a duplicate icon.
+            self.rejoin = True
+            return 0
+        if message == self.item.uCallbackMessage and wp == self.item.uID:
+            if lp in (0x202, 0x405):  # left button up / balloon click
+                self.action = "open"
+            elif lp == 0x205:
+                point = w.POINT()
+                menu = user.CreatePopupMenu()
+                try:
+                    user.GetCursorPos(c.byref(point))
+                    user.AppendMenuW(menu, 0, 1, "Griptape 열기")
+                    user.AppendMenuW(menu, 0, 2, "시작 상태 보기")
+                    user.AppendMenuW(menu, 0x800, 0, None)
+                    user.AppendMenuW(menu, 0, 3, "종료…")
+                    user.SetForegroundWindow(hwnd)
+                    selected = user.TrackPopupMenu(menu, 0x102, point.x, point.y, 0, hwnd, None)
+                    self.action = {1: "open", 2: "expose", 3: "quit"}.get(selected)
+                finally:
+                    user.DestroyMenu(menu)
+            return 0
+        return user.CallWindowProcW(self.previous, hwnd, message, wp, lp)
+
+    def pump(self, ms):
+        import ctypes as c
+        from ctypes import wintypes as w
+        msg = w.MSG()
+        self.user.MsgWaitForMultipleObjects(0, None, False, ms, 0x4ff)
+        while self.user.PeekMessageW(c.byref(msg), None, 0, 0, 1):
+            self.user.TranslateMessage(c.byref(msg))
+            self.user.DispatchMessageW(c.byref(msg))
+        action, self.action = self.action, None
+        if self.rejoin:
+            self.rejoin = False
+            if not self.notify(1) and not self._register_icon() and action != "quit":
+                return "no-tray"
+        return action
+
+    def close(self):
+        self.notify(2)
+        if self.item.hIcon:
+            self.user.DestroyIcon(self.item.hIcon)
+        if getattr(self, "previous", None):
+            self.user.SetWindowLongPtrW(self.item.hWnd, -4, self.previous)
+        self.user.DestroyWindow(self.item.hWnd)
+
+
+class _LaunchPresentation:
+    """Keep the native Desktop reachable while the editor is actually connecting."""
+    def __init__(self, current, release, login):
+        import threading
+        self.current, self.release, self.login = current, release, login
+        self.process = self.started_at = None
+        self.verified = threading.Event()
+        self.failed = threading.Event()
+        self.initialized = threading.Event()
+        self.available = False
+        # Let the caller release the install/recovery locks as soon as startup
+        # finishes. The tray owner lives only as long as its own Desktop.
+        threading.Thread(target=self._run, name="HMB Desktop tray", daemon=False).start()
+        if not self.initialized.wait(10 if login else 3):
+            self.failed.set()
+            self.available = False
+
+    def _run(self):
+        tray = match = None
+        reveal_on_exit = False
+        try:
+            tray = _WindowsTray(self.current / DESKTOP_EXE, self.login)
+            if self.failed.is_set():
+                return
+            self.available = True
+            self.initialized.set()
+            while self.process is None:
+                if self.failed.wait(.02):
+                    return
+            reveal_on_exit = True
+            pending = None
+            while self.process.poll() is None:
+                match = _desktop_window({self.current / DESKTOP_EXE}, self.process.pid)
+                if match:
+                    break
+                pending = tray.pump(80) or pending
+            if not match or not _session_window(match, "loading." + self.release, mark=True):
+                return
+            self._present(tray, match, pending)
+            reveal_on_exit = False
+        except (OSError, AttributeError, ValueError):
+            # Shell unavailable, Explorer restarting, or an unsupported Desktop:
+            # never leave a hidden window without a way to restore it.
+            pass
+        finally:
+            self.initialized.set()
+            if reveal_on_exit and self.process.poll() is None and match:
+                _show_editor(match)
+            if tray:
+                tray.close()
+
+    def _present(self, tray, match, action=None):
+        import ctypes as c
+        from ctypes import wintypes as w
+        user = tray.user
+        hwnd = w.HWND(match[0])
+        requested = not self.login
+        log = Path(os.environ["APPDATA"]) / "Griptape Nodes/logs/main.log"
+        start = next_check = monotonic()
+        verified_at = status = probe = None
+        ready = False
+        try:
+            while self.process.poll() is None:
+                owner = w.DWORD()
+                user.GetWindowThreadProcessId(hwnd, c.byref(owner))
+                if owner.value != match[1]:
+                    return
+                if self.failed.is_set() or action == "no-tray":
+                    _show_editor(match)
+                    return
+                if action in ("quit", "expose"):
+                    ready = True
+                    _session_window(match, "loading." + self.release, clear=True)
+                    tray.item.szTip = "HMB Griptape"
+                    tray.notify(1)
+                    _show_editor(match)
+                    if action == "quit":
+                        # Only from an explicit tray menu click. Desktop owns
+                        # the unsaved-work prompt and graceful engine shutdown.
+                        user.PostMessageW(hwnd, 0x0010, 0, 0)
+                if ready:
+                    if action == "open":
+                        _show_editor(match)
+                    action = tray.pump(750)
+                    continue
+                if action == "open" or _session_window(match, "open." + self.release):
+                    requested = True
+                    if action == "open":
+                        tray.notice("엔진과 연결되면 열립니다. 시작 상태는 우클릭으로 볼 수 있습니다.")
+                if user.IsWindowVisible(hwnd):
+                    user.ShowWindowAsync(hwnd, 0)  # SW_HIDE, never minimize to the taskbar
+                now = monotonic()
+                if self.verified.is_set() and verified_at is None:
+                    verified_at = now
+                    next_check = now
+                if now >= next_check:
+                    hint = _startup_status(log, self.current, self.started_at)
+                    # Rotation or a busy 512 KiB tail may remove our command.
+                    # Never retain stale "starting" or "editor" across a gap.
+                    # Wait for registration, then inspect this PID's window.
+                    status = "untracked" if hint is None and status is not None else hint
+                    next_check = now + (.2 if verified_at is not None else .75)
+                decision = _startup_decision(status, now - start, None if verified_at is None else now - verified_at)
+                if decision == "inspect":
+                    if probe is None:
+                        import threading
+                        probe = []
+
+                        def inspect():
+                            if self.verified.is_set() and _startup_status(log, self.current, self.started_at) == "engine":
+                                probe.append(_check_editor_connection(match, ready_engine=self.current / PYTHON))
+                            else:
+                                probe.append(_check_editor_connection(match))
+
+                        threading.Thread(target=inspect, name="HMB editor check", daemon=True).start()
+                    if probe:
+                        decision = "ready" if probe[0] else "expose"
+                if decision == "expose":
+                    _show_editor(match)
+                    return
+                if decision == "ready":
+                    ready = True
+                    tray.item.szTip = "HMB Griptape · 준비 완료"
+                    if not tray.notify(1):
+                        _show_editor(match)
+                        return
+                    _session_window(match, "loading." + self.release, clear=True)
+                    if requested or _session_window(match, "open." + self.release):
+                        _show_editor(match)
+                    _session_window(match, "open." + self.release, clear=True)
+                action = tray.pump(80)
+        finally:
+            _session_window(match, "loading." + self.release, clear=True)
+            _session_window(match, "open." + self.release, clear=True)
+
+
+def _engine_running():
+    """Catch a child engine that is still shutting down after the last window."""
+    if os.name != "nt":
+        return False
+    import ctypes as c
+    from ctypes import wintypes as w
+
+    kernel = c.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.restype = w.HANDLE
+    kernel.CloseHandle.argtypes = [w.HANDLE]
+    kernel.QueryFullProcessImageNameW.argtypes = [w.HANDLE, w.DWORD, w.LPWSTR, c.POINTER(w.DWORD)]
+    pids = (w.DWORD * 8192)()
+    used = w.DWORD()
+    if not kernel.K32EnumProcesses(pids, c.sizeof(pids), c.byref(used)) or used.value >= c.sizeof(pids):
+        raise RuntimeError("Cannot check for a running Griptape engine.")
+    path = c.create_unicode_buffer(32768)
+    for pid in pids[:used.value // c.sizeof(w.DWORD)]:
+        if not pid or pid == os.getpid():
+            continue
+        handle = kernel.OpenProcess(0x1000, False, pid)
+        if not handle:
+            continue
+        try:
+            length = w.DWORD(len(path))
+            if kernel.QueryFullProcessImageNameW(handle, 0, path, c.byref(length)):
+                if path.value.lower().endswith((
+                    r"\ai.griptape.nodes.desktop\current\resources\engine-bundle\python\python.exe",
+                    r"\ai.griptape.nodes.desktop\current\resources\engine-bundle\python\pythonw.exe",
+                )):
+                    return True
+        finally:
+            kernel.CloseHandle(handle)
+    return False
 
 
 def _ensure_closed_hidden():
@@ -958,7 +1661,7 @@ def _ensure_closed_hidden():
     tasks = subprocess.check_output([str(Path(os.environ["SystemRoot"]) / "System32/tasklist.exe"),
                                      "/fi", f"IMAGENAME eq {DESKTOP_EXE}", "/fo", "csv", "/nh"],
                                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=10)
-    if f'"{DESKTOP_EXE}"'.encode("ascii") in tasks.lower():
+    if f'"{DESKTOP_EXE}"'.encode("ascii") in tasks.lower() or _engine_running():
         raise RuntimeError("Save your work and close the running Griptape Desktop before starting HMB.")
 
 
@@ -1002,7 +1705,8 @@ def _restore_official_link(verify, vendor, retained, original):
     verify(vendor)
 
 
-def launch_current(current, helper, editor_dist=None, *, local_updates=False, registration=None, isolated=False):
+def launch_current(current, helper, editor_dist=None, *, local_updates=False, registration=None,
+                   isolated=False, login=False, release=None):
     # Reuse the reviewed host helper's process and protocol checks. Velopack
     # requires the real executable inside its canonical current directory.
     checks = runpy.run_path(str(helper))
@@ -1022,16 +1726,20 @@ def launch_current(current, helper, editor_dist=None, *, local_updates=False, re
                 # Velopack can replace the engine before the editor loads.
                 # Never silently open production saves without the HMB UI.
                 if checks["pending_desktop_updates"](current):
+                    if isolated:
+                        # A download arrived between verification and launch.
+                        raise LibraryRegistrationError("Local 업데이트가 감지됐습니다. HMB를 다시 실행해 주세요.")
                     raise LocalDesktopReviewRequired("시작 시 자동 적용될 Desktop 업데이트가 있습니다.")
             else:
                 checks["ensure_no_pending_desktop_update"](current)
-        except LocalDesktopReviewRequired:
+        except (LocalDesktopReviewRequired, LibraryRegistrationError):
             raise
         except (OSError, ValueError, RuntimeError) as error:
             if isolated:
                 raise ValueError("The retained HMB host has an unapproved pending update.") from error
             raise DesktopUpgradeRequired(str(error)) from error
     env = dict(os.environ)
+    env.pop("HMB_TRAY_PREPARE_UNTIL", None)
     if isolated:
         env["PYTHONDONTWRITEBYTECODE"] = "1"
     if local_updates:
@@ -1044,8 +1752,28 @@ def launch_current(current, helper, editor_dist=None, *, local_updates=False, re
         env["GRIPTAPE_NODES_EDITOR_DIST"] = str(editor_dist or (current / EDITOR).parent)
     # In Local, inherited working directories must stay outside the directory Velopack replaces.
     working_dir = current.parent if local_updates else current
+    presentation = None
+
+    def start_desktop():
+        options = {}
+        if isolated and os.name == "nt":
+            # Electron forwards engine output. Keep it off the parent console
+            # without hiding the editor window or suppressing the file log.
+            options.update(creationflags=subprocess.CREATE_NO_WINDOW, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if presentation and presentation.available:
+                startup = subprocess.STARTUPINFO()
+                startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+                startup.wShowWindow = 0  # SW_HIDE only after the notification icon is registered
+                options["startupinfo"] = startup
+                if login:
+                    # Child-only, time-bounded hint. An engine restarted later
+                    # by this Electron process should use normal lazy imports.
+                    env["HMB_TRAY_PREPARE_UNTIL"] = str(monotonic() + 60)
+        return subprocess.Popen([str(current / DESKTOP_EXE)], cwd=working_dir, env=env, **options)
+
     if registration is None:
-        subprocess.Popen([str(current / DESKTOP_EXE)], cwd=working_dir, env=env)
+        start_desktop()
         return 0
     library, manifest_sha, tools = registration
     link_command = None
@@ -1060,8 +1788,13 @@ def launch_current(current, helper, editor_dist=None, *, local_updates=False, re
                     token = _desktop_mcp_token(env, tools)
                 if isolated:
                     link_command = _official_link_command(vendor)
+                if isolated and release and os.name == "nt" and Path(sys.executable).name.lower() == "pythonw.exe":
+                    presentation = _LaunchPresentation(current, release, login)
                 started_at = datetime.now(timezone.utc)
-                process = subprocess.Popen([str(current / DESKTOP_EXE)], cwd=working_dir, env=env)
+                process = start_desktop()
+                if presentation:
+                    presentation.started_at = started_at
+                    presentation.process = process
                 if use_auth:
                     auth = dict(desktop=process, current=current, token=token)
         except (OSError, ValueError, RuntimeError) as error:
@@ -1069,15 +1802,23 @@ def launch_current(current, helper, editor_dist=None, *, local_updates=False, re
         if editor_dist is not None or local_updates:
             try:
                 verify_running_hmb_library(library, env, started_at=started_at, **auth)
+                if isolated and release and os.name == "nt":
+                    match = _desktop_window({current / DESKTOP_EXE}, process.pid)
+                    if match:
+                        _session_window(match, release, mark=True)
+                if presentation:
+                    presentation.verified.set()
             except _DesktopClosedDuringStartup:
                 print("HMB registration check cancelled. Desktop was closed during startup.")
         return 0
     finally:
+        if presentation and not presentation.verified.is_set():
+            presentation.failed.set()
         if link_command is not None:
             _restore_official_link(checks["verify_protocol"], vendor, current.parent, link_command)
 
 
-def _shortcut_bytes(destination, home, gold, target, *, team=False):
+def _shortcut_bytes(destination, home, gold, target, *, team=False, login=False):
     """Create a real GUI shortcut. Retain Start-HMB.cmd for command-line audits only."""
     if destination.resolve() != destination or not destination.parent.is_dir():
         raise ValueError("The HMB shortcut location is missing or redirected.")
@@ -1096,6 +1837,10 @@ if (Test-Path -LiteralPath $env:HMB_DEST) {
 $link=$shell.CreateShortcut($env:HMB_TEMP)
 $link.TargetPath=$env:HMB_GUI
 $link.Arguments='-I -B "'+$env:HMB_RUNNER+'"'
+if ($env:HMB_LOGIN -eq '1') {
+    $link.Arguments+=' --prepare-tray'
+    $link.WindowStyle=1
+}
 $link.Description=$env:HMB_LINK_DESCRIPTION
 $link.WorkingDirectory=$env:HMB_HOME
 $link.IconLocation=$env:HMB_ICON+',0'
@@ -1108,12 +1853,49 @@ if ($check.TargetPath -ne $env:HMB_GUI -or $check.Arguments -ne $link.Arguments)
     with TemporaryDirectory(dir=destination.parent, prefix=".hmb-link-") as scratch:
         pending = Path(scratch) / SILENT
         env = dict(os.environ, HMB_DEST=str(destination), HMB_TEMP=str(pending), HMB_BATCH=str(home / STABLE),
-                   HMB_TEAM="1" if team else "0", HMB_LINK_DESCRIPTION="HMB verified Team launcher" if team else "HMB verified Local launcher",
+                   HMB_LOGIN="1" if login else "0", HMB_TEAM="1" if team else "0", HMB_LINK_DESCRIPTION="HMB verified Team launcher" if team else "HMB verified Local launcher",
                    HMB_GUI=str(gold / GUI_PYTHON), HMB_RUNNER=str(target / RUNNER), HMB_HOME=str(home),
                    HMB_HOSTS=str(home / "hosts") + os.sep, HMB_ICON=str(gold / DESKTOP_EXE))
         subprocess.run([str(powershell), "-NoProfile", "-NonInteractive", "-Command", script], env=env,
                        check=True, timeout=20, capture_output=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         return pending.read_bytes()
+
+
+def _legacy_local_shortcuts(home, programs):
+    """Only migrate exact HMB-owned links. Never redirect the vendor or Team shortcut."""
+    shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    check = r"""
+$ErrorActionPreference='Stop'
+$w=New-Object -ComObject WScript.Shell
+$desktop=[Environment]::GetFolderPath('Desktop')
+$taskbar=Join-Path $env:APPDATA 'Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar'
+$legacy=Join-Path $env:LOCALAPPDATA 'HMB\GriptapeLocal\Start-GriptapeLocal.cmd'
+$cmd=Join-Path $env:SystemRoot 'System32\cmd.exe'
+$hosts=Join-Path $env:HMB_HOME 'hosts\'
+$runner=Join-Path $env:HMB_HOME 'launchers\'
+$allowed=@('/d /c ""'+(Join-Path $env:HMB_HOME 'Start-HMB.cmd')+'""')
+if ((Test-Path -LiteralPath $legacy -PathType Leaf) -and
+    (Get-Content -LiteralPath $legacy -TotalCount 1) -eq '@rem HMB legacy Windows shortcut points to the approved Local launcher') {
+    $allowed+='/d /c ""'+$legacy+'""'
+}
+foreach ($folder in @($desktop,$env:HMB_PROGRAMS,$taskbar)) {
+    if (!$folder) {continue}
+    $file=Join-Path $folder 'Griptape Nodes.lnk'
+    if (!(Test-Path -LiteralPath $file -PathType Leaf)) {continue}
+    $link=$w.CreateShortcut($file)
+    if (($link.TargetPath -eq $cmd -and $allowed -contains $link.Arguments) -or
+        ($link.Description -ceq 'HMB verified Local launcher' -and
+         $link.TargetPath.StartsWith($hosts,[StringComparison]::OrdinalIgnoreCase) -and
+         $link.Arguments.StartsWith('-I -B "'+$runner,[StringComparison]::OrdinalIgnoreCase))) {
+        [Console]::WriteLine([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($file)))
+    }
+}
+"""
+    import base64
+    output = subprocess.check_output([str(shell), "-NoProfile", "-NonInteractive", "-Command", check],
+                                     env=dict(os.environ, HMB_HOME=str(home), HMB_PROGRAMS=str(programs)),
+                                     timeout=20, creationflags=subprocess.CREATE_NO_WINDOW)
+    return [Path(base64.b64decode(line, validate=True).decode()) for line in output.splitlines() if line]
 
 
 def _publish_launchers(contents):
@@ -1234,7 +2016,7 @@ def publish_team_launcher(library, team, previous, candidate, approved):
 
 def select(gold, library, archive=None, archive_sha256=None, *, all_versions=False, manifest=None,
            private_editor=False, local_updates=False, start_menu=False, next_gold=None, next_package=None,
-           next_preflight=None, next_desktop_evidence=None, standard=None):
+           next_preflight=None, next_desktop_evidence=None, standard=None, login_start=False):
     from hmb_review_upstream import REVIEWED_DESKTOP_COMPONENTS, REVIEWED_DESKTOP_SHA256
 
     gold, library = gold.absolute(), library.absolute()
@@ -1249,6 +2031,8 @@ def select(gold, library, archive=None, archive_sha256=None, *, all_versions=Fal
     transition = (next_gold, next_package, next_preflight, next_desktop_evidence, standard)
     if any(transition) and (not all(transition) or not local_updates):
         raise ValueError("A protected next host requires the package, completed checks, Desktop evidence and Standard Library.")
+    if login_start and not start_menu:
+        raise ValueError("Local sign-in preparation requires the protected Local Start menu entry.")
     if start_menu and (not local_updates or os.name != "nt"):
         raise ValueError("The Windows Start menu shortcut requires a protected Local launcher.")
     if manifest is None:
@@ -1289,6 +2073,7 @@ def select(gold, library, archive=None, archive_sha256=None, *, all_versions=Fal
             binding = private_editor_binding(gold, record)
             if local_updates:
                 _verify_baseline(gold, binding, receipt)
+                binding["local_update_runtime"] = True
                 _bind_isolated(gold, binding, receipt)
             else:
                 verify_private_editor(binding, receipt, gold)
@@ -1322,6 +2107,11 @@ def select(gold, library, archive=None, archive_sha256=None, *, all_versions=Fal
                 programs = Path(os.environ["APPDATA"]) / "Microsoft/Windows/Start Menu/Programs"
                 link = programs / "HMB Griptape Local.lnk"
                 contents[link] = _shortcut_bytes(link, home, gold, target)
+                startup = programs / "Startup/HMB Griptape Local.lnk"
+                if login_start or startup.exists():
+                    contents[startup] = _shortcut_bytes(startup, home, gold, target, login=True)
+                for legacy in _legacy_local_shortcuts(home, programs):
+                    contents[legacy] = contents[home / SILENT]
     _publish_launchers(contents)
     return stable
 
@@ -1331,12 +2121,17 @@ def launcher_identity(selection, implementation, baseline):
     return f"{label}-{sha256(implementation + baseline).hexdigest()[:16]}"
 
 
-def reviewed_selection():
+def _launcher_selection():
     selected = Path(__file__).resolve().parent
     baseline = (selected / SPEC).read_bytes()
     selection = json.loads(baseline)
     if selected.name != launcher_identity(selection, Path(__file__).read_bytes(), baseline):
         raise ValueError("The selected launcher's release record changed.")
+    return selected, selection
+
+
+def reviewed_selection():
+    selected, selection = _launcher_selection()
     if selection.get("mode") == "all":
         library = Path(selection["library"])
         try:
@@ -1411,15 +2206,50 @@ def recover_selected_desktop():
     print(json.dumps(result, ensure_ascii=True))
 
 
-def run_selected(*, verify_only=False):
+def _login_start():
+    """Yield to the official installer's per-library transaction on sign-in."""
+    import ctypes as c
+    from ctypes import wintypes as w
+
+    _, selection = _launcher_selection()
+    if not _local_updates(selection) or not selection.get("isolated"):
+        raise ValueError("Sign-in preparation requires the protected Local launcher.")
+    key = sha256(selection["library"].lower().encode("utf-8")).hexdigest().upper()
+    kernel = c.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateMutexW.restype = w.HANDLE
+    kernel.CloseHandle.argtypes = kernel.ReleaseMutex.argtypes = [w.HANDLE]
+    handle = kernel.CreateMutexW(None, True, r"Local\HMB_GP_Production.Install." + key)
+    already_owned = c.get_last_error() == 183  # ERROR_ALREADY_EXISTS
+    if not handle:
+        raise c.WinError()
+    try:
+        if already_owned:
+            return 0
+        try:
+            _ensure_closed_hidden()
+        except RuntimeError:
+            # Windows restored an application or an update is still exiting.
+            return 0
+        return run_selected(login=True)
+    finally:
+        if not already_owned:
+            kernel.ReleaseMutex(handle)
+        kernel.CloseHandle(handle)
+
+
+def run_selected(*, verify_only=False, login=False, restart=False):
     version, selection, gold, interpreter, receipt = reviewed_selection()
+    if login and (not selection.get("isolated") or not _local_updates(selection) or verify_only):
+        raise ValueError("Sign-in preparation requires the protected Local launcher.")
     if selection.get("mode") == "all":
         binding = selection["canonical_host"]
         helper = approved_helper(binding, gold, interpreter)
-        local_updates = selection.get("local_updates", False)
+        local_updates = _local_updates(selection)
         registration = approved_registration(selection, receipt)
         if selection.get("isolated"):
             if not verify_only:
+                if not restart and _resume_editor(selection, gold, receipt, login=login):
+                    return 0
                 _ensure_closed_hidden()
                 # A second invocation must not mistake a live first-launch
                 # marker for a crash and start the previous environment.
@@ -1428,7 +2258,7 @@ def run_selected(*, verify_only=False):
                     raise ValueError("The protected launcher lock helper changed.")
                 with runpy.run_path(str(guard))["_exclusive_recovery"](gold.parent.parent):
                     _ensure_closed_hidden()
-                    return _run_protected(selection, gold, receipt, registration, verify_only=False)
+                    return _run_protected(selection, gold, receipt, registration, verify_only=False, login=login)
             _run_protected(selection, gold, receipt, registration, verify_only=True)
         else:
             try:
@@ -1497,10 +2327,16 @@ if __name__ == "__main__":
         parser = argparse.ArgumentParser(description=__doc__)
         actions = parser.add_mutually_exclusive_group()
         actions.add_argument("--verify-only", action="store_true")
+        actions.add_argument("--prepare-tray", action="store_true")
+        actions.add_argument("--restart-after-quit", action="store_true")
         actions.add_argument("--restore-approved", action="store_true")
         actions.add_argument("--reset-update-download", action="store_true")
         args = parser.parse_args()
         try:
+            if args.prepare_tray:
+                sys.exit(_login_start())
+            if args.restart_after_quit:
+                sys.exit(run_selected(restart=True))
             if args.reset_update_download:
                 print(json.dumps(reset_local_update_downloads(), ensure_ascii=False))
                 sys.exit(0)
@@ -1521,6 +2357,7 @@ if __name__ == "__main__":
     parser.add_argument("--private-editor", action="store_true")
     parser.add_argument("--local-updates", action="store_true")
     parser.add_argument("--start-menu", action="store_true", help="Update the owned HMB Griptape Local GUI shortcut")
+    parser.add_argument("--login-start", action="store_true", help="Prepare Local in the Windows notification area at sign-in")
     parser.add_argument("--next-gold", type=Path, help="Reviewed newer HMB host for the next launch")
     parser.add_argument("--next-package", type=Path)
     parser.add_argument("--next-preflight", type=Path)

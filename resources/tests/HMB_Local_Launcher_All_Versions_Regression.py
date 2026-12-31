@@ -431,6 +431,7 @@ class LocalLauncherAllVersionsTests(unittest.TestCase):
             start.assert_called_once()
             self.assertEqual(start.call_args.args, (current, self.desktop_entry, (self.gold / launcher.EDITOR).parent))
             self.assertTrue(start.call_args.kwargs["isolated"])
+            self.assertIs(start.call_args.kwargs["local_updates"], True)
             self.assertEqual(start.call_args.kwargs["registration"][0], self.library)
             self.assertNotEqual(current.parent, self.vendor)
             (self.gold / launcher.GUI_PYTHON).write_bytes(b"Wrong GUI interpreter")
@@ -440,7 +441,7 @@ class LocalLauncherAllVersionsTests(unittest.TestCase):
         self.assertEqual(pending.read_bytes(), b"Preserve pending update")
 
     @unittest.skipUnless(os.name == "nt", "Windows retained Desktop host")
-    def test_isolation_preserves_protocol_disables_only_local_updater_and_has_no_console(self):
+    def test_team_disables_updater_and_uses_no_console_handles(self):
         runner, _, current, _ = self.select_protected()
         import runpy
         checks = runpy.run_path(str(self.desktop_entry))
@@ -448,6 +449,7 @@ class LocalLauncherAllVersionsTests(unittest.TestCase):
         original = os.environ.get("GTN_DESKTOP_DISABLE_UPDATES")
         with (mock.patch.object(runner.runpy, "run_path", return_value=checks),
               mock.patch.object(runner.subprocess, "check_output", return_value=b"") as check,
+              mock.patch.object(runner, "_engine_running", return_value=False),
               mock.patch.object(runner.subprocess, "Popen") as start):
             runner.launch_current(current, self.desktop_entry, (self.gold / launcher.EDITOR).parent, isolated=True)
         checks["verify_protocol"].assert_called_once_with(self.vendor)
@@ -455,6 +457,376 @@ class LocalLauncherAllVersionsTests(unittest.TestCase):
         self.assertEqual(start.call_args.args[0], [str(current / launcher.DESKTOP_EXE)])
         self.assertEqual(start.call_args.kwargs["env"]["GTN_DESKTOP_DISABLE_UPDATES"], "1")
         self.assertEqual(os.environ.get("GTN_DESKTOP_DISABLE_UPDATES"), original)
+        self.assertEqual(start.call_args.kwargs["creationflags"], runner.subprocess.CREATE_NO_WINDOW)
+        for handle in ("stdin", "stdout", "stderr"):
+            self.assertEqual(start.call_args.kwargs[handle], runner.subprocess.DEVNULL)
+
+    @unittest.skipUnless(os.name == "nt", "Windows retained Desktop host")
+    def test_local_and_team_protected_update_policy_and_pending_isolation(self):
+        runner, spec, current, receipt = self.select_protected()
+        binding = spec["canonical_host"]
+        team_binding = dict(binding)
+        team_binding.pop("local_update_runtime")
+        team = dict(spec, team={}, canonical_host=team_binding)
+        stable, _ = runner.isolated_runtime(self.gold, team_binding, receipt, prepare=True)
+        self.assertNotEqual(current, stable)
+        with (mock.patch.object(runner, "launch_current", return_value=0) as start,
+              mock.patch.object(runner, "_ensure_closed_hidden")):
+            for selection, expected, updates in ((spec, current, True), (team, stable, False)):
+                runner._run_protected(selection, self.gold, receipt, mock.sentinel.reg, verify_only=False)
+                self.assertEqual(start.call_args.args[0], expected)
+                self.assertIs(start.call_args.kwargs["local_updates"], updates)
+        import runpy
+        checks = runpy.run_path(str(self.desktop_entry))
+        checks["verify_protocol"] = mock.Mock()
+        with (mock.patch.dict(os.environ, {"GTN_DESKTOP_DISABLE_UPDATES": "1"}),
+              mock.patch.object(runner.runpy, "run_path", return_value=checks),
+              mock.patch.object(runner, "_ensure_closed_hidden"),
+              mock.patch.object(runner.subprocess, "Popen") as start):
+            runner.launch_current(current, self.desktop_entry, (self.gold / launcher.EDITOR).parent,
+                                  isolated=True, local_updates=True)
+            options = start.call_args.kwargs
+            self.assertNotIn("GTN_DESKTOP_DISABLE_UPDATES", options["env"])
+            self.assertEqual(os.environ["GTN_DESKTOP_DISABLE_UPDATES"], "1")
+            self.assertEqual(options["cwd"], current.parent)
+            self.assertEqual(options["creationflags"], runner.subprocess.CREATE_NO_WINDOW)
+            self.assertEqual(options["stdout"], runner.subprocess.DEVNULL)
+        package = current.parent / "packages/test-full.nupkg"
+        package.parent.mkdir()
+        with ZipFile(package, "w") as archive:
+            archive.writestr("test.nuspec", "<package><metadata><version>0.36.0</version>"
+                             "<id>ai.griptape.nodes.desktop</id><mainExe>test.exe</mainExe></metadata></package>")
+        before = digest(package.read_bytes())
+        restored, _ = runner.isolated_runtime(self.gold, binding, receipt, prepare=True)
+        self.assertNotIn(restored, (current, stable))
+        self.assertEqual(runner._isolated_root(self.gold, binding, for_reset=True), current.parent)
+        self.assertEqual(before, digest(package.read_bytes()))
+        self.assertEqual(runner.isolated_runtime(self.gold, team_binding, receipt)[0], stable)
+        (restored / "sq.version").write_text("<package><metadata><version>0.37.0</version></metadata></package>")
+        fresh, _ = runner.isolated_runtime(self.gold, binding, receipt, prepare=True)
+        self.assertNotIn(fresh, (restored, current, stable))
+        self.assertEqual(runner.desktop_version(restored), "0.37.0")
+
+    def test_tray_recovery_waits_for_explorer_without_hiding_permanently(self):
+        tray = object.__new__(launcher._WindowsTray)
+        tray.notify = mock.Mock(return_value=True)
+        with mock.patch.object(launcher, "sleep") as wait:
+            self.assertTrue(tray._register_icon(login=True))
+            wait.assert_not_called()
+            tray.notify.side_effect = [False] * 16 + [True]
+            self.assertTrue(tray._register_icon(login=True))
+            self.assertGreaterEqual(sum(c.args[0] for c in wait.call_args_list), 3)
+            wait.reset_mock()
+            tray.notify.side_effect = None
+            tray.notify.return_value = False
+            self.assertFalse(tray._register_icon(login=True))
+            self.assertLessEqual(sum(c.args[0] for c in wait.call_args_list), 9)
+            self.assertTrue(all(c == mock.call(0) for c in tray.notify.call_args_list))
+
+    @unittest.skipUnless(os.name == "nt", "Windows shell messages")
+    def test_tray_recovery_rejoins_after_explorer_restart_outside_the_callback(self):
+        tray = object.__new__(launcher._WindowsTray)
+        tray.restart, tray.action = 999, "open"
+        tray.user = mock.Mock()
+        tray.user.PeekMessageW.return_value = 0
+        tray.notify = mock.Mock(side_effect=[False, False, True])
+        with mock.patch.object(launcher, "sleep") as wait:
+            tray._message(1, tray.restart, 0, 0)
+            tray.notify.assert_not_called()
+            self.assertEqual(tray.pump(0), "open")
+            self.assertTrue(wait.called)
+            self.assertIsNone(tray.pump(0))
+            tray.notify.side_effect = None
+            tray.notify.return_value = False
+            tray._message(1, tray.restart, 0, 0)
+            self.assertEqual(tray.pump(0), "no-tray")
+            tray.action = "quit"
+            tray._message(1, tray.restart, 0, 0)
+            self.assertEqual(tray.pump(0), "quit")
+
+    @unittest.skipUnless(os.name == "nt", "Windows tray presentation")
+    def test_tray_recovery_checks_owned_window_after_log_rotation(self):
+        import threading
+        from ctypes import cast, POINTER, wintypes as w
+
+        log = self.directory / "Griptape Nodes/logs/main.log"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        begin = datetime.now(timezone.utc) - timedelta(seconds=60)
+        def entry(message):
+            stamp = (begin + timedelta(seconds=1)).astimezone().replace(tzinfo=None)
+            return f"[{stamp.isoformat(' ', timespec='milliseconds')}] [info]  {message}\n"
+        command = entry(f"EngineService: Command: {self.current / launcher.PYTHON} -m griptape_nodes_app")
+        reply = (entry("[GTN-ENGINE] Engine is ready to receive events") +
+                 entry("[GTN-ENGINE] payload_type=GetAllInfoForLibraryResultSuccess,"))
+        for first, rotated, connected in ((command, reply, True),
+                                          (command, command + "x" * (513 * 1024) + "\n" + reply, False),
+                                          (command + reply, "", False)):
+            log.write_text(first, encoding="utf-8")
+            state = object.__new__(launcher._LaunchPresentation)
+            state.login, state.release = True, "test"
+            state.started_at, state.current = begin, self.current
+            state.failed, state.verified = threading.Event(), threading.Event()
+            state.process = mock.Mock()
+            state.process.poll.side_effect = [None] * 5 + [0]
+            tray = mock.Mock()
+            def owner(hwnd, address):
+                cast(address, POINTER(w.DWORD))[0] = 34
+            tray.user.GetWindowThreadProcessId.side_effect = owner
+            def step(ms):
+                if tray.pump.call_count == 1:
+                    log.write_text(rotated, encoding="utf-8")
+                elif tray.pump.call_count == 2:
+                    state.verified.set()
+            tray.pump.side_effect = step
+            def run_check(*, target, **kwargs):
+                self.assertTrue(state.verified.is_set())
+                self.assertGreaterEqual(tray.pump.call_count, 3)
+                return mock.Mock(start=target)
+            with (mock.patch.object(launcher, "_session_window", return_value=False),
+                  mock.patch.object(launcher, "_show_editor") as show,
+                  mock.patch.object(launcher, "_check_editor_connection", return_value=connected) as probe,
+                  mock.patch.object(launcher, "monotonic", side_effect=(0, 1, 15, 30, 33, 40)),
+                  mock.patch.object(threading, "Thread", side_effect=run_check)):
+                state._present(tray, (12, 34))
+                probe.assert_called_once_with((12, 34))
+                self.assertEqual(show.call_count, int(not connected))
+                tray.user.PostMessageW.assert_not_called()
+
+    def test_tray_waits_for_this_engine_and_preserves_real_failures(self):
+        log = self.directory / "main.log"
+        current = self.current
+        begin = datetime.now(timezone.utc) - timedelta(seconds=50)
+        def entry(seconds, message):
+            at = (begin + timedelta(seconds=seconds)).astimezone().replace(tzinfo=None)
+            return f"[{at.isoformat(' ', timespec='milliseconds')}] [info]  {message}\n"
+        command = f"EngineService: Command: {current / launcher.PYTHON} -m griptape_nodes_app"
+        ready = "[GTN-ENGINE] │ Engine is ready to receive events │"
+        permission = "[Permissions] Granting 'media' to http://127.0.0.1:8126"
+        connected = "[GTN-ENGINE]                     payload_type=GetAllInfoForLibraryResultSuccess,"
+        def status(text):
+            log.write_text(text, encoding="utf-8")
+            return launcher._startup_status(log, current, begin)
+        old = entry(-80, command) + entry(-43, ready) + entry(-42, connected)
+        self.assertIsNone(status(old))
+        start = old + entry(1, command)
+        self.assertEqual(status(start), "starting")
+        self.assertEqual(status(start + entry(31.729, ready)), "engine")
+        half = start + entry(31.729, ready) + entry(32.3, permission)
+        self.assertEqual(status(half), "engine")
+        ok = half + entry(33, connected)
+        self.assertEqual(status(ok), "editor")
+        self.assertEqual(status(ok + entry(33, "EngineService: Engine process stopped")), "failed")
+        self.assertIsNone(status(ok + entry(33, "EngineService: Command: different.exe")))
+        decision = launcher._startup_decision
+        for seconds in (0, 10, 24.72, 29.71, 30, 31.22, 31.41, 31.729, 36.18, 57.16, 89):
+            self.assertEqual(decision("starting", seconds, None), "wait")
+            self.assertEqual(decision("editor", seconds, None), "wait")
+            self.assertEqual(decision("editor", seconds, 0), "ready")
+            self.assertEqual(decision("failed", seconds, None), "expose")
+        self.assertEqual(decision("engine", 33, .1), "wait")
+        self.assertEqual(decision("engine", 35, 3), "inspect")
+        self.assertEqual(decision(None, 13, None), "expose")
+        self.assertEqual(decision(None, 13, .1), "wait")
+        self.assertEqual(decision(None, 16, 3), "inspect")
+        self.assertEqual(decision("untracked", 20, None), "wait")
+        self.assertEqual(decision("untracked", 90, 5), "expose")
+        self.assertEqual(decision("starting", 90, None), "expose")
+
+    @unittest.skipUnless(os.name == "nt", "Desktop connection recovery uses Windows UI Automation")
+    def test_only_retry_the_owned_running_engine_connection_once(self):
+        # Execute the actual selector and retry loop against a fake window. No
+        # real handle is resolved and no desktop button can be invoked.
+        import subprocess
+        with mock.patch.object(launcher.subprocess, "run") as run:
+            run.return_value.returncode = 0
+            self.assertTrue(launcher._check_editor_connection((12, 34)))
+            args = run.call_args.args[0]
+            self.assertEqual(run.call_args.kwargs["creationflags"], subprocess.CREATE_NO_WINDOW)
+            self.assertNotIn(launcher._MCP_TOKEN, run.call_args.kwargs["env"])
+            self.assertFalse(run.call_args.kwargs["env"]["HMB_BOOT_ENGINE"])
+            self.assertTrue(launcher._check_editor_connection((12, 34), ready_engine=self.current / launcher.PYTHON))
+            self.assertEqual(run.call_args.kwargs["env"]["HMB_BOOT_ENGINE"], str(self.current / launcher.PYTHON))
+        probe = args[-1]
+        resolve = "$window = $element::FromHandle([IntPtr]([long]$env:HMB_BOOT_HWND))"
+        self.assertIn(resolve, probe)
+        probe = probe.replace(resolve, "$window = $fixture").replace("Start-Sleep -Milliseconds 350", "")
+        probe = probe.replace("exit 1", "return 1").replace("exit 0", "return 0")
+        script = r"""
+$ErrorActionPreference='Stop'
+$env:HMB_BOOT_PID='34'
+function Item($type, $name, $enabled=$true) {
+    $obj=[pscustomobject]@{Current=@{ControlType=@{ProgrammaticName="ControlType.$type"}; Name=$name; IsEnabled=$enabled}}
+    $obj | Add-Member ScriptMethod GetCurrentPattern {return $this}
+    $obj | Add-Member ScriptMethod Invoke {$script:clicks++}
+    return $obj
+}
+function Get-CimInstance {
+    if ($case -eq 'stopped') {return}
+    $target=if ($case -eq 'wrongEngine') {'D:\Other\python.exe'} else {$env:HMB_BOOT_ENGINE}
+    $child=[pscustomobject]@{ExecutablePath=$target; CommandLine=('"' + $target + '" -m griptape_nodes_app')}
+    $child
+    if ($case -eq 'duplicateEngine') {$child}
+}
+function Check {
+""" + probe + r"""
+}
+foreach ($case in 'recovered','persistent','engine','auth','version','foreign','multiple','disabled','partial','editor','staleStartup','noDetail','wrongEngine','stopped','duplicateEngine','persistentStartup') {
+    $script:clicks=0
+    $env:HMB_BOOT_ENGINE=if ($case -eq 'engine') {''} else {'D:\HMB\python.exe'}
+    $fixture=[pscustomobject]@{Current=@{ProcessId=34; ClassName='Chrome_WidgetWin_1'}}
+    if ($case -eq 'foreign') {$fixture.Current.ProcessId=35}
+    $fixture | Add-Member ScriptMethod FindAll {
+        if ($case -eq 'editor' -or ($case -in 'recovered','staleStartup' -and $script:clicks)) {
+            return Item Document 'Griptape Nodes Editor'
+        }
+        $titles=@{engine='Engine failed to start'; auth='Sign in'; version='Update required'}
+        $title=if ($titles.ContainsKey($case)) {$titles[$case]} else {"Can't reach your engine"}
+        if ($case -in 'staleStartup','noDetail','wrongEngine','stopped','duplicateEngine','persistentStartup') {
+            $title=$titles.engine
+        }
+        Item Text $title
+        if ($title -eq $titles.engine -and $case -ne 'noDetail') {
+            Item Text 'Something went wrong bringing the engine up. Check the logs for details.'
+        }
+        Item Button 'View logs'
+        if ($case -ne 'partial') {Item Button 'Manage engines'}
+        Item Button 'Try again' ($case -ne 'disabled')
+        if ($case -eq 'multiple') {Item Button 'Try again'}
+    }
+    $result=Check
+    if ($script:clicks -ne [int]($case -in 'recovered','persistent','staleStartup','persistentStartup') -or
+        $result -ne [int]($case -notin 'recovered','editor','staleStartup')) {throw "$case result=$result clicks=$script:clicks"}
+}
+"""
+        result = subprocess.run([*args[:-1], script], capture_output=True, timeout=20,
+                                creationflags=subprocess.CREATE_NO_WINDOW)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    @unittest.skipUnless(os.name == "nt", "Windows notification area")
+    def test_tray_only_auto_opens_for_manual_or_requested_launch(self):
+        import threading
+        from ctypes import cast, POINTER, wintypes as w
+        for login, requested in ((True, False), (True, True), (False, False)):
+            state = object.__new__(launcher._LaunchPresentation)
+            state.login, state.release = login, "test"
+            state.started_at, state.current = datetime.now(timezone.utc), self.current
+            state.failed, state.verified = threading.Event(), threading.Event()
+            state.process = mock.Mock()
+            state.process.poll.side_effect = [None, None, None, 0]
+            tray = mock.Mock()
+            def owner(hwnd, address):
+                cast(address, POINTER(w.DWORD))[0] = 34
+            tray.user.GetWindowThreadProcessId.side_effect = owner
+            tray.user.IsWindowVisible.return_value = True
+            def step(ms):
+                self.assertFalse(show.called)
+                state.verified.set()
+                tray.pump.side_effect = None
+            tray.pump.side_effect = step
+            tray.pump.return_value = None
+            def prop(match, key, **kw):
+                return requested and key.startswith("open.")
+            with (mock.patch.object(launcher, "_session_window", side_effect=prop),
+                  mock.patch.object(launcher, "_show_editor") as show,
+                  mock.patch.object(launcher, "_startup_status", side_effect=("starting", "editor"))):
+                state._present(tray, (12, 34))
+                self.assertEqual(show.call_count, int(not login or requested))
+                self.assertTrue(tray.user.ShowWindowAsync.called)
+                self.assertTrue(all(call.args[1] == 0 for call in tray.user.ShowWindowAsync.call_args_list))
+                tray.user.PostMessageW.assert_not_called()
+
+    @unittest.skipUnless(os.name == "nt", "Windows retained Desktop host")
+    def test_login_tray_and_verified_gui_resume(self):
+        runner, spec, current, receipt = self.select_protected()
+        with (mock.patch.object(runner.sys, "executable", str(self.gold / launcher.GUI_PYTHON)),
+              mock.patch.object(runner, "_desktop_window", return_value=(12, 34)) as window,
+              mock.patch.object(runner, "_session_window", side_effect=lambda match, key: not key.startswith("loading.")) as session,
+              mock.patch.object(runner, "_show_editor", return_value=True) as show,
+              mock.patch.object(runner, "_ensure_closed_hidden"),
+              mock.patch.object(runner, "launch_current", return_value=0) as start):
+            self.assertEqual(runner.run_selected(), 0)
+            window.assert_called_once_with({current / runner.DESKTOP_EXE})
+            show.assert_called_once_with((12, 34))
+            self.assertEqual(runner.run_selected(login=True), 0)
+            show.assert_called_once()
+            start.assert_not_called()
+            team_binding = dict(spec["canonical_host"])
+            team_binding.pop("local_update_runtime")
+            team = dict(spec, team={}, canonical_host=team_binding)
+            self.assertTrue(runner._resume_editor(team, self.gold, receipt, login=False))
+            self.assertNotIn(current / runner.DESKTOP_EXE, window.call_args.args[0])
+            before = show.call_count
+            session.side_effect = [True, True, True]
+            self.assertTrue(runner._resume_editor(spec, self.gold, receipt, login=False))
+            self.assertEqual(show.call_count, before)
+            session.assert_any_call((12, 34), "open." + receipt["source_manifest_sha256"], mark=True)
+            session.side_effect = [True, True, False, True]
+            self.assertTrue(runner._resume_editor(spec, self.gold, receipt, login=False))
+            self.assertEqual(show.call_count, before + 1)
+            session.side_effect = None
+            session.return_value = False
+            self.assertFalse(runner._resume_editor(spec, self.gold, receipt, login=False))
+            with (mock.patch.object(runner, "_ensure_closed_hidden", side_effect=RuntimeError("still running")),
+                  mock.patch.object(runner, "_resume_editor") as resume):
+                for restart in (True, False):
+                    resume.return_value = False
+                    with self.assertRaisesRegex(RuntimeError, "still running"):
+                        runner.run_selected(restart=restart)
+                resume.assert_called_once()
+                start.assert_not_called()
+            window.return_value = None
+            self.assertEqual(runner.run_selected(login=True), 0)
+            self.assertTrue(start.call_args.kwargs["login"])
+            self.assertTrue(start.call_args.kwargs["local_updates"])
+            with self.assertRaisesRegex(ValueError, "Sign-in"):
+                runner.run_selected(login=True, verify_only=True)
+
+    @unittest.skipUnless(os.name == "nt", "Windows install transaction")
+    def test_sign_in_yields_to_install_and_pending_exit(self):
+        import ctypes
+        runner, spec, _, _ = self.select_protected()
+        key = digest(spec["library"].lower().encode("utf-8")).upper()
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.CreateMutexW.restype = ctypes.c_void_p
+        with (mock.patch.object(runner, "_ensure_closed_hidden") as closed,
+              mock.patch.object(runner, "run_selected", return_value=0) as run):
+            mutex = kernel.CreateMutexW(None, True, "Local\\HMB_GP_Production.Install." + key)
+            self.assertTrue(mutex)
+            try:
+                self.assertEqual(runner._login_start(), 0)
+                run.assert_not_called()
+                closed.assert_not_called()
+            finally:
+                kernel.ReleaseMutex(ctypes.c_void_p(mutex))
+                kernel.CloseHandle(ctypes.c_void_p(mutex))
+            closed.side_effect = RuntimeError("another session")
+            self.assertEqual(runner._login_start(), 0)
+            run.assert_not_called()
+            closed.side_effect = None
+            self.assertEqual(runner._login_start(), 0)
+            run.assert_called_once_with(login=True)
+        with (mock.patch.object(runner.subprocess, "check_output", return_value=b""),
+              mock.patch.object(runner, "_engine_running", return_value=True)):
+            with self.assertRaisesRegex(RuntimeError, "running"):
+                runner._ensure_closed_hidden()
+
+    def test_bulk_hashes_cover_small_large_and_empty_files(self):
+        folder = self.home / "integrity"
+        folder.mkdir(parents=True)
+        files = {}
+        for i in range(266):
+            path = folder / str(i)
+            content = b"x" * ([0, 1, 262143, 262144, 334455][i] if i < 5 else 17)
+            path.write_bytes(content)
+            files[path.name] = digest(content)
+        launcher._verify_runtime_tree(folder, files)
+        for i in (0, 2, 3, 4, 265):
+            path = folder / str(i)
+            data = path.read_bytes()
+            path.write_bytes(b"y" * max(1, len(data)))
+            with self.assertRaisesRegex(ValueError, "file changed"):
+                launcher._verify_runtime_tree(folder, files)
+            path.write_bytes(data)
 
     @unittest.skipUnless(os.name == "nt", "Windows retained Desktop host")
     def test_retained_sdk_change_and_unapproved_library_are_blocked(self):
@@ -493,6 +865,7 @@ class LocalLauncherAllVersionsTests(unittest.TestCase):
             start.assert_not_called()
             self.assertEqual(run(), 0)
             self.assertEqual(start.call_args.args[0], candidate)
+            self.assertIs(start.call_args.kwargs["local_updates"], True)
             self.assertFalse(marker.exists())
             self.assertEqual(run(), 0)
             self.assertEqual([call.args[0] for call in start.call_args_list], [candidate, candidate, self.gold])
@@ -759,6 +1132,31 @@ class LocalLauncherAllVersionsTests(unittest.TestCase):
         prefix = stamp.isoformat(timespec="milliseconds").replace("+00:00", "Z") + " | stdout | "
         return log, started, [prefix + line + "\n" for line in lines]
 
+    def test_ordered_log_binds_engine_path_time_and_latest_launch(self):
+        log, started, lines = self.session_fixture()
+        main = log.parent.parent / "main.log"
+        manifest = self.library / "griptape-nodes-library.json"
+        prefix = (started + timedelta(seconds=1)).astimezone().strftime("[%Y-%m-%d %H:%M:%S.000] [info]  ")
+        command = f"{prefix}EngineService: Command: {self.current / launcher.PYTHON} -m griptape_nodes_app\n"
+        stop = prefix + "EngineService: Engine process stopped\n"
+        output = "".join(prefix + "[GTN-ENGINE] " + line.split(" | stdout | ")[1] for line in lines)
+
+        def ready(contents, since=started):
+            main.write_text(contents, encoding="utf-8")
+            return launcher._ordered_desktop_registration(main, manifest, "1.0.88", since, self.current)
+
+        self.assertTrue(ready(command + output))
+        self.assertFalse(ready(command + output.rstrip()))
+        self.assertIsNone(ready(command + output + stop))
+        self.assertIsNone(ready(command + output, started + timedelta(seconds=2)))
+        self.assertIsNone(ready(command.replace("python.exe", "other.exe") + output))
+        self.assertFalse(ready(command + output + stop + command))
+        for invalid in ("(FLAWED)", "(DISABLED)"):
+            with self.assertRaises(launcher.LibraryRegistrationError):
+                ready(command + output.replace("(GOOD)", invalid))
+        with self.assertRaises(launcher.LibraryRegistrationError):
+            ready(command + output.replace("v1.0.88", "v1.0.89"))
+
     def test_desktop_034_early_divider_requires_exact_adjacent_records(self):
         log, started, lines = self.session_fixture()
         manifest = self.library / "griptape-nodes-library.json"
@@ -847,6 +1245,20 @@ class LocalLauncherAllVersionsTests(unittest.TestCase):
 
         self.assertTrue(ready(records))
         self.assertFalse(ready(records.replace(banner, "")))
+        for sequence in ([good, status, head, folder, filename], [status, head, good, folder, filename]):
+            observed = "".join([divider, *sequence, divider, banner])
+            self.assertTrue(ready(observed))
+            self.assertFalse(ready(observed.replace(banner, "")))
+            for invalid in (
+                observed.replace(good, ""), observed.replace(good, good + good),
+                observed.replace("No problems detected.", "Failed."),
+                observed.replace("v1.0.96", "v1.0.95"), observed.replace(head, head.replace("stdout", "stderr")),
+                observed.replace("qa_hmb", "qa_old"), observed.replace(divider, "", 1),
+                observed.replace(good, good.replace(prefix, "2001-01-01T00:00:00Z | stdout | ")),
+                observed.replace(status, prefix + "• Loading Griptape\\n" + status),
+            ):
+                with self.assertRaises(launcher.LibraryRegistrationError):
+                    ready(invalid)
         for label, invalid in {
             "other root": records.replace("qa_hmb", "qa_old"),
             "other directory": records.replace("Nodes", "Cache", 1),
@@ -984,6 +1396,35 @@ class LocalLauncherAllVersionsTests(unittest.TestCase):
                 launcher.run_interactive(verify_only=True)
             notify.assert_not_called()
             repair.assert_not_called()
+
+    @unittest.skipUnless(os.name == "nt", "Windows hidden sign-in")
+    def test_only_hidden_login_can_prepare_shot_classes(self):
+        checks = {"verify_protocol": mock.Mock()}
+        registration = (self.library, "a" * 64, {"ensure_hmb_registration": mock.Mock(
+            side_effect=lambda *_args, **_kwargs: nullcontext({"status": "ready"}))})
+        key = "HMB_TRAY_PREPARE_UNTIL"
+        with (mock.patch.dict(os.environ, {key: "stale"}),
+              mock.patch.object(launcher.runpy, "run_path", return_value=checks),
+              mock.patch.object(launcher.sys, "executable", str(self.current / "pythonw.exe")),
+              mock.patch.object(launcher, "_ensure_closed_hidden"),
+              mock.patch.object(launcher, "_official_link_command", return_value=None),
+              mock.patch.object(launcher, "_desktop_mcp_token", return_value="fixture"),
+              mock.patch.object(launcher, "verify_running_hmb_library"),
+              mock.patch.object(launcher, "_desktop_window", return_value=None),
+              mock.patch.object(launcher, "_LaunchPresentation") as presentation,
+              mock.patch.object(launcher.subprocess, "Popen") as start):
+            for login, available in ((True, True), (True, False), (False, True), (False, False)):
+                presentation.return_value.available = available
+                before = launcher.monotonic()
+                launcher.launch_current(self.current, self.desktop_entry, isolated=True, local_updates=True,
+                                        registration=registration, login=login, release="fixture")
+                child = start.call_args.kwargs["env"]
+                if login and available:
+                    self.assertTrue(before + 60 <= float(child[key]) <= launcher.monotonic() + 60)
+                    self.assertEqual(start.call_args.kwargs["startupinfo"].wShowWindow, 0)
+                else:
+                    self.assertNotIn(key, child)
+                self.assertEqual(os.environ[key], "stale")
 
     def test_local_registration_uses_authenticated_mcp_on_both_reviewed_hosts(self):
         checks = {"ensure_desktop_closed": mock.Mock(), "verify_protocol": mock.Mock()}

@@ -1387,7 +1387,8 @@ assert.match(
   "VideoPicker must release the local pending state when Python does not acknowledge READ.",
 );
 assert.match(videoSource, /const action = processPid > 0 \? "stop_read" : "cancel_pending";/);
-assert.match(videoSource, /Pending operation cancelled before an external process PID existed\./);
+assert.match(videoSource, /target_action_id: target\.id/, "Stop must target the acknowledged READ, including requests without a process PID.");
+assert.match(videoSource, /container\.__hmbStoppingReadKey === target\.key/, "A second click must not submit another cancellation.");
 
 assert.match(videoSource, /const HMB_DEFAULT_NODE_WIDTH = 1600;/, "Picker must start at the requested 1600px width.");
 assert.match(videoSource, /const HMB_DEFAULT_NODE_HEIGHT = 1200;/, "Picker must retain the 1200px expanded default height.");

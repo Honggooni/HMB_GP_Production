@@ -380,7 +380,7 @@ assert.doesNotMatch(
 );
 assert.match(
   renderSource,
-  /videoNumberOptions\(state, item\.binding_video_slots\[pickIndex\]\)/,
+  /videoNumberOptions\(state, item\.binding_video_slots\[pickIndex\], deferVideos\)/,
   "Initial rendering must build video-number options from current active state.",
 );
 

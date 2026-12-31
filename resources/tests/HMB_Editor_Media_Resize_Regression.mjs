@@ -215,12 +215,21 @@ try {
     siblings.append(mounts[1].element,mounts[2].element);
     if (!mounts.every(({element})=>hinted(element)) || hinted(peer))
       throw Error('Incorrect overview layer selection');
+    const generator = document.createElement('div');
+    generator.className = 'react-flow__node';
+    siblings.append(generator);
+    const releaseGenerator = bind(generator,'HMBSeedanceGeneration');
+    const generatorLayer = hinted(generator);
     for(let repeat=0; repeat<10; repeat++) {
       viewport.setAttribute('data-hmb-detail','');
+      if (hinted(generator)) throw Error('Generator retained a layer at detail zoom');
       if (mounts.some(({element})=>hinted(element))) throw Error('Layer retained at detail zoom');
       viewport.removeAttribute('data-hmb-detail');
       if (!mounts.every(({element})=>hinted(element))) throw Error('Overview did not recover');
     }
+    if (generatorLayer !== hinted(generator)) throw Error('Generator overview changed after zoom');
+    releaseGenerator();
+    generator.remove();
     for(const mount of mounts.slice(0,3)) mount.element.remove();
     if (mounts.slice(3).some(({element})=>hinted(element))) throw Error('Overview retained below threshold');
     for (const mount of mounts) mount.release();

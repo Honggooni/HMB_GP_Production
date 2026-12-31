@@ -16,8 +16,43 @@ sys.path.insert(0, os.environ.get("HMB_IMAGE_ASSET_TEST_ROOT", str(ROOT)))
 import HMBImageAssetLibrary as library
 from _hmb_legacy_shared_media import (
     _commit_direct_loaders, _commit_images, _direct_loader_bindings, _locate_direct_loaders, _locate_images,
+    finish_saved_image_dimensions, stage_saved_image_dimensions,
 )
 from _hmb_workflow_migration import restore_current_flow_ui
+
+
+def check_dimension_capture():
+    node = SimpleNamespace()
+    row = {"source_uid": "a", "path": r"D:\missing\Original.PNG", "width": 640, "height": 360}
+    state = {"assets": [row], "padding": "x" * 65536}
+    wire = json.dumps(state)
+    expected = {("a", "d:/missing/original.png"): (640, 360)}
+    with patch.object(json, "loads", wraps=json.loads) as decode:
+        stage_saved_image_dimensions(node, wire)
+        parsed = library._parse_mapping(wire)
+        finish_saved_image_dimensions(node, wire, parsed)
+        parsed["assets"][0]["width"] = 0
+        assert decode.call_count == 1
+        assert node._hmb_pending_image_dimensions_wire is None
+        assert node._hmb_legacy_saved_image_dimensions == expected
+    # Modified setter inputs, an omitted setter and two successive requests
+    # must all retain the original, unnormalized dimensions.
+    stage_saved_image_dimensions(node, wire)
+    finish_saved_image_dimensions(node, wire + " ", parsed)
+    assert node._hmb_legacy_saved_image_dimensions == expected
+    stage_saved_image_dimensions(node, wire)
+    finish_saved_image_dimensions(node)
+    assert node._hmb_legacy_saved_image_dimensions == expected
+    stage_saved_image_dimensions(node, wire)
+    stage_saved_image_dimensions(node, {"assets": [dict(row, width=720)]})
+    finish_saved_image_dimensions(node, wire, parsed)
+    assert list(node._hmb_legacy_saved_image_dimensions.values()) == [(720, 360)]
+    stage_saved_image_dimensions(node, "{" + " " * 65536)
+    finish_saved_image_dimensions(node, wire, {})
+    stage_saved_image_dimensions(node, json.dumps(dict(state, assets=None)))
+    finish_saved_image_dimensions(node)
+    assert list(node._hmb_legacy_saved_image_dimensions.values()) == [(720, 360)]
+    assert node._hmb_pending_image_dimensions_wire is None
 
 
 def check_local_selection(folder):
@@ -296,6 +331,7 @@ def check_restore(folder):
 
 
 with tempfile.TemporaryDirectory(prefix="hmb-legacy-wires-") as temp:
+    check_dimension_capture()
     check_local_selection(Path(temp).resolve())
     check_direct_reference(Path(temp).resolve())
     check_restore(Path(temp).resolve())

@@ -8,6 +8,7 @@ import logging
 from pathlib import Path
 import re
 import secrets
+import sys
 from stat import S_ISREG
 from tempfile import TemporaryDirectory
 import threading
@@ -65,6 +66,18 @@ _SUFFIXES = {
     "audio": {".wav", ".mp3", ".flac", ".m4a", ".aac", ".aif", ".aiff", ".ogg"},
 }
 _LOG = logging.getLogger(__name__)
+
+
+def _shot_agent_module():
+    # The SDK imports a node under a dynamic name. Follow the current
+    # registration on each lookup so a hot reload cannot pin an old Agent.
+    agent = _registered_node_class("HMBAgentLibrary")
+    if agent is not None:
+        module = sys.modules.get(agent.__module__)
+        if module is not None and getattr(module, "HMBAgentLibrary", None) is agent:
+            return module
+    import HMBAgentLibrary
+    return HMBAgentLibrary
 
 
 def _text(value: Any, limit: int) -> str:
@@ -758,9 +771,8 @@ class HMBAnalysisAgent(DataNode):
                 self._default_model = None
             slot = copy.deepcopy(self._slots.get(_scope(channel, shot), _default_slot()))
         try:
-            from HMBAgentLibrary import get_same_shot_analysis_model_label
-
-            default_model = get_same_shot_analysis_model_label(owner, channel_uuid=channel, shot_uuid=shot)
+            default_model = _shot_agent_module().get_same_shot_analysis_model_label(
+                owner, channel_uuid=channel, shot_uuid=shot)
         except (ImportError, AnalysisError):
             default_model = None
         sources = []
@@ -1372,10 +1384,10 @@ class HMBAnalysisAgent(DataNode):
         model_config = None
         model_digest = ""
         if not model:
-            from HMBAgentLibrary import get_same_shot_analysis_model
             from _hmb_reference_analysis import analysis_model_settings_digest
 
-            model_config = get_same_shot_analysis_model(owner, channel_uuid=channel, shot_uuid=shot, kind=slot["kind"])
+            model_config = _shot_agent_module().get_same_shot_analysis_model(
+                owner, channel_uuid=channel, shot_uuid=shot, kind=slot["kind"])
             model = model_config.model
             model_digest = analysis_model_settings_digest(model_config)
         cached = slot["result"]

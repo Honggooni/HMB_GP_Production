@@ -131,6 +131,21 @@ class LargeWorldPatternTests(unittest.TestCase):
                 mock.patch.object(runner, "_projected_surface_group", return_value="patternSG"):
             group, row, projection = runner._world_projected_pattern_group(
                 "LargePattern", pattern, "|Environment", ["|Environment|SkyShape"], directory, 5.0)
+            # Original shares Mask projection geometry but owns its shaders and restoration.
+            created = []
+            original_scene = SceneAPI(bounds, scale)
+            with mock.patch.object(runner, "cmds", original_scene):
+                original_group, original_row, original_projection = runner._world_projected_pattern_group(
+                    "LargePattern", pattern, "|Environment", ["|Environment|SkyShape"], directory, 5.0,
+                    projection_nodes=created)
+            self.assertEqual(original_scene.attributes, scene.attributes)
+            self.assertEqual(original_scene.connections, scene.connections)
+            self.assertEqual(original_scene.positions, scene.positions)
+            self.assertIsNone(original_group)
+            self.assertEqual((original_row, original_projection), (row, projection))
+            self.assertIn(projection, created)
+            self.assertIn(row["anchor_node"], created)
+            self.assertIn(row["scale_compensator_node"], created)
         self.assertEqual(group, "patternSG")
         self.assertTrue(projection)
         self.assertEqual(row["world_bounds"], list(bounds))

@@ -2545,6 +2545,32 @@ if (!dualPlaywright || !fs.existsSync(dualBrowserPath)) {
     const catalogEvidence = await searchPage.evaluate(async ({ mainUri, bridgeUri }) => {
       const main = await import(mainUri), bridge = await import(bridgeUri);
       let container = document.querySelector("#assets");
+      {
+        const root = container.parentElement;
+        const pair = root.appendChild(document.createElement('div'));
+        pair.innerHTML = '<div data-stack-row><div data-parameter-name="HMB_IMAGE_ASSET_THUMBNAIL_PATCH"><div></div></div></div>' +
+          '<div class="absolute left-0 right-0 pointer-events-none" style="visibility:hidden"><div><div data-parameter-name="HMB_IMAGE_ASSET_THUMBNAIL_PATCH"><div></div></div></div></div>';
+        const registry = bridge.hmbImageAssetThumbnailPatchBridgeRegistry();
+        const runtime = "stack-pair";
+        const mounts = [...pair.querySelectorAll('[data-parameter-name] > div')];
+        const mount = el => bridge.default(el,{value:{runtime_instance_id:runtime},onChange(){}});
+        for (const index of [0,1]) {
+          const old = window.getComputedStyle;
+          let reads = 0;
+          try {
+            window.getComputedStyle = (...args) => { reads++; return old(...args); };
+            const handles = [];
+            handles[index] = mount(mounts[index]);
+            handles[1-index] = mount(mounts[1-index]);
+            const live = () => {const r=registry.get(runtime);return r.bridgeOwners.get(r.bridgeToken).container};
+            if (live() !== mounts[0] || reads) throw Error("The native bridge pair forced layout or selected its measuring copy");
+            handles[0].cleanup();
+            if (live() !== mounts[1]) throw Error("Sole measuring carrier did not take over");
+            handles[1].cleanup();
+          } finally { window.getComputedStyle = old; }
+        }
+        pair.remove();
+      }
       const pixel = document.createElement("canvas").toDataURL("image/png");
       const base = main.hmbNormalizeImageAssetState({
         project_root: "C:/fixture/Project", project_uid: "catalog-project", project_cache_uid: "catalog-cache",

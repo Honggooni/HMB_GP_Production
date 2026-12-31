@@ -210,6 +210,35 @@ if picker.DataNode.__module__ == "_hmb_gp_production_common":
             boot = probe._picker_state()
             assert boot["maya_available"] is boot["blender_available"] is bool(expected)
 
+    # Only the boot display probe is shared, for Pickers joining the same load.
+    runtime = SimpleNamespace(workflow_id="restoring")
+    node = SimpleNamespace(engine=SimpleNamespace(current_workflow_or_none=lambda: runtime))
+    loading = SimpleNamespace(is_loading_workflow=lambda: True)
+    with (patch.dict(sys.modules, {"griptape_nodes.retained_mode.managers.workflow.loading": loading}),
+          patch.object(picker, "_PICKER_BOOT_PROBE", SimpleNamespace()),
+          patch.object(picker.time, "monotonic", return_value=10.0) as clock,
+          patch.object(picker.os, "getcwd", return_value="C:/initial") as cwd,
+          patch.object(picker, "_find_mayabatch", return_value=Path("maya.exe")) as maya,
+          patch.object(picker, "_find_blender", return_value=None) as blender):
+        for _ in range(5):
+            assert picker._picker_boot_executables(node) == (Path("maya.exe"), None)
+        assert maya.call_count == blender.call_count == 1
+        clock.return_value += 2.1
+        picker._picker_boot_executables(node)
+        runtime.workflow_id = "another"
+        picker._picker_boot_executables(node)
+        cwd.return_value = "C:/other"
+        picker._picker_boot_executables(node)
+        with patch.dict(picker.os.environ, {"MAYA_LOCATION": "test-override"}):
+            picker._picker_boot_executables(node)
+            with patch.object(picker, "_find_blender", return_value=Path("new.exe")):
+                assert picker._picker_boot_executables(node)[1] == Path("new.exe")
+        assert maya.call_count == 6 and blender.call_count == 5
+        loading.is_loading_workflow = lambda: False
+        picker._picker_boot_executables(node)
+        picker._picker_boot_executables(node)
+        assert maya.call_count == 8 and blender.call_count == 7
+
     first = picker.HMBVideoPickerLibrary(name="picker_geometry_first")
     second = picker.HMBVideoPickerLibrary(
         name="picker_geometry_second",

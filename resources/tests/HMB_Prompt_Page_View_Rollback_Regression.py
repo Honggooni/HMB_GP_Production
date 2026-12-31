@@ -240,6 +240,46 @@ class PromptPageViewRollback(unittest.TestCase):
                     node._hmb_check_locked_prompt_documents(state)
             select.assert_called_once()
 
+    def test_prepared_pages_normalize_visible_body_once_and_isolate_every_archive(self):
+        node, state = fixture()
+        state["images"][0]["label"] = "active"
+        archived = deepcopy(state)
+        archived["shot"] = deepcopy(ROWS[1])
+        archived["images"][0]["label"] = "second"
+        state["shot_documents"] = prompt._store_prompt_shot_document(archived)["shot_documents"]
+        node._hmb_write_merged_prompt_state(prompt._json_dumps(state))
+        original = deepcopy(node._current_state())
+        normalized = prompt._normalize_state(original)
+        expected = [prompt._select_prompt_shot_document(deepcopy(normalized), row) for row in ROWS]
+        seen = []
+        normalize = prompt._normalize_state
+        active_reads = []
+
+        def validate(raw):
+            if raw.get("shot", {}).get("shot_uuid") == ROWS[0]["shot_uuid"]:
+                active_reads.append(True)
+            return normalize(raw)
+
+        def route(view, selected, **kwargs):
+            seen.append(selected)
+            selected["shot_documents"]["sentinel"] = "private"
+            selected["images"][0]["label"] += "!"
+            selected["image_asset"]["shot_catalog"].clear()
+            return selected, [], [], False, False
+
+        with (mock.patch.object(prompt, "_normalize_state", side_effect=validate),
+              mock.patch.object(prompt.HMBPromptLibrary, "_apply_exact_shot_routes",
+                                autospec=True, side_effect=route)):
+            node._hmb_prepare_prompt_shot_views()
+        self.assertEqual(len(active_reads), 1)
+        self.assertEqual(len(seen), len(ROWS))
+        for page, prior in zip(seen, expected):
+            prior["shot_documents"]["sentinel"] = "private"
+            prior["images"][0]["label"] += "!"
+            prior["image_asset"]["shot_catalog"].clear()
+            self.assertEqual(page, prior)
+        self.assertEqual(node._current_state(), original)
+
     def test_prepared_display_views_preserve_registered_owner_and_picker_authoring_archive(self):
         node, state = fixture()
         key = prompt._prompt_document_key(state["shot"])
@@ -252,6 +292,8 @@ class PromptPageViewRollback(unittest.TestCase):
         observed = []
 
         def route(view, selected, **kwargs):
+            self.assertIs(kwargs.get("already_normalized"), True)
+            self.assertEqual(selected, prompt._normalize_state(selected))
             observed.append((view is not node,
                 getattr(view, "_hmb_execution_registered_owner", None) is node))
             # This real helper consumes its shared record only for a canonical

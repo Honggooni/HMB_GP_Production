@@ -74,6 +74,7 @@ try {
       latest.images = Array.from({length: imageRows}, (_, index) => ({...structuredClone(first),
         slot: index + 1, token: `@image${index + 1}`, name: `IMAGE_${String(index + 1).padStart(2, '0')}`,
         label: index ? `Image ${shot.number}/${index + 1}` : first.label,
+        ...(imageRows === 50 && !baseline ? {color_picks: ['Green', 'Pink', 'Blue'].slice(0, 1 + index % 3)} : {}),
         owner: index ? `Target ${shot.number}/${index + 1} {literal}` : first.owner}));
       latest.text[key] = `Original ${shot.number} 한글 {literal} 0 OFF`;
       expected.set(shot.shot_uuid, latest.text[key]);
@@ -289,9 +290,15 @@ try {
       };
       const extent = listFor(0).scrollHeight;
       const first = await open(1);
+      const rowHeights = list => [...list.querySelectorAll('.source-row.image[data-index]')].map(row => row.offsetHeight);
+      const stagedHeights = rowHeights(first);
+      if (new Set(stagedHeights).size !== 2) throw Error('Expected both compact and three-binding rows');
       if (!staged(first) || first.scrollHeight !== extent) throw Error('Dense image staging changed the list extent or did not run');
       document.body.dispatchEvent(new KeyboardEvent('keydown', {key: 'Tab', bubbles: true}));
       if (staged(first)) throw Error('Tab could skip deferred image fields');
+      if (rowHeights(first).some((height, i) => height !== stagedHeights[i])) {
+        throw Error('Revealing mixed binding counts moved the image controls');
+      }
       const keyboard = await open(2, false);
       if (staged(keyboard)) throw Error('Keyboard or assistive activation hid image controls');
       const ime = await open(3);
@@ -658,6 +665,7 @@ try {
         throw Error(`Recovery publication changed archived fields for ${shot.shot_uuid}`);
       }
     }
+    let suspendedNavigationMs;
     if (!baseline) {
       const retainedShot = active();
       const rebased = structuredClone(latest);
@@ -672,10 +680,14 @@ try {
         throw Error('Pending Shot crossed into a replacement catalog publisher');
       }
       const raf = window.requestAnimationFrame;
+      const beforeSuspension = publications;
+      const startSuspended = performance.now();
       window.requestAnimationFrame = () => 0;
       try {
         host.querySelector(`[data-prompt-shot="${shots[3].shot_uuid}"]`).click();
         await waitFor(() => active() === shots[3].shot_uuid && latest.shot.shot_uuid === shots[3].shot_uuid);
+        suspendedNavigationMs = performance.now() - startSuspended;
+        if (publications !== beforeSuspension + 1) throw Error('Suspended navigation must publish exactly once');
       } finally {
         window.requestAnimationFrame = raf;
       }
@@ -755,7 +767,7 @@ try {
     }
     const sorted = [...durations].sort((a, b) => a - b);
     const median = (sorted[19] + sorted[20]) / 2;
-    return {shots: 5, image_rows_per_shot: imageRows, switch_frames_ms: switchFrames, initial_preparation: firstMount, first_other_visit: firstVisit, lazy_heavy: lazy, burst_selections: 40, burst_activations: burstActivations, burst_publications: burstPublications, acknowledged_selections: 10, pure_navigation_work: pure, first_visit_sync_ms: firstVisitSyncMs, first_visit_full_snapshots_before_publish: firstVisitFullSnapshotsBeforePublish, median_click_ms: median, max_click_ms: max, full_snapshots_during_click: fullSnapshotsDuringClick, transport_rollback_checks: 2, burst_clicks_ms: durations, frame_separated_clicks_ms: acknowledgedDurations, synchronous_layout_reads: layoutReads, per_shot_dirty_edit: 5, save_reopen_checks: 5, deleted_replaced_restored_uuid: true, publications, scroll_checks:18, immediate_run_scroll_checks:1, immediate_run_scroll_px:afterFlush, rapid_scroll_switches:46, focus_caret_checks:5, legacy_scroll_checks:6, stale_scroll_ack_checks:1, post_scroll_save_reopen_checks:5, deferred_cleanup_checks:1, native_measurement: nativeMeasurement, passed: true};
+    return {shots: 5, image_rows_per_shot: imageRows, suspendedNavigationMs, switch_frames_ms: switchFrames, initial_preparation: firstMount, first_other_visit: firstVisit, lazy_heavy: lazy, burst_selections: 40, burst_activations: burstActivations, burst_publications: burstPublications, acknowledged_selections: 10, pure_navigation_work: pure, first_visit_sync_ms: firstVisitSyncMs, first_visit_full_snapshots_before_publish: firstVisitFullSnapshotsBeforePublish, median_click_ms: median, max_click_ms: max, full_snapshots_during_click: fullSnapshotsDuringClick, transport_rollback_checks: 2, burst_clicks_ms: durations, frame_separated_clicks_ms: acknowledgedDurations, synchronous_layout_reads: layoutReads, per_shot_dirty_edit: 5, save_reopen_checks: 5, deleted_replaced_restored_uuid: true, publications, scroll_checks:18, immediate_run_scroll_checks:1, immediate_run_scroll_px:afterFlush, rapid_scroll_switches:46, focus_caret_checks:5, legacy_scroll_checks:6, stale_scroll_ack_checks:1, post_scroll_save_reopen_checks:5, deferred_cleanup_checks:1, native_measurement: nativeMeasurement, passed: true};
   }, {imageRows, baseline});
   receipt.structure = await page.evaluate(async () => {
     const widget = await import('/widget.js');

@@ -302,6 +302,17 @@ try:
         stored = json.loads(json.dumps(state))
         return asset_library._merge_import_input(stored, [imported_value] if values is None else values)[0]
 
+    # The deserialization path receives an already-normalized catalog.
+    # It must exactly reproduce the live merger without editing the input.
+    for restored in (asset_library._normalize_state(sw12_state), imported_state):
+        before = deepcopy(restored)
+        fast, _ = asset_library._merge_import_input(restored, [imported_value], restored_catalog=True)
+        assert fast == replay(restored)
+        assert restored == before
+        fast["shot_routing"]["shots"][0]["selected_source_uids"].clear()
+        fast["assets"][0]["selected"] = False
+        assert restored == before
+
     assert replay(imported_state)["shot_routing"] == imported_state["shot_routing"]
     removed = deepcopy(imported_state)
     removed["shot_routing"]["shots"][0]["selected_source_uids"] = []

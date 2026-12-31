@@ -169,6 +169,71 @@ try {
     await settle(); checkVisible(await measure(), shotCount, "Late host write after settled frames");
   };
 
+  // The integrated canvas mounts all widgets, then echoes the current props
+  // before any browser paint. Keep input, the restore snapshot and the hidden
+  // measuring copy ready now, but do not flush layout halfway through that turn.
+  for (const action of ["echo", "replace", "cleanup", "deleted", "detach", "expand", "measuring"]) {
+    await page.goto(origin); await page.waitForFunction(() => window.ready);
+    const batch = await page.evaluate(async ({action, initial, latest}) => {
+      const shell = document.getElementById("shell"), host = document.getElementById("widget");
+      shell.dataset.hmbSizeFloor = "HMBVideoPickerLibrary";
+      host.classList.add("widget-container");
+      const mirror = document.getElementById("measurement").appendChild(document.createElement("div"));
+      const sizing = window.widget.default(mirror, {value:initial});
+      let reads = 0, ready = 0, announcedHeight;
+      const rect = shell.getBoundingClientRect.bind(shell);
+      shell.getBoundingClientRect = () => { reads++; return rect(); };
+      const height = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "offsetHeight").get;
+      Object.defineProperty(shell, "offsetHeight", {get() { reads++; return height.call(this); }});
+      document.addEventListener("hmb-color-lut-header-ready", ({detail}) => {
+        if (detail.container !== host) return;
+        ready++;
+        announcedHeight = shell.style.height;
+      });
+      window.mountPicker(initial);
+      window.controller.update({value:initial});
+      const saved = host.__hmbVideoPickerExpandedGeometry?.properties.height.value;
+      const immediate = host.querySelectorAll(".compact-shot-row").length;
+      if (action === "echo") window.controller.update({value:latest});
+      if (action === "replace") {
+        window.controller.cleanup();
+        host.replaceChildren(); // WidgetLoader clears the host before mounting its successor.
+        window.mountPicker(latest);
+      }
+      if (action === "cleanup") window.controller.cleanup();
+      if (action === "deleted") host.__hmbVideoPickerDeleted = true;
+      if (action === "detach") shell.remove();
+      if (action === "expand") window.widget.hmbSetVideoPickerHybridView(host, true);
+      if (action === "measuring") document.getElementById("measurement").appendChild(host);
+      const before = {reads, ready, saved, immediate, mirror:mirror.firstElementChild.style.height};
+      await Promise.resolve();
+      const compact = host.querySelectorAll(".compact-shot-row").length;
+      const first = {reads, ready, announcedHeight, compact, shellHeight:shell.style.height};
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const settledHeight = shell.style.height;
+      if (action !== "cleanup") window.controller.cleanup();
+      sizing.cleanup();
+      return {before, first, settledHeight};
+    }, {action, initial:{...stateFor(1, 0),expanded_node_size:{width:1790,height:1330}},
+      latest:{...stateFor(5, 0),state_revision:2}});
+    assert.equal(batch.before.reads, 0, action + ": mount and immediate echo forced shell layout.");
+    assert.equal(batch.before.ready, 0, action + ": exposed a pre-fit native header.");
+    assert.equal(batch.before.saved, "1330px");
+    assert.equal(batch.before.immediate, 1);
+    if (action === "echo" || action === "replace") {
+      assert.equal(batch.before.mirror, expectedHeight(5) + "px");
+      assert.equal(batch.first.compact, 5);
+      assert.equal(batch.first.ready, 1);
+      assert.equal(batch.first.announcedHeight, expectedHeight(5) + 72 + "px");
+      assert.equal(batch.settledHeight, batch.first.announcedHeight);
+    } else {
+      assert.equal(batch.first.reads, 0, action + ": a retired fit measured the shell.");
+      assert.equal(batch.first.ready, 0, action + ": a retired fit announced readiness.");
+      assert.equal(batch.first.shellHeight, "");
+      assert.equal(batch.settledHeight, "", action + ": a later frame resized the retired shell.");
+    }
+  }
+
   for (let shotCount = 1; shotCount <= 5; shotCount += 1) {
     for (const assetCount of [0, 1, 2, 10]) {
       const state = stateFor(shotCount, assetCount);

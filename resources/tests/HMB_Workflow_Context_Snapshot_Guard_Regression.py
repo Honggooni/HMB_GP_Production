@@ -3,6 +3,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import gc
+import json
 from pathlib import Path
 import sys
 import threading
@@ -13,9 +14,10 @@ import weakref
 ROOT=Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 tree=ast.parse((ROOT/"_hmb_library_bootstrap.py").read_text("utf-8"))
-names={"_guard_context_snapshot_request","after_context_snapshot","after_workflow_load","before_create","_check_request"}
+names={"_picker_snapshot_override","_guard_context_snapshot_request","after_context_snapshot","after_workflow_load","before_create","_check_request"}
 methods=[item for owner in tree.body if isinstance(owner,ast.ClassDef) for item in owner.body
          if isinstance(item,(ast.FunctionDef,ast.AsyncFunctionDef)) and item.name in names]
+methods += [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "_picker_file_value"]
 serial=tuple(type(name,(),{}) for name in ("SerializeFlowToCommandsRequest","SerializeNodeToCommandsRequest","SerializeSelectedNodesToCommandsRequest"))
 save=tuple(type(name,(),{}) for name in ("SaveWorkflowRequest","SaveWorkflowFileFromSerializedFlowRequest","SaveSubflowToWorkflowRequest"))
 loads=(type("RunWorkflowWithCurrentStateRequest",(),{}),type("DeserializeFlowFromCommandsRequest",(),{}))
@@ -38,7 +40,9 @@ class SnapshotGuardTests(unittest.TestCase):
         sys.modules[migration.__name__]=migration
         generic=ModuleType("griptape_nodes.retained_mode.events.generic_events");generic.GenericResultFailure=Failure
         sys.modules[generic.__name__]=generic
-        namespace={"Any":object,"sys":sys,"weakref":weakref,"_LOAD_TYPES":loads,"_SERIALIZE_TYPES":serial,"_SAVE_TYPES":save,
+        namespace={"Any":object,"sys":sys,"json":json,"_LIBRARY_NAME":"HMB_GP_Production",
+            "node_events":SimpleNamespace(SerializeNodeToCommandsRequest=serial[1]),
+            "flow_events":SimpleNamespace(SerializeFlowToCommandsRequest=serial[0]),"weakref":weakref,"_LOAD_TYPES":loads,"_SERIALIZE_TYPES":serial,"_SAVE_TYPES":save,
             "_context_snapshot_owner":lambda:self.owner_key,"is_loading_workflow":lambda:self.loading,
             "_migration_module":lambda:migration,"_CONTEXT_SNAPSHOT_BUSY_MESSAGE":"Wait and retry. Refused, not queued; no file written."}
         exec(compile(ast.Module(body=methods,type_ignores=[]),str(ROOT/"_hmb_library_bootstrap.py"),"exec"),namespace)
@@ -66,6 +70,62 @@ class SnapshotGuardTests(unittest.TestCase):
             result=self.guard(kind());self.assertIsInstance(result,Failure);self.assertIn("not queued",result.result_details)
         self.assertEqual(self.owner.snapshot_requests,{})
         self.assertIn(id(load),self.owner.load_requests)
+
+    def test_only_nested_picker_file_snapshot_can_use_json(self):
+        kind = "HMBVideoPickerLibrary"
+        field = "HMB_PICKER_STATE"
+        node = type(kind, (), {})()
+        library = SimpleNamespace(get_node_class=lambda _name: type(node))
+        self.owner.owners = {1: lambda: library}
+        globals_ = self.owner._guard_context_snapshot_request.__globals__
+        globals_["LibraryRegistry"] = SimpleNamespace(get_library_for_node_type=lambda *_: library)
+        node.metadata = {"library": globals_["_LIBRARY_NAME"], "node_type": kind}
+        context = SimpleNamespace(get_current_node=lambda: node)
+        self.engine = SimpleNamespace(current_workflow_or_none=lambda: SimpleNamespace(context=context))
+        data = {"picker_scene_states": {"장면": {"objects": ["|그룹|나무" * 12000]}},
+                "values": [None, 0, False, -1, 1.25, "{inputs}/한 글.mov", "a\\b\nc"]}
+        node.parameter_values = {field: data}
+
+        def snapshot(**kwargs):
+            request = serial[1]()
+            request.node_name = None
+            request.include_existing_subflow_in_group = True
+            request.parameter_value_overrides = None
+            vars(request).update(kwargs)
+            self.assertIsNone(self.guard(request))
+            self.release(request)
+            return request.parameter_value_overrides
+
+        self.assertIsNone(snapshot())
+        parent = serial[0]()
+        self.assertIsNone(self.guard(parent))
+        self.assertIsNone(snapshot(node_name="explicit"))
+        self.assertIsNone(snapshot(include_existing_subflow_in_group=False))
+        overrides = {field: "explicit"}
+        self.assertIs(snapshot(parameter_value_overrides=overrides), overrides)
+        self.internal = True
+        self.assertIsNone(snapshot())
+        self.internal = False
+        encoded = snapshot()[field]
+        self.assertEqual(json.loads(encoded), data)
+        self.assertIs(node.parameter_values[field], data)
+        data["test"] = "second save"
+        self.assertEqual(json.loads(snapshot()[field]), data)
+        node.metadata["library"] = "another"
+        self.assertIsNone(snapshot())
+        node.metadata["library"] = globals_["_LIBRARY_NAME"]
+        self.owner.owners.clear()
+        self.assertIsNone(snapshot())
+        self.release(parent)
+
+    def test_small_or_non_json_picker_uses_native_serialization(self):
+        pack = self.owner._picker_snapshot_override.__globals__["_picker_file_value"]
+        self.assertIsNone(pack({"outliner_nodes": ["small"]}))
+        self.assertIsNone(pack({"unknown": "x" * 70000}))
+        valid = {"outliner_nodes": [{"name": "x" * 70000}]}
+        self.assertEqual(json.loads(pack(valid)), valid)
+        for unsupported in (("tuple",), {2: 2}, {"a"}, float("nan"), float("inf"), "\ud800", object()):
+            self.assertIsNone(pack({**valid, "test": unsupported}))
 
     def test_loader_own_snapshot_is_allowed(self):
         load=self.tracked_load();self.loading=True

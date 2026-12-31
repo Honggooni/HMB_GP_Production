@@ -321,6 +321,7 @@ const IMAGE_ASSET_THUMBNAIL_WATCHDOG_MS = 15000;
 const IMAGE_ASSET_REFRESH_RESPONSE_TIMEOUT_MS = 40000;
 const IMAGE_ASSET_THUMBNAIL_WATCHDOG_RETRIES = 1;
 const IMAGE_ASSET_SEARCH_DEBOUNCE_MS = 72;
+const IMAGE_ASSET_LOCAL_SEARCH_DEBOUNCE_MS = 24;
 const HMB_IMAGE_ASSET_THUMBNAIL_BRIDGE_REGISTRY_KEY =
   "__HMB_IMAGE_ASSET_THUMBNAIL_PATCH_BRIDGES_V1__";
 const HMB_IMAGE_ASSET_PRESENTATION_CACHE_KEY =
@@ -3785,20 +3786,25 @@ function renderFolderNode(node, state, depth = 0) {
   return row + node.children.map((child) => renderFolderNode(child, state, depth + 1)).join("");
 }
 
-function folderAssets(state) {
+function folderAssets(state, search) {
+  // A local search needs only one pass. Root browsing does not inspect paths.
+  const matches = asset => !search || assetSearchText(asset).includes(search);
   if (state.my_upload_only) {
-    return state.assets.filter((asset) => asset.registration_revision);
+    return state.assets.filter(asset => asset.registration_revision && matches(asset));
   }
   if (state.selected_source_view === "user") {
-    return state.assets.filter((asset) => asset.source_kind === "user");
+    return state.assets.filter(asset => asset.source_kind === "user" && matches(asset));
   }
+  const defaults = state.selected_source_view === "default";
   const folder = normalizeRelativeFolder(state.selected_folder_path).toLowerCase();
+  const prefix = folder + "/";
   return state.assets.filter((asset) => {
     if (asset.source_kind !== "project") return false;
-    const relative = clean(asset.relative_path).replaceAll("\\", "/").toLowerCase();
-    if (state.selected_source_view === "default") return !relative.startsWith("site:");
-    if (folder && !(relative === folder || relative.startsWith(`${folder}/`))) return false;
-    return true;
+    if (defaults || folder) {
+      const relative = clean(asset.relative_path).replaceAll("\\", "/").toLowerCase();
+      if (defaults ? relative.startsWith("site:") : relative !== folder && !relative.startsWith(prefix)) return false;
+    }
+    return matches(asset);
   });
 }
 
@@ -4537,9 +4543,8 @@ export function hmbImageAssetCatalogWindow(
   if(page && page.source_view === imageAssetCatalogView(state)){const byId=new Map(state.assets.map(asset=>[asset.asset_library_id,asset]));return {
     matches:{length:page.total},rendered:page.asset_library_ids.map(id=>byId.get(id)).filter(Boolean),
     offset:page.offset,limit:page.limit};}
-  const assets = folderAssets(state);
   const search = String(state.search || "").trim().toLowerCase();
-  const matches = search ? assets.filter(asset => assetSearchText(asset).includes(search)) : assets;
+  const matches = folderAssets(state, search);
   const boundedLimit = Math.min(
     IMAGE_ASSET_RENDER_WINDOW,
     Math.max(1, Math.floor(Number(limit) || IMAGE_ASSET_RENDER_WINDOW)),
@@ -8354,7 +8359,8 @@ function hmbApplyNativeProjectRootRowLayout(container, concealHosts) {
       branch.dataset.hmbProjectRootLayoutCollapsed === "1" && hmbHasImageAssetInlineStyles(branch, styles)
     ));
     const hostsConcealed = branchesCollapsed && hosts.every((host) => (
-      host.getAttribute("aria-hidden") === "true" && hmbHasImageAssetInlineStyles(host, HMB_PROJECT_ROOT_CONCEALED_STYLES)
+      host.inert && host.getAttribute("aria-hidden") === "true"
+      && hmbHasImageAssetInlineStyles(host, HMB_PROJECT_ROOT_CONCEALED_STYLES)
     ));
     if (hostsConcealed || !hmbImageAssetMountIsVisible(container)) return 0;
   }
@@ -8368,6 +8374,9 @@ function hmbApplyNativeProjectRootRowLayout(container, concealHosts) {
   });
   if (concealHosts) {
     hosts.forEach((host) => {
+      // Conceal the native folder controls from keyboard navigation as well,
+      // including any inputs or browse buttons replaced later by the editor.
+      if (!host.inert) host.inert = true;
       if (host.getAttribute("aria-hidden") !== "true") host.setAttribute("aria-hidden", "true");
       HMB_PROJECT_ROOT_CONCEALED_STYLES.forEach(([property, value]) => {
         hmbSetImageAssetStyleValue(host, property, value);
@@ -10000,13 +10009,15 @@ function installEvents(container, state, props, remount, listeners) {
   });
 
   const search = container.querySelector("[data-search]");
-  const flushSearch = () => {
+  const flushSearch = (paintedState = null) => {
     if (container.__hmbImageAssetSearchTimer != null && typeof clearTimeout === "function") {
       clearTimeout(container.__hmbImageAssetSearchTimer);
     }
     delete container.__hmbImageAssetSearchTimer;
     state = container.__hmbImageAssetLatestState || state;
-    hmbReconcileImageAssetCatalog(container, state, { browseOnly: true });
+    if (state === paintedState && !state.catalog_page) {
+      hmbRequestImageAssetCatalogPage(container, state, container.__hmbImageAssetRenderOffset || 0);
+    } else hmbReconcileImageAssetCatalog(container, state, { browseOnly: true });
     hmbScheduleImageAssetThumbnailRequest(container, state, props, {
       includeWindow: true,
     });
@@ -10021,10 +10032,22 @@ function installEvents(container, state, props, remount, listeners) {
       clearTimeout(container.__hmbImageAssetSearchTimer);
     }
     if (typeof setTimeout === "function") {
-      container.__hmbImageAssetSearchTimer = setTimeout(
-        flushSearch,
-        IMAGE_ASSET_SEARCH_DEBOUNCE_MS,
-      );
+      // An unpaged catalog is complete locally. Paint it first, but leave
+      // native page requests and legacy thumbnail transport on their old delay.
+      // Both stages share the existing cancellation/lease cleanup path.
+      const localCatalog = () => !state.catalog_page && !container.__hmbImageAssetPageControl?.pending;
+      if (localCatalog()) {
+        container.__hmbImageAssetSearchTimer = setTimeout(() => {
+          state = container.__hmbImageAssetLatestState || state;
+          const painted = localCatalog() && hmbReconcileImageAssetCatalog(container, state, { browseOnly: true, paintOnly: true });
+          const paintedState = painted ? state : null;
+          container.__hmbImageAssetSearchTimer = setTimeout(
+            () => flushSearch(paintedState), IMAGE_ASSET_SEARCH_DEBOUNCE_MS - IMAGE_ASSET_LOCAL_SEARCH_DEBOUNCE_MS,
+          );
+        }, IMAGE_ASSET_LOCAL_SEARCH_DEBOUNCE_MS);
+      } else {
+        container.__hmbImageAssetSearchTimer = setTimeout(flushSearch, IMAGE_ASSET_SEARCH_DEBOUNCE_MS);
+      }
     } else {
       flushSearch();
     }
@@ -10542,6 +10565,7 @@ function hmbNativeUiImplementation(container, props) {
   if (typeof previousCleanup === "function") previousCleanup();
   const mountToken = ++imageAssetWidgetMountSequence;
   container.__hmbImageAssetMountToken = mountToken;
+  let initialRootLayout = null;
   hmbAttachImageAssetRegistryContainer(container);
   container.setAttribute?.("data-hmb-node-delete-protected", "true");
   props = hmbUpdateImageAssetPropsReference({}, props);
@@ -10769,7 +10793,24 @@ function hmbNativeUiImplementation(container, props) {
     hmbPrepareImageAssetCanvasGestures(container);
     hmbInstallImageAssetNativeHeader(container)?.sync();
     restoreReusableImageAssets(container, reusableImages);
-    concealNativeProjectRootPicker(container);
+    // During a workflow open, reading the native visibility of each new
+    // PROJECT_ROOT row flushes the entire canvas synchronously. Check once
+    // after the browser has laid out the visible row, still before paint.
+    if (renderRevision === 1 && typeof ResizeObserver === "function"
+        && container.closest?.('[data-parameter-name="HMB_IMAGE_ASSET_STATE"]')
+        && !hmbImageAssetCompactRegistryHas(container)
+        && findNodeRoot(container)?.getAttribute?.(IMAGE_ASSET_COMPACT_NODE_ATTRIBUTE) !== "true") {
+      initialRootLayout = new ResizeObserver(() => {
+        initialRootLayout?.disconnect();
+        initialRootLayout = null;
+        if (container.__hmbImageAssetMountToken === mountToken && container.isConnected) {
+          concealNativeProjectRootPicker(container);
+        }
+      });
+      initialRootLayout.observe(container);
+    } else if (!initialRootLayout) {
+      concealNativeProjectRootPicker(container);
+    }
     installEvents(container, state, props, remount, listeners);
     hmbRebuildImageAssetIndexes(container, state);
     restoreImageAssetUi(container, state, uiMemory);
@@ -11389,6 +11430,8 @@ function hmbNativeUiImplementation(container, props) {
   };
 
   const cleanup = () => {
+    initialRootLayout?.disconnect();
+    initialRootLayout = null;
     hmbClearImageAssetRefreshWait(container);
     retireShotPreviews(container, null);
     delete container.__hmbImageAssetShotPreviews;

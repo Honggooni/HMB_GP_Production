@@ -675,8 +675,11 @@ export function hmbFinishLookStepLabel(path, value, language = "ko") {
 }
 
 export function hmbFinishLookFieldEnabled(state, path) {
-  if (!Object.hasOwn(HMB_FINISH_LOOK_STEPS, path) || !hmbFinishLookCanEdit(state)) return false;
-  const beauty = state.finish_look?.beauty;
+  return hmbFinishLookCanEdit(state) && hmbBeautyStepEnabled(state.finish_look?.beauty, path);
+}
+
+function hmbBeautyStepEnabled(beauty, path) {
+  if (!Object.hasOwn(HMB_FINISH_LOOK_STEPS, path)) return false;
   if (!beauty?.enabled) return false;
   if (["beauty.glow_threshold", "beauty.glow_width"].includes(path)) {
     return Number(beauty.glow_brightness) > 0;
@@ -690,11 +693,16 @@ function hmbFinishLookCanEdit(state) {
 }
 
 export function hmbApplyFinishLookControlAvailability(container, state) {
-  const beauty = container.querySelector?.('[data-enable="beauty"]');
+  hmbSyncFinishLookAvailability(container.querySelector?.('[data-enable="beauty"]'),
+    container.querySelectorAll?.("[data-finish-step]") || [], state);
+}
+
+function hmbSyncFinishLookAvailability(beauty, inputs, state) {
+  // Validate the current Shot once per refresh, never cache locks across edits.
   const locked = !hmbFinishLookCanEdit(state);
   if (beauty && beauty.disabled !== locked) beauty.disabled = locked;
-  for (const input of container.querySelectorAll?.("[data-finish-step]") || []) {
-    const disabled = !hmbFinishLookFieldEnabled(state, input.getAttribute("data-finish-step"));
+  for (const input of inputs) {
+    const disabled = locked || !hmbBeautyStepEnabled(state.finish_look?.beauty, input.getAttribute("data-finish-step"));
     if (input.disabled !== disabled) input.disabled = disabled;
   }
 }
@@ -721,7 +729,8 @@ function hmbApplyFinishLookActiveEditor(container, state, drag = null) {
   const toggle = container.querySelector?.('[data-enable="beauty"]');
   const enabled = state.finish_look.beauty.enabled;
   if (toggle && toggle.checked !== enabled) toggle.checked = enabled;
-  for (const input of container.querySelectorAll?.("[data-finish-step]") || []) {
+  const inputs = container.querySelectorAll?.("[data-finish-step]") || [];
+  for (const input of inputs) {
     if (input === drag?.input) continue;
     const path = input.getAttribute("data-finish-step");
     const value = hmbGetPath(state.finish_look, path);
@@ -732,7 +741,7 @@ function hmbApplyFinishLookActiveEditor(container, state, drag = null) {
     const output = container.querySelector?.(`[data-step-label="${path}"]`);
     if (output && output.textContent !== text) output.textContent = text;
   }
-  hmbApplyFinishLookControlAvailability(container,state);
+  hmbSyncFinishLookAvailability(toggle, inputs, state);
   return true;
 }
 
@@ -760,9 +769,9 @@ function hmbRenderFinishLook(state) {
     const label = finishShotStatus(state, shot.shot_uuid);
     return `<div class="hmb-finish-look__shot-tab" data-finish-shot-row="${hmbEscape(shot.shot_uuid)}" data-shot-number="${shot.number}" data-render-locked="${locked}" data-checked="${checked}"><button type="button" data-finish-shot="${hmbEscape(shot.shot_uuid)}" aria-pressed="${selected}" aria-expanded="${selected}" title="${hmbEscape(shot.name)}"><span data-hmb-shot-check="${checked}" title="${checked ? (state.language === "ko" ? "완료" : "Complete") : ""}">${String(shot.number).padStart(2,"0")}</span><b>${hmbEscape(shot.name)}</b>${label ? `<small>${label}</small>` : ""}</button></div>`;
   }).join("") : "";
-  const beautyDisabled = !beauty.enabled || remoteLocked;
+  const beautyDisabled = !beauty.enabled || remoteLocked || !shotBound || renderLocked;
   const hmbNumericField = (path, label, value, disabled) => hmbStepField(
-    path, label, value, disabled || !hmbFinishLookFieldEnabled(state, path), state.language,
+    path, label, value, disabled || !hmbBeautyStepEnabled(beauty, path), state.language,
   );
   const headerMark = "FL";
   const headerTitle = "HMB Finish Look";
@@ -1428,9 +1437,10 @@ function hmbNativeUiImplementation(container, props) {
         const value = hmbFinishLookStepValue(path, input.value);
         if (value === null) return null;
         const text = hmbFinishLookStepLabel(path, value, state.language);
-        input.setAttribute?.("aria-valuetext", text);
-        const output = container.querySelector?.(`[data-step-label="${path}"]`);
-        if (output) output.textContent = text;
+        hmbSetFinishLookAttribute(input, "aria-valuetext", text);
+        const activeOutput = sliderDrag?.input === input ? sliderDrag.output : null;
+        const output = activeOutput?.isConnected ? activeOutput : container.querySelector?.(`[data-step-label="${path}"]`);
+        if (output && output.textContent !== text) output.textContent = text;
         return value;
       };
       // Dragging is local-only. Commit once on release/keyboard change, without remounting.

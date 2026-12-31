@@ -348,6 +348,9 @@ def fingerprints(plan, fields_by_key=None):
         name = node_names.get(fields["node_name"][1], fields["node_name"][1])
         param = fields["parameter_name"][1]
         value = fields["value"][1]
+        if param == "HMB_PICKER_STATE" and isinstance(value, str):
+            value = json.loads(value)
+            check(isinstance(value, dict), "picker snapshot type")
         if name in owners and not fields.get("is_output", ("raw", False))[1]:
             owners[name][param] = value
         def portable(path):

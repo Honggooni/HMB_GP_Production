@@ -366,7 +366,7 @@ class FakeMaterialCmds(types.ModuleType):
             self.node_types[node] = node_type
             return node
         assert (
-            (node_type == "lambert" and asShader is True)
+            (node_type in ("lambert", "surfaceShader") and asShader is True)
             or (node_type == "place2dTexture" and as_utility)
             or (node_type == "file" and as_texture)
         )
@@ -401,6 +401,9 @@ class FakeMaterialCmds(types.ModuleType):
                     )
                     else "double"
                 )
+        elif node_type == "surfaceShader":
+            self.attr_types[node + ".outColor"] = "double3"
+            self.attr_types[node + ".outTransparency"] = "double3"
         elif node_type == "place2dTexture":
             vector_attributes = {
                 "coverage",
@@ -984,7 +987,51 @@ def check_original_colors(folder):
     assert controller.finish()["restore_ok"]
     assert fake.snapshot() == before
 
-    for invalid in ([dict(rows[0], color="Direction Checker")], [dict(rows[0], subject_root="|missing")],
+    def projected(name, pattern, root, shapes, folder, cell_units, projection_nodes):
+        assert root == "|hero:ROOT" and set(shapes) == {fake.BROW, fake.BODY}
+        assert cell_units == runner.WORLD_PATTERN_DEFAULT_CELL_WORLD_UNITS
+        projection = name + "_Projection"
+        fake.node_types[projection] = "projection"
+        projection_nodes.append(projection)
+        return None, {"subject_root": root, "pattern": pattern, "projection_node": projection}, projection
+
+    assert len(runner.MARKER_PATTERNS) == 5
+    for name, key in runner.MARKER_PATTERNS.items():
+        mixed = [rows[0], dict(rows[1], color=name)]
+        controller = new_controller(mixed)
+        controller.job["_world_pattern_reference_frame"] = 101.0
+        with mock.patch.object(runner, "_world_projected_pattern_group", side_effect=projected), \
+                mock.patch.object(fake, "currentTime", create=True) as frame:
+            report = controller.apply()
+        frame.assert_called_once_with(101.0, edit=True, update=True)
+        assert report["original_pattern_shape_count"] == report["original_color_shape_count"] == 1
+        record, = report["original_world_patterns"]
+        assert record["color"] == name and record["pattern"] == key and record["applied_shape_count"] == 1
+        assert fake.connections[shader_for(fake.BROW) + ".outColor"] == record["projection_node"] + ".outColor"
+        assert fake.values[shader_for(fake.BODY) + ".color"] == [(0., 1., 0.)]
+        assert fake.values[shader_for(other) + ".color"] == [(0.5, 0.5, 0.5)]
+        assert fake.authored_eye_snapshot() == eyes
+        assert controller.finish()["restore_ok"] and fake.snapshot() == before
+
+    with mock.patch.object(runner, "_world_projected_pattern_group", return_value=(None, {}, "")):
+        try:
+            new_controller(mixed).apply()
+        except RuntimeError as exc:
+            assert "projection did not resolve" in str(exc) and fake.snapshot() == before
+        else:
+            raise AssertionError("Original omitted a requested pattern without failing")
+
+    hidden = new_controller([dict(rows[0], color="Direction Checker")])
+    hidden.job.update(_original_hidden_paths=[fake.BODY_OWNER], _original_hidden_shapes=[fake.BODY])
+    with mock.patch.object(runner, "_world_projected_pattern_group") as projector:
+        report = hidden.apply()
+    projector.assert_not_called()
+    assert report["original_hidden_paths"] == [fake.BODY_OWNER] and report["original_hidden_shape_count"] == 1
+    assert report["original_skipped_patterns"][0]["reason"] == "hidden"
+    assert not report["original_pattern_shape_count"] and hidden.finish()["restore_ok"]
+    assert fake.snapshot() == before
+
+    for invalid in ([dict(rows[0], color="Unknown Checker")], [dict(rows[0], subject_root="|missing")],
                     [dict(rows[0], subject_root="|empty")], [dict(rows[0], maya_uuid="old-object")],
                     [rows[0], rows[0]]):
         try:

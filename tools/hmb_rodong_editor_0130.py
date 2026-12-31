@@ -522,6 +522,24 @@ def build_0132(source: str, components: str, basket: str, *, editor_1330: bool =
             old, new = editor_patch_fragment(old, symbols), editor_patch_fragment(new, symbols)
         source = replace_once(source, old, new)
 
+    # Render completion can change only the transient shot locks in ui_options.
+    # A native lock toggle changes disabled without changing the value.
+    # Update only HMB controls, leaving the vendor widgets' dependencies alone.
+    deps = "i.value,N,c.status,P" if editor_1360 else "i.value,E,c.status,D"
+    lock = ",t?.startsWith(`HMB`)?a.disabled:void 0" if editor_1350 else ""
+    source = replace_once(source, "[" + deps + "]),c.status===`loading`",
+        "[" + deps + lock + ",t===`HMBVideoPickerLibraryWidget`&&a.parameterName===`HMB_PICKER_STATE`"
+        "?a.ui_options?.picker_shot_status:void 0]),c.status===`loading`")
+
+    if editor_1360:
+        # Desktop 0.35 adds an Enlarge row and a modal to every synced
+        # widget. The five Agent shot bars use sync for editing the native
+        # fields. Image Bash has its own canvas editor. Keep sync intact.
+        source = replace_once(source, "L=T.length>0,R=!p&&a.height",
+            "L=T.length>0&&!(t===`HMBAgentLibraryWidget`&&/^HMB_AGENT_SHOT_ROW_[1-5]$/.test(a.parameterName))"
+            "&&!(t===`HMBImageBashWidget`&&a.parameterName===`bash_image`),"
+            "R=!p&&a.height")
+
     # WidgetLoader's provider owns the request envelope. A previous tab can
     # remain mounted briefly after the active workflow store has switched.
     if editor_1350:
@@ -1073,14 +1091,188 @@ function nin(path) {
 """))
 
 
+def integrate_mart_boot_0136(source: str) -> str:
+    """Use the same artwork while Desktop identifies the first workflow."""
+    # No dialog, focus transfer, startup callbacks or new session requests
+    # before the existing empty-workspace decision authorizes the launcher.
+    source = replace_once(source, '  function mountStartup({ host, onDismiss, onEnter }) {',
+        '''  let bootCard;
+  function mountStartup({ host, onDismiss, onEnter, preview }) {''')
+    source = replace_once(source,
+        '''    const dialog = doc.createElement("dialog");
+    dialog.className = "hmb-mart-startup-dialog";
+    dialog.dataset.hmbRodongStartup = "";''',
+        '''    const dialog = doc.createElement(preview ? "div" : "dialog");
+    dialog.className = "hmb-mart-startup-dialog";
+    if (!preview) dialog.dataset.hmbRodongStartup = "";''')
+    source = replace_once(source, '''    previousLauncherCard = nextArtwork(previousLauncherCard);
+    launcher.update(previousLauncherCard);''', '''    bootCard ??= nextArtwork(previousLauncherCard);
+    launcher.update(bootCard);
+    if (preview) {
+      disposed = true;
+      root.dataset.hmbStartupPreview = "";
+      root.style.cssText = "position:fixed;inset:0;transform:none;display:grid;place-items:center;" +
+        "pointer-events:auto;z-index:45;background:#10151f radial-gradient(ellipse at 50% 52%,#242d43,transparent 72%)";
+      dialog.style.position = "relative";
+      const choices = doc.createElement("div");
+      choices.className = "hmb-mart-startup-choices";
+      choices.inert = true;
+      close.disabled = launcher.button.disabled = true;
+      close.style.opacity = launcher.button.style.opacity = "1";
+      choices.style.setProperty("--hmb-mart-radius", launcher.button.style.getPropertyValue("--hmb-mart-radius"));
+      entry.append(launcher.button);
+      choices.append(entry, close);
+      status.hidden = false;
+      status.textContent = preview;
+      dialog.append(choices, status);
+      root.append(style, dialog);
+      host.append(root);
+      return () => root.remove();
+    }
+    previousLauncherCard = bootCard;
+    bootCard = undefined;''')
+    source = replace_once(source, 'function hmbMartStartup({onDismiss, onEnter}) {',
+        '''function hmbBootCard136({preview}) {
+  const ref = hmbReact136.useRef(null);
+  hmbReact136.useLayoutEffect(() => window.__hmbMountRodongMartStartup({host:ref.current, preview}), [preview]);
+  return hmbJsx136.jsx("div", {ref});
+}
+function hmbMartStartup({onDismiss, onEnter}) {''')
+    source = replace_once(source,
+        'function d1r(){let e=(0,S.c)(18),{isReady:t,isLoading:n,error:r,config:i}=FK();if(n){',
+        'function d1r(){let e=(0,S.c)(18),{isReady:t,isLoading:n,error:r,config:i}=FK();'
+        'if(n&&!r&&!location.hash)return Y.jsx(hmbBootCard136,{preview:"Desktop 연결 중…"});if(n){')
+    source = replace_once(source,
+        '  return {visible:visible || opening, entering, awaitingWorkflow:',
+        '''  const initial = hmbReact136.useRef(true);
+  hmbReact136.useLayoutEffect(() => {
+    if (workflow || visible || opening) initial.current = false;
+  }, [workflow, visible, opening]);
+  return {preview:initial.current && phase.current === "fresh", visible:visible || opening, entering, awaitingWorkflow:''')
+    # Retain the host's own error, login, deep-link and workflow routes.
+    # Keep keyboard navigation out of the covered blank canvas.
+    source = replace_once(source, 'return(0,Y.jsx)(Omn,{initialWorkflowName:n||``,children:(0,Y.jsx)(AWe,',
+        'const hmbBoot=hmbMart.preview&&!hmbShowMart&&!n&&!r&&!a&&!o&&!h&&!y&&!C&&(l===`pending`||l===`connected`);'
+        'return(0,Y.jsx)(Omn,{initialWorkflowName:n||``,children:(0,Y.jsx)(AWe,')
+    source = replace_once(source, 'children:[hmbShowMart?Y.jsx(hmbMartStartup,',
+        'children:[hmbBoot?Y.jsx(hmbBootCard136,{preview:l===`pending`||!p?"엔진 연결 중…":"열린 작업 확인 중…"}):'
+        'hmbShowMart?Y.jsx(hmbMartStartup,')
+    source = replace_once(source,
+        'className:`flex w-full h-screen overflow-hidden`,children:[z?(0,Y.jsx)(qhr,',
+        'className:`flex w-full h-screen overflow-hidden`,inert:hmbBoot||void 0,children:[z?(0,Y.jsx)(qhr,')
+    return replace_once(source, 'g&&!hmbShowMart&&!(hmbEmpty&&hmbMart.visible)?',
+                        'g&&!hmbBoot&&!hmbShowMart&&!(hmbEmpty&&hmbMart.visible)?')
+
+
+def integrate_motion_0136(source: str, components: str, basket: str) -> tuple[str, str, str]:
+    """Subscribe each part of the 0.136 editor only to the geometry it paints."""
+    # ann is the stock zoom selector. Neither image quality nor the zoom readout
+    # depends on x/y. A hidden toolbar also has no screen position to maintain.
+    for old, new in (
+        ("{zoom:O}=Qne(),k=(0,x.useRef)(null)", "O=Ld(ann),k=(0,x.useRef)(null)"),
+        ("{zoom:t}=Qne(),{zoomTo:n,zoomIn:r,zoomOut:i}=bf()", "t=Ld(ann),{zoomTo:n,zoomIn:r,zoomOut:i}=bf()"),
+        ("{getNode:y}=bf(),b=Ld(e=>e.transform),S=(0,x.useMemo)",
+         "{getNode:y}=bf(),b=Ld(ann),S=(0,x.useMemo)"),
+        ("r=b[2],i=t/r,a=n/r", "r=b,i=t/r,a=n/r"),
+        ("let _=Zf(g),v=zd(Jre),{x:y,y:b,zoom:x}=Qne();"
+         "if(!(typeof i==`boolean`?i:_.length===1&&_[0].selected&&v===1)||!_.length)return null;",
+         "let _=Zf(g),v=zd(Jre),shown=_.length&&(typeof i===`boolean`?i:_.length===1&&_[0].selected&&v===1),"
+         "view=Ld(e=>shown?e.transform:null);if(!view)return null;let [y,b,x]=view;"),
+        # Keep XYFlow's node transform, edges, group bounds and final move event.
+        # Absolute coordinates are unused below the memoized dynamic node shell.
+        ("(0,Y.jsx)(kon,{...e,onNodeRename:ot",
+         "(0,Y.jsx)(kon,{...e,...(hmb130Library(e.data)?{positionAbsoluteX:void 0,positionAbsoluteY:void 0}:null),"
+         "onNodeRename:ot"),
+    ):
+        source = replace_once(source, old, new)
+    # The stock footer also renders two invisible labels, a value subscription
+    # and a full parameter editor per hidden property. For HMB's generator
+    # retain the locator and original index, and keep every possible socket,
+    # controller, connection, widget and measurement on the native path.
+    source = replace_once(source, "t[217]!==gt?(_t=(0,Y.jsx)(Dtn,{collapsed:Se,",
+        "t[217]!==gt||t[218]?.props.hmbFooter!==(n.node_type==='HMBSeedanceGeneration'&&!!hmb130Library(n))?"
+        "(_t=(0,Y.jsx)(Dtn,{hmbFooter:n.node_type==='HMBSeedanceGeneration'&&!!hmb130Library(n),collapsed:Se,")
+    source = replace_once(source, "function Dtn(e){let t=(0,S.c)(43)", "function Dtn(e){let t=(0,S.c)(44)")
+    source = replace_once(source, "t[38]!==f?(V=F&&", "t[38]!==f||t[43]!==e.hmbFooter?(V=F&&")
+    source = replace_once(source, "t[38]=f,t[39]=V):V=t[39]", "t[38]=f,t[43]=e.hmbFooter,t[39]=V):V=t[39]")
+    source = replace_once(source, "(btn,{collapsedCount:p,", "(btn,{hmbFooter:e.hmbFooter,collapsedCount:p,")
+    source = replace_once(source, "var btn=({nodeName:e,isLocked:t=!1,", "var btn=({hmbFooter,nodeName:e,isLocked:t=!1,")
+    # A visible zU can be found by the host's parameter search even inside
+    # the opacity-zero footer. Omit its inner control only if the parameter
+    # itself is also hidden. Keep the native row, port geometry, subscriptions
+    # and all connected, custom, list, badge, drag and ghost behavior.
+    source = replace_once(source, 'n.map((n,s)=>{let c=n?.parameter_name||n?.name||n?.id||``;return c?',
+        'n.map((n,s)=>{let c=n?.parameter_name||n?.name||n?.id||``;'
+        'const ui=n?.ui_options,plain=hmbFooter&&c&&ui?.hide===true&&!ui?.widget&&!ui?.date_picker&&!ui?.list_header'
+        '&&!ui?.list_entry&&!ui?.badge&&!n.badge&&!ui?.ghost&&!ui?.grid_item&&!ui?.collapsed_ghost'
+        '&&!a.includes(c)&&!o.includes(c);return c?')
+    source = replace_once(source, '"data-handle-param":c,children:(0,Y.jsx)(zU,{',
+        '"data-handle-param":c,children:plain&&n.modes?.length===1&&n.modes[0]==="property"'
+        '?(0,Y.jsx)("div",{"data-param-node":e,"data-parameter-name":c})'
+        ':(0,Y.jsx)(zU,{hmbFooterField:plain,')
+    source = replace_once(source, "function zU({param:e,nodeName:t,",
+        "function zU({hmbFooterField,param:e,nodeName:t,")
+    source = replace_once(source, "children:[e.ui_options?.list_header?(0,Y.jsx)(",
+        "children:hmbFooterField?null:[e.ui_options?.list_header?(0,Y.jsx)(")
+    # No geometry is needed while both alignment guides are off.
+    source = replace_once(source, "Ld(Md(BLe))",
+        'Ld(Md(typeof n==="number"||typeof r==="number"?BLe:()=>({})))')
+    # React Flow creates a hidden copy to size each parameter. Reject that
+    # subtree before forcing layout. A visible header can still change owners.
+    components = replace_once(components,
+        "if (!identity || !actions || !container.getClientRects().length) return null;",
+        """if (!identity || !actions) return null;
+  const sizing = container.closest(".absolute.pointer-events-none");
+  if (sizing?.style.visibility === "hidden" && node.contains(sizing)) return null;
+  if (!container.getClientRects().length) return null;""")
+    components = replace_once(components, "    let visibility = visibilityKey();",
+        """    // Selection and dragging change only the node chrome. Preserve all
+    // other class and style changes that may replace or hide a header.
+    const headerClasses = () => [...node.classList].filter(c => c !== "selected" && c !== "dragging").join(" ");
+    let nodeClasses = headerClasses();
+    let visibility = visibilityKey();""")
+    components = replace_once(components, '      if (change.target === node && change.attributeName === "style") {',
+        """      if (change.target === node && change.attributeName === "class") {
+        const next = headerClasses();
+        if (next === nodeClasses) return false;
+        nodeClasses = next;
+        return true;
+      }
+      if (change.target === node && change.attributeName === "style") {""")
+    # Zero specificity supplies a positioning context on otherwise static
+    # heads. Existing relative, sticky and absolute declarations stay in force.
+    basket = replace_once(basket, "[data-hmb-mart-header-position]{position:relative}",
+                          ":where([data-hmb-mart-header-position]){position:relative}")
+    basket = replace_once(basket, 'const positioned = doc.defaultView.getComputedStyle(header).position === "static";',
+                          'const positioned = !header.hasAttribute("data-hmb-mart-header-position");')
+    basket = replace_once(basket, ":has(> .hmb-mart-header-art){isolation:isolate}",
+                          "[data-hmb-mart-header-position]{isolation:isolate}")
+    return source, components, basket
+
+
 def build_0133(source: str, components: str, basket: str, transport: str, *, editor_1350: bool = False, editor_1360: bool = False) -> str:
     """Port the HMB surfaces to the separately verified Desktop 0.32 editor."""
     components = integrate_hmb_resize_outline(components)
     if editor_1350:
         # Desktop 0.34 and 0.35 use the same HMB features. Keep older profiles byte-identical.
         source = integrate_file_dialog_history_0135(source, editor_1360=editor_1360)
+        if editor_1360:
+            # Only the hidden measuring copy of this output is involved.
+            # Its geometry is still measured by the host, but it has no
+            # on-screen image whose resolution needs a viewport-area probe.
+            # Avoid forcing layout on every sibling's zoom effect during
+            # tab restoration. The visible copy keeps the stock LOD logic.
+            probe = ("if(!C.current)return;let e=C.current.getBoundingClientRect(),"
+                     "t=Math.max(0,Math.min(e.right,window.innerWidth)-Math.max(e.left,0)),"
+                     "n=Math.max(0,Math.min(e.bottom,window.innerHeight)-Math.max(e.top,0));"
+                     "D(t*n/(window.innerWidth*window.innerHeight))")
+            source = replace_once(source, probe,
+                "if(C.current?.closest('.react-flow__node[data-hmb-size-floor=HMBSeedanceGeneration] "
+                ".absolute.pointer-events-none [data-parameter-name=last_frame_url]'))return;" + probe)
         basket = integrate_basket_reentry_0135(basket)
         components = integrate_header_first_paint(components)
+        if editor_1360:
+            source, components, basket = integrate_motion_0136(source, components, basket)
         source, components = integrate_initial_canvas(source, components, editor_1360=editor_1360)
         components = replace_once(components, "HMBColorLUTLibrary:[1220,1160]", "HMBColorLUTLibrary:[1240,960]")
     # Reuse zoom rasters once several dashboards share the overview. A
@@ -1089,6 +1281,11 @@ def build_0133(source: str, components: str, basket: str, transport: str, *, edi
     # The React Flow node already has a transform, so its contents retain
     # their positioning and clipping. Release the hint for full-size text.
     image_layer = ",[data-hmb-size-floor=HMBImageAssetLibrary]" if editor_1350 else ""
+    # At overview scale a generator bank otherwise re-rasterizes when the
+    # first pan uncovers a strip of the canvas. Keep the existing 3-node
+    # threshold, and release only our hint on the way back to detail scale.
+    if editor_1360:
+        image_layer = ",[data-hmb-size-floor]"
     components = replace_once(components,
         'style.textContent = rule + "{min-width:var(--hmb-floor-w)!important}" +',
         'style.textContent = ".react-flow__viewport:not([data-hmb-detail]) '
@@ -1204,6 +1401,8 @@ def build_0133(source: str, components: str, basket: str, transport: str, *, edi
           "O(current=>Array.from(new Map([...current,...graph.connections].map(edge=>[edge.id,edge])).values()));"
           "await y();}}),(0,Z.jsx)(X1t,{isLoading:Qt||!n,workflowReady:n,")
     source = integrate_hmb_alignment_guides(source, editor_1350=editor_1350, editor_1360=editor_1360)
+    if editor_1360:
+        source = integrate_mart_boot_0136(source)
     return integrate_viewport_zoom_hint(source, editor_1350=editor_1350, editor_1360=editor_1360)
 
 

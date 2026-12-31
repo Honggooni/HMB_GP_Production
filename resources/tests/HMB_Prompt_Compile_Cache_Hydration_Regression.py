@@ -23,6 +23,29 @@ class CompileCacheHydration(unittest.TestCase):
         visible=self.visible(state);machine=self.machine(state)
         return visible,machine,target._prompt_semantic_fingerprint(state,public_prompt=visible,machine_prompt=machine)
 
+    def test_merge_snapshot_materializes_without_copying_the_whole_input_twice(self):
+        raw = copy.deepcopy(self.state)
+        raw["multi_shot_enabled"] = False
+        raw["shot_documents"] = {"another/shot": '{"name":"다른 샷"}'}
+        original = copy.deepcopy(raw)
+        normalized = target._normalize_state(raw)
+        expected = copy.deepcopy(normalized)
+        expected["multi_shot_enabled"] = True
+        target._store_prompt_shot_document(expected)
+        with mock.patch.object(target, "_get_parameter_raw", return_value=raw), \
+                mock.patch.object(target, "_normalize_state", return_value=normalized), \
+                mock.patch.object(target.copy, "deepcopy", wraps=copy.deepcopy) as clone:
+            snapshot = self.node._hmb_prompt_merge_snapshot()
+            self.assertFalse(any(c.args[0] is normalized for c in clone.call_args_list))
+        self.assertEqual(snapshot["materialized_documents"], expected["shot_documents"])
+        self.assertEqual(snapshot["state"]["shot_documents"], original["shot_documents"])
+        self.assertFalse(snapshot["state"]["multi_shot_enabled"])
+        snapshot["materialized_documents"].clear()
+        snapshot["state"]["shot_documents"].clear()
+        snapshot["raw_widget"]["shot_documents"].clear()
+        self.assertEqual(normalized["shot_documents"], original["shot_documents"])
+        self.assertEqual(raw, original)
+
     def test_output_connections_belong_to_the_prompts_own_open_workflow(self):
         connections = object()
         owner = types.SimpleNamespace(closed=False, flows=types.SimpleNamespace(connections=connections))
@@ -156,6 +179,88 @@ class CompileCacheHydration(unittest.TestCase):
         native.GriptapeNodes=types.SimpleNamespace(EventManager=lambda:types.SimpleNamespace(event_loop=types.SimpleNamespace(is_running=lambda:running)))
         return {native.__name__:native}
 
+    def test_publisher_pass_only_covers_the_same_shot_and_physical_sources(self):
+        node = self.node
+        asset = types.SimpleNamespace(name="asset")
+        picker = types.SimpleNamespace(name="picker")
+        node._hmb_connected_source_nodes.update({
+            target.SHOT_ASSET_INPUT_PARAMETER_NAME: asset,
+            target.SHOT_PICKER_INPUT_PARAMETER_NAME: picker,
+        })
+        selected = dict(enabled=True, channel_uuid="channel", shot_uuid="shot")
+        node._hmb_shot_routing_status(dict(ok=True, code="ready"))
+        with mock.patch.object(node, "_hmb_shot_channel_subscription", return_value=selected):
+            confirm = node._hmb_confirm_prompt_input_topology
+            for channel, shot, image, video in (
+                ("other", "shot", asset, picker),
+                ("channel", "other", asset, picker),
+                ("channel", "shot", copy.copy(asset), picker),
+                ("channel", "shot", asset, copy.copy(picker)),
+                ("channel", "shot", asset, None),
+            ):
+                confirm("channel", "shot", asset, picker)
+                self.assertTrue(node._hmb_verified_prompt_inputs)
+                confirm(channel, shot, image, video)
+                self.assertFalse(node._hmb_verified_prompt_inputs)
+            confirm("channel", "shot", asset, picker)
+            node._hmb_shot_routing_status(dict(ok=True, code="source_preparing"))
+            self.assertFalse(node._hmb_verified_prompt_inputs)
+            confirm("channel", "shot", asset, picker)
+            self.assertFalse(node._hmb_verified_prompt_inputs)
+            node._hmb_shot_routing_status(dict(ok=True, code="ready"))
+            picker._hmb_node_deleted = True
+            confirm("channel", "shot", asset, picker)
+            self.assertFalse(node._hmb_verified_prompt_inputs)
+
+    def test_verified_pass_skips_only_the_recheck_and_still_reads_current_inputs(self):
+        node = self.node
+        asset = types.SimpleNamespace(name="same asset")
+        node._hmb_connected_source_nodes[target.SHOT_ASSET_INPUT_PARAMETER_NAME] = asset
+        node._hmb_shot_routing_status(dict(ok=True, code="ready"))
+        selected = dict(enabled=True, channel_uuid="channel", shot_uuid="shot")
+        with (mock.patch.object(node, "_hmb_shot_channel_subscription", return_value=selected),
+              mock.patch.object(node, "_reconcile_shared_shot_edges") as reconcile,
+              mock.patch.object(node, "_write_dashboard_state", return_value=self.state) as read,
+              mock.patch.object(node, "_hmb_has_verified_execution_shot", return_value=False),
+              mock.patch.object(node, "_hmb_clear_unbound_execution_outputs") as clear):
+            node._hmb_confirm_prompt_input_topology("channel", "shot", asset, None)
+            node._sync_prompt_output_from_state(allow_picker_hydration_pending=True)
+            read.assert_called_once()
+            clear.assert_called_once()
+            reconcile.assert_not_called()
+            selected["shot_uuid"] = "another"
+            node._sync_prompt_output_from_state(allow_picker_hydration_pending=True)
+            reconcile.assert_called_once()
+            reconcile.reset_mock()
+            selected["shot_uuid"] = "shot"
+            node._hmb_shot_routing_status(dict(ok=False, code="route_incomplete"))
+            node._sync_prompt_output_from_state(allow_picker_hydration_pending=True)
+            reconcile.assert_called_once()
+            self.assertEqual(read.call_count, 3)
+
+    def test_whole_flow_success_cannot_override_a_pending_or_replaced_source(self):
+        node = self.node
+        asset = types.SimpleNamespace(name="asset")
+        node._hmb_connected_source_nodes[target.SHOT_ASSET_INPUT_PARAMETER_NAME] = asset
+        selected = dict(enabled=True, channel_uuid="channel", shot_uuid="shot")
+        def reconcile(owner):
+            self.assertIs(owner, node)
+            owner._hmb_shot_routing_status(dict(ok=True, code=status))
+            if status == "ready":
+                owner._hmb_confirm_prompt_input_topology("channel", "shot", publisher, None)
+            return dict(ok=True, code="ready")
+        routing = types.SimpleNamespace(reconcile_shot_routing=reconcile)
+        with (mock.patch.dict(sys.modules, {"_hmb_shot_routing": routing}),
+              mock.patch.object(node, "_hmb_shot_channel_subscription", return_value=selected)):
+            for status, publisher, expected in (
+                ("ready", asset, True),
+                ("source_preparing", asset, False),
+                ("ready", asset, True),
+                ("ready", copy.copy(asset), False),
+            ):
+                self.assertTrue(node._reconcile_shared_shot_edges()["ok"])
+                self.assertIs(bool(node._hmb_verified_prompt_inputs), expected)
+
     def test_running_loop_hydration_retains_raw_inputs_then_commits_once(self):
         state=copy.deepcopy(self.state);state['text'][next(iter(target.TEXT_FIELD_DEFAULTS))]='saved literal 0 OFF {keep}'
         writes=[(target.WIDGET_PARAMETER_NAME,target._json_dumps(state)),(target.PICKER_INPUT_PARAMETER_NAME,'{}'),
@@ -192,6 +297,21 @@ class CompileCacheHydration(unittest.TestCase):
             self.assertFalse(self.node._hmb_initial_source_hydration_pending)
             self.assertEqual(sync.call_count,1)
             self.assertEqual(self.node._hmb_last_machine_prompt_output,self.machine(target._normalize_state(state)))
+
+    def test_saved_wire_is_read_once_per_initial_setter(self):
+        # Retain the original serialized value and inspect dormant documents
+        # even when the visible shot has no persisted route.
+        state = copy.deepcopy(self.state)
+        state["shot_documents"] = {"other/shot": target._json_dumps({"picker":{"shot_routing":{"generation":7}}})}
+        raw = target._json_dumps(state)
+        with (mock.patch.dict(sys.modules, self.loop_modules()),
+              mock.patch.object(self.node, "_schedule_post_hydration_shot_reconcile", return_value=True),
+              mock.patch.object(target, "_parse_state", wraps=target._parse_state) as parse):
+            for attempt in (1, 2):
+                self.node.set_parameter_value(target.WIDGET_PARAMETER_NAME, raw, initial_setup=True)
+                self.assertEqual(sum(call.args[0] is raw for call in parse.call_args_list), attempt)
+                self.assertTrue(self.node._hmb_routing_hydration_rebase_pending)
+                self.assertEqual(self.node._hmb_last_accepted_widget_state, raw)
 
     def test_no_running_loop_preserves_synchronous_hydration(self):
         with mock.patch.dict(sys.modules,self.loop_modules(False)),mock.patch.object(self.node,'_schedule_post_hydration_shot_reconcile',return_value=False),mock.patch.object(self.node,'_reconcile_connected_source_inputs_from_graph',return_value=True) as reconcile,mock.patch.object(self.node,'_sync_prompt_output_now') as sync:

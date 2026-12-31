@@ -2084,6 +2084,99 @@ def _concrete_scope_mesh(shape, require_depth_api=False):
     return True
 
 
+def _create_picker_exclusion_layer(allowed, excluded):
+    """Hide exact paths only, rejecting partial instances before changing Maya."""
+    if not excluded:
+        return ""
+    allowed_identities = set(_dag_object_identity(shape) for shape in allowed)
+    excluded_identities = set(_dag_object_identity(shape) for shape in excluded)
+    partial_instances = sorted(
+        identity
+        for identity in allowed_identities.intersection(excluded_identities)
+        if identity
+    )
+    if partial_instances:
+        raise RuntimeError(
+            "Picker render scope cannot safely split assigned and excluded "
+            "instances of the same Maya shape object: {0}. Assign or exclude "
+            "the complete instanced asset.".format(
+                ", ".join(partial_instances[:12])
+            )
+        )
+
+    layer = ""
+    if excluded:
+        try:
+            layer = cmds.createDisplayLayer(
+                empty=True,
+                name="HMB_Picker_Excluded",
+                number=1,
+            )
+            cmds.editDisplayLayerMembers(
+                layer,
+                excluded,
+                noRecurse=True,
+            )
+            cmds.setAttr(layer + ".visibility", False)
+            if bool(cmds.getAttr(layer + ".visibility")):
+                raise RuntimeError("temporary exclusion layer remained visible")
+            members = cmds.editDisplayLayerMembers(
+                layer,
+                query=True,
+                fullNames=True,
+            ) or []
+            member_paths = set(_long_names(members))
+            missing = [shape for shape in excluded if shape not in member_paths]
+            unverified = [
+                shape
+                for shape in missing
+                if not _display_layer_hidden(shape)[0]
+            ]
+            if unverified:
+                raise RuntimeError(
+                    "{0} of {1} excluded DAG paths did not join the temporary "
+                    "display layer; first paths: {2}".format(
+                        len(unverified),
+                        len(excluded),
+                        ", ".join(unverified[:12]),
+                    )
+                )
+        except Exception as exc:
+            if layer:
+                _release_temporary_render_scope_layer({"temporary_exclusion_layer": layer})
+            raise RuntimeError(
+                "Picker render scope could not guarantee exclusion of "
+                "unassigned/eye-disabled geometry: {0}".format(exc)
+            )
+
+    return layer
+
+
+def _apply_original_hidden_scope(job):
+    """Original retains every authored visible surface except explicit Picker exclusions."""
+    requested = job["original_hidden_paths"]
+    if not isinstance(requested, list) or not all(
+        isinstance(path, str) and path.startswith("|") and path == _clean(path)
+        for path in requested
+    ):
+        raise RuntimeError("Original visibility requires exact Maya DAG paths.")
+    hidden = _validated_picker_hidden_paths({
+        "hidden_paths": requested,
+        "hidden_mesh_identities": job.get("hidden_mesh_identities"),
+    })
+    if hidden != requested:
+        raise RuntimeError("Original visibility paths changed. READ the scene again.")
+    allowed, excluded = [], []
+    for shape in _all_scope_drawable_shapes():
+        (excluded if _picker_path_is_hidden(shape, hidden) else allowed).append(shape)
+    layer = _create_picker_exclusion_layer(allowed, excluded)
+    job["_original_hidden_paths"] = hidden
+    job["_original_hidden_shapes"] = excluded
+    job["_render_scope_shapes"] = allowed
+    job["_viewport_quality_scope_shapes"] = allowed
+    return {"temporary_exclusion_layer": layer}
+
+
 def _apply_assigned_render_scope(bindings, job):
     """Keep only authored-visible, color-bound, Picker-enabled geometry.
 
@@ -2148,64 +2241,7 @@ def _apply_assigned_render_scope(bindings, job):
         if _picker_path_is_hidden(shape, hidden_paths)
     )
     excluded = [shape for shape in drawable_shapes if shape not in allowed_set]
-    allowed_identities = set(_dag_object_identity(shape) for shape in allowed)
-    excluded_identities = set(_dag_object_identity(shape) for shape in excluded)
-    partial_instances = sorted(
-        identity
-        for identity in allowed_identities.intersection(excluded_identities)
-        if identity
-    )
-    if partial_instances:
-        raise RuntimeError(
-            "Picker render scope cannot safely split assigned and excluded "
-            "instances of the same Maya shape object: {0}. Assign or exclude "
-            "the complete instanced asset.".format(
-                ", ".join(partial_instances[:12])
-            )
-        )
-
-    layer = ""
-    if excluded:
-        try:
-            layer = cmds.createDisplayLayer(
-                empty=True,
-                name="HMB_Picker_Excluded",
-                number=1,
-            )
-            cmds.editDisplayLayerMembers(
-                layer,
-                excluded,
-                noRecurse=True,
-            )
-            cmds.setAttr(layer + ".visibility", False)
-            if bool(cmds.getAttr(layer + ".visibility")):
-                raise RuntimeError("temporary exclusion layer remained visible")
-            members = cmds.editDisplayLayerMembers(
-                layer,
-                query=True,
-                fullNames=True,
-            ) or []
-            member_paths = set(_long_names(members))
-            missing = [shape for shape in excluded if shape not in member_paths]
-            unverified = [
-                shape
-                for shape in missing
-                if not _display_layer_hidden(shape)[0]
-            ]
-            if unverified:
-                raise RuntimeError(
-                    "{0} of {1} excluded DAG paths did not join the temporary "
-                    "display layer; first paths: {2}".format(
-                        len(unverified),
-                        len(excluded),
-                        ", ".join(unverified[:12]),
-                    )
-                )
-        except Exception as exc:
-            raise RuntimeError(
-                "Picker render scope could not guarantee exclusion of "
-                "unassigned/eye-disabled geometry: {0}".format(exc)
-            )
+    layer = _create_picker_exclusion_layer(allowed, excluded)
 
     scope_digest = hashlib.sha256(
         "\n".join(allowed).encode("utf-8")
@@ -5862,8 +5898,40 @@ class _OriginalLambertOverrideController(object):
         self.report["status"] = "applied"
         return dict(self.report)
 
+    def _original_pattern_shader(self, color, pattern_root, shapes, patterns, alpha):
+        """Use one Mask projector per target and a distinct shader per authored cutout."""
+        name = "HMB_Original_{0}_{1}".format(
+            _safe_token(color), hashlib.sha1(pattern_root.encode("utf-8")).hexdigest()[:10]
+        )
+        if pattern_root not in patterns:
+            frame = self.job.get("_world_pattern_reference_frame")
+            if frame is not None and not patterns:
+                cmds.currentTime(frame, edit=True, update=True)
+            folder = os.path.dirname(os.path.abspath(self.job.get("result_path") or os.getcwd()))
+            _, record, projection = _world_projected_pattern_group(
+                name, MARKER_PATTERNS[color], pattern_root, shapes,
+                os.path.join(folder, "world_pattern_textures"), _world_pattern_cell_units(self.job),
+                projection_nodes=self.created_nodes,
+            )
+            if (not projection or record.get("projection_node") != projection
+                    or record.get("subject_root") != pattern_root
+                    or record.get("pattern") != MARKER_PATTERNS[color]):
+                raise RuntimeError("Original world projection did not resolve: " + pattern_root)
+            record.update({"color": color, "reference_frame": frame, "applied_shape_count": 0})
+            patterns[pattern_root] = record
+        return _projected_surface_group(
+            name, patterns[pattern_root]["projection_node"],
+            self._native_coverage_source(alpha) if alpha else "",
+            shader_only_nodes=self.created_nodes,
+        )
+
     def _apply_original_colors(self):
-        """Tint only explicitly bound Original body members after the authored Set split."""
+        """Apply Mask choices only to explicit Original members after the authored Set split."""
+        hidden = self.job.get("_original_hidden_paths", [])
+        hidden_shapes = self.job.get("_original_hidden_shapes", [])
+        if hidden:
+            self.report["original_hidden_paths"] = list(hidden)
+            self.report["original_hidden_shape_count"] = len(hidden_shapes)
         raw = self.job.get("original_color_bindings", [])
         if raw == []:
             return
@@ -5877,12 +5945,21 @@ class _OriginalLambertOverrideController(object):
         # The same parent-before-child order as Mask lets a nested assignment
         # override just its subtree. Never narrow the Original viewport scope.
         targets = {}
+        pattern_sources = {}
+        skipped_patterns = {}
         for binding in bindings:
             color = binding["color"]
             root = binding["subject_root"]
-            if color not in MARKER_COLORS or not root.startswith("|"):
-                raise RuntimeError("Original requires a solid color and an exact Maya path: " + root)
+            if not root.startswith("|"):
+                raise RuntimeError("Original requires an exact Maya path: " + root)
+            pattern_root = root if color in MARKER_PATTERNS else ""
             matches = [shape for shape in self.scope_shapes if shape == root or shape.startswith(root + "|")]
+            if _picker_path_is_hidden(root, hidden) or (
+                not matches and any(shape.startswith(root + "|") for shape in hidden_shapes)
+            ):
+                if pattern_root:
+                    skipped_patterns[root] = "hidden"
+                continue
             if not matches:
                 raise RuntimeError("Original color target has no matching renderable surface: " + root)
             excluded = binding.get("excluded_pattern_paths", ())
@@ -5891,7 +5968,12 @@ class _OriginalLambertOverrideController(object):
                     continue
                 if any(shape == path or shape.startswith(path + "|") for path in excluded):
                     continue
-                targets[shape] = color
+                targets[shape] = (color, pattern_root)
+                if pattern_root:
+                    # Compute bounds before child overrides, exactly as in the Mask pass.
+                    pattern_sources.setdefault(root, []).append(shape)
+            if pattern_root and root not in pattern_sources:
+                skipped_patterns[root] = "protected_material"
 
         # Resolve the actual body SGs *after* an eye/body split. A single SG
         # may span assets or several exact face ranges under one transform.
@@ -5899,6 +5981,8 @@ class _OriginalLambertOverrideController(object):
         for shape in targets:
             groups.update(_shape_shading_groups(shape))
         shaders = {}
+        patterns = {}
+        preserved_transmission = set()
         resolved = set()
         colored = set()
         for group in sorted(groups):
@@ -5915,17 +5999,23 @@ class _OriginalLambertOverrideController(object):
                 resolved.add(shape)
                 if group in self.report.get("static_transmission", {}):
                     # As in the neutral pass, keep the native transparent surface.
+                    preserved_transmission.add(shape)
                     continue
                 colored.add(shape)
                 by_color.setdefault(targets[shape], []).append(member)
             alpha = self.report.get("spatial_transmission", {}).get(group, "")
             remaining = set(members)
-            for color, selected in by_color.items():
-                key = (color, alpha)
+            for (color, pattern_root), selected in by_color.items():
+                key = (color, pattern_root, alpha)
                 if key not in shaders:
-                    shader = self._create_lambert(MARKER_COLORS[color])
-                    if alpha:
-                        _connect_authored_transparency(self._native_coverage_source(alpha), shader + ".transparency")
+                    if pattern_root:
+                        shader = self._original_pattern_shader(
+                            color, pattern_root, pattern_sources[pattern_root], patterns, alpha,
+                        )
+                    else:
+                        shader = self._create_lambert(MARKER_COLORS[color])
+                        if alpha:
+                            _connect_authored_transparency(self._native_coverage_source(alpha), shader + ".transparency")
                     shaders[key] = shader
                 if len(selected) == len(members):
                     _original_connect(shaders[key] + ".outColor", group + ".surfaceShader")
@@ -5945,8 +6035,34 @@ class _OriginalLambertOverrideController(object):
         if resolved != set(targets):
             raise RuntimeError("Original color has unresolved material assignments: " +
                                ", ".join(sorted(set(targets) - resolved)))
-        self.report["original_color_lambert_count"] = len(shaders)
-        self.report["original_color_shape_count"] = len(colored)
+        pattern_count = 0
+        for shape in colored:
+            root = targets[shape][1]
+            if root:
+                patterns[root]["applied_shape_count"] += 1
+                pattern_count += 1
+        for root, shapes in pattern_sources.items():
+            if root in patterns:
+                continue
+            remaining = [shape for shape in shapes if targets[shape][1] == root]
+            if not remaining:
+                skipped_patterns[root] = "overridden_by_descendant"
+            elif all(shape in preserved_transmission for shape in remaining):
+                skipped_patterns[root] = "protected_transmission"
+            else:
+                raise RuntimeError("Original world pattern was not applied: " + root)
+        if skipped_patterns:
+            self.report["original_skipped_patterns"] = [
+                {"subject_root": row["subject_root"], "color": row["color"],
+                 "pattern": MARKER_PATTERNS[row["color"]], "applied_shape_count": 0,
+                 "reason": skipped_patterns[row["subject_root"]]}
+                for row in bindings if row["subject_root"] in skipped_patterns
+            ]
+        if patterns or skipped_patterns:
+            self.report["original_world_patterns"] = [patterns[root] for root in sorted(patterns)]
+            self.report["original_pattern_shape_count"] = pattern_count
+        self.report["original_color_lambert_count"] = sum(not key[1] for key in shaders)
+        self.report["original_color_shape_count"] = len(colored) - pattern_count
 
     def _create_lambert(self, color=None):
         # Original's usual 0.22 fill for a 0.5 body, scaled per channel to
@@ -6809,18 +6925,22 @@ def _world_pattern_bounds(shapes, cell_units):
     return bounds, center, width, height, depth
 
 
-def _world_pattern_texture(name, pattern, texture_folder):
+def _world_pattern_texture(name, pattern, texture_folder, created_nodes=None):
     place = cmds.shadingNode(
         "place2dTexture",
         asUtility=True,
         name=name + "_Place2d",
     )
+    if created_nodes is not None:
+        created_nodes.append(place)
     if pattern in _CHECKER_COLORS:
         texture = cmds.shadingNode(
             "checker",
             asTexture=True,
             name=name + "_Checker",
         )
+        if created_nodes is not None:
+            created_nodes.append(texture)
         _set_checker_colors(cmds, texture, pattern)
         if cmds.objExists(texture + ".contrast"):
             cmds.setAttr(texture + ".contrast", 1.0)
@@ -6830,6 +6950,8 @@ def _world_pattern_texture(name, pattern, texture_folder):
             asTexture=True,
             name=name + "_Grid",
         )
+        if created_nodes is not None:
+            created_nodes.append(texture)
         if pattern == "floor_grid":
             line_color = (1.0, 0.906, 0.592)
             filler_color = (0.42, 0.33, 0.20)
@@ -6859,6 +6981,8 @@ def _world_pattern_texture(name, pattern, texture_folder):
                 asTexture=True,
                 name=name + "_File",
             )
+        if created_nodes is not None:
+            created_nodes.append(texture)
         cmds.setAttr(texture + ".fileTextureName", texture_path, type="string")
         try:
             cmds.setAttr(texture + ".colorSpace", "Raw", type="string")
@@ -6870,23 +6994,23 @@ def _world_pattern_texture(name, pattern, texture_folder):
     return place, texture
 
 
-def _projected_surface_group(name, projection, transparency_source=""):
+def _projected_surface_group(name, projection, transparency_source="", shader_only_nodes=None):
     shader = cmds.shadingNode(
         "surfaceShader",
         asShader=True,
         name=name + "_SurfaceShader",
     )
-    shading_group = cmds.sets(
-        renderable=True,
-        noSurfaceShader=True,
-        empty=True,
-        name=shader + "SG",
-    )
-    cmds.connectAttr(
-        projection + ".outColor",
-        shader + ".outColor",
-        force=True,
-    )
+    if shader_only_nodes is not None:
+        shader_only_nodes.append(shader)
+        _original_connect(projection + ".outColor", shader + ".outColor")
+    else:
+        shading_group = cmds.sets(
+            renderable=True,
+            noSurfaceShader=True,
+            empty=True,
+            name=shader + "SG",
+        )
+        cmds.connectAttr(projection + ".outColor", shader + ".outColor", force=True)
     if transparency_source:
         _connect_authored_transparency(
             transparency_source,
@@ -6900,6 +7024,8 @@ def _projected_surface_group(name, projection, transparency_source=""):
             0.0,
             type="double3",
         )
+    if shader_only_nodes is not None:
+        return shader
     cmds.connectAttr(
         shader + ".outColor",
         shading_group + ".surfaceShader",
@@ -6955,6 +7081,7 @@ def _world_projected_pattern_group(
     shapes,
     texture_folder,
     cell_units,
+    projection_nodes=None,
 ):
     projection_type, projection_axis = _world_pattern_projection_type(pattern)
     bounds, center, width, height, depth = _world_pattern_bounds(
@@ -6966,11 +7093,10 @@ def _world_projected_pattern_group(
     )
     repeat_u, repeat_v = repeats
 
-    place2d, texture = _world_pattern_texture(
-        name,
-        pattern,
-        texture_folder,
-    )
+    if projection_nodes is None:
+        place2d, texture = _world_pattern_texture(name, pattern, texture_folder)
+    else:
+        place2d, texture = _world_pattern_texture(name, pattern, texture_folder, projection_nodes)
     cmds.setAttr(place2d + ".repeatU", repeat_u)
     cmds.setAttr(place2d + ".repeatV", repeat_v)
 
@@ -6979,6 +7105,8 @@ def _world_projected_pattern_group(
         asTexture=True,
         name=name + "_Projection",
     )
+    if projection_nodes is not None:
+        projection_nodes.append(projection)
     enum_names = (
         cmds.attributeQuery(
             "projType",
@@ -7000,6 +7128,8 @@ def _world_projected_pattern_group(
 
     root_transform = _world_pattern_root_transform(root)
     anchor = cmds.createNode("transform", name=name + "_RootAnchor")
+    if projection_nodes is not None:
+        projection_nodes.append(anchor)
     constraint_nodes = cmds.parentConstraint(
         root_transform,
         anchor,
@@ -7037,6 +7167,8 @@ def _world_projected_pattern_group(
         asUtility=True,
         name=name + "_Projector",
     )
+    if projection_nodes is not None:
+        projection_nodes.append(projector)
     parented = cmds.parent(projector, anchor, relative=True) or []
     if parented:
         projector = parented[0]
@@ -7052,6 +7184,8 @@ def _world_projected_pattern_group(
         asUtility=True,
         name=name + "_WorldScaleCompensator",
     )
+    if projection_nodes is not None:
+        projection_nodes.append(scale_compensator)
     cmds.setAttr(scale_compensator + ".operation", 2)
     cmds.setAttr(
         scale_compensator + ".input1",
@@ -7081,7 +7215,9 @@ def _world_projected_pattern_group(
         projection + ".placementMatrix",
         force=True,
     )
-    shading_group = _projected_surface_group(name, projection)
+    # Original connects one projector to as many cutout-specific shaders as needed.
+    # Its temporary anchor owns the constraints and its place3d child.
+    shading_group = _projected_surface_group(name, projection) if projection_nodes is None else None
     return shading_group, {
         "pattern": pattern,
         "subject_root": root,
@@ -18054,6 +18190,7 @@ def run(job_path, _snapshot_job=None, _opened_scene=None):
     previous_evaluation_mode = None
     capture_render_layer = None
     coverage_controller = None
+    original_exclusion = {}
     try:
         _emit_console("INFO", "Background runner started.")
         _emit_console("INFO", "Job file: {0}".format(job_path))
@@ -18307,6 +18444,8 @@ def run(job_path, _snapshot_job=None, _opened_scene=None):
                 ),
                 **render_scope_report
             )
+        elif apply_original_lambert_override and job.get("original_hidden_paths"):
+            original_exclusion = _apply_original_hidden_scope(job)
         # Capture the authored SG/material alpha graph before either Smooth
         # Preview or temporary marker/depth assignment changes scene-local
         # viewport state.  The source scene and source materials are never saved
@@ -18553,11 +18692,13 @@ def run(job_path, _snapshot_job=None, _opened_scene=None):
                 "Applying a soft midgray body while preserving authored eyes and explicitly selected materials.",
             )
             try:
+                job["_world_pattern_reference_frame"] = float(frames[0])
                 original_material_controller = (
                     _OriginalLambertOverrideController(job)
                 )
                 original_material_controller.apply()
-                if original_material_controller.report["eye_textures_enabled"]:
+                if (original_material_controller.report["eye_textures_enabled"]
+                        or original_material_controller.report.get("original_pattern_shape_count")):
                     render_options_report = _set_viewport_render_options(
                         preserve_authored_look=True,
                         original_lambert_mode=True,
@@ -18910,6 +19051,8 @@ def run(job_path, _snapshot_job=None, _opened_scene=None):
             payload["assignment_mode"] = ORIGINAL_LAMBERT_ASSIGNMENT_MODE
             if job.get("original_color_bindings"):
                 payload["original_color_bindings"] = job["original_color_bindings"]
+            if job.get("original_hidden_paths"):
+                payload["original_hidden_paths"] = job["original_hidden_paths"]
             payload["original_contact_shadow_profile"] = ORIGINAL_CONTACT_SHADOW_PROFILE
             payload["original_material_override_profile"] = (
                 ORIGINAL_MATERIAL_OVERRIDE_PROFILE
@@ -19079,6 +19222,9 @@ def run(job_path, _snapshot_job=None, _opened_scene=None):
             result["viewport_quality_profile"] = FULL_SMOOTH_VIEWPORT_QUALITY_PROFILE
             result["viewport_quality_report"] = quality_report
         if apply_original_lambert_override:
+            for key in ("original_color_bindings", "original_hidden_paths"):
+                if job.get(key):
+                    result[key] = job[key]
             result["original_contact_shadow_profile"] = ORIGINAL_CONTACT_SHADOW_PROFILE
             result["original_material_override_profile"] = (
                 ORIGINAL_MATERIAL_OVERRIDE_PROFILE
@@ -19145,6 +19291,13 @@ def run(job_path, _snapshot_job=None, _opened_scene=None):
         raise
     finally:
         layer_restore_error = None
+        if original_exclusion:
+            try:
+                _release_temporary_render_scope_layer(original_exclusion)
+            except Exception as exc:
+                layer_restore_error = exc
+                result.update({"ok": False, "error": str(exc), "traceback": traceback.format_exc()})
+                _write_json(result_path, result)
         if coverage_controller is not None:
             try:
                 coverage_controller.finish()

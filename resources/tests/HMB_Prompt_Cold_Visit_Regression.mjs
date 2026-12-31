@@ -423,6 +423,14 @@ function setupWidget(mode) {
       }
       const previous = rows()[keyboardRow].querySelector('select[data-field="binding_video_slots"][data-binding-index="1"]');
       previous.focus({ preventScroll: true });
+      if (mode === 'after') {
+        const expected = widget.hmbPromptVideoBindingSlotSelection(latest, 3);
+        const actual = [...previous.options].map(option => option.value);
+        if (previous.hasAttribute('data-hmb-video-options-pending') || previous.value !== expected.value
+          || JSON.stringify(actual) !== JSON.stringify(expected.choices)) {
+          throw Error('Opening a video binding did not restore its saved slot and exact active choices');
+        }
+      }
     };
     const checkKeyboardColorFocus = () => {
       const color = colorControl();

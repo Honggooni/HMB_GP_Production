@@ -154,6 +154,54 @@ class ReadQueueRegression(unittest.TestCase):
         for index in range(1,6):
             self.assertEqual((self.base/f'preserved-{index}.mp4').read_bytes(),f'original-{index}'.encode())
 
+    def test_read_stop_only_cancels_the_scoped_live_reservation(self):
+        def stop(number, target, key):
+            command = self.command(number, key)
+            command["action"] = "stop_read"
+            command["payload"]["target_action_id"] = target
+            self.node._handle_picker_command(command)
+        held = object()
+        observed = []
+        def read(scene, context=None):
+            self.node._hmb_active_process = held
+            try:
+                stop(2, "read-1", "wrong-owner")
+                stop(1, "retired", "wrong-request")
+                observed.append(self.node._hmb_cancel_requested.is_set())
+                stop(1, "read-1", "stop-request")
+                stop(1, "read-1", "stop-repeated")
+                observed.append(self.node._hmb_cancel_requested.is_set())
+            finally:
+                self.node._hmb_active_process = None
+            raise RuntimeError("cancelled fixture")
+        before = self.media()
+        with patch.object(picker, "_terminate_process") as terminate, patch.object(self.node, "_read_scene_mode", side_effect=read):
+            self.node._handle_picker_command(self.command(1))
+            self.assertEqual(observed, [False, True])
+            terminate.assert_called_once_with(held)
+            self.assertEqual(self.receipts()[SHOTS[0]]["status"], "cancelled")
+            self.node._hmb_cancel_requested.clear()
+            self.node._hmb_pending_operation_id = "another-reservation"
+            stop(1, "read-1", "late-duplicate")
+            self.assertFalse(self.node._hmb_cancel_requested.is_set())
+            self.assertEqual(self.media(), before)
+
+    def test_stop_after_dequeue_before_reservation(self):
+        publish = self.node._publish_picker_read_receipt
+        def before_reservation(job, status, message, **kwargs):
+            publish(job, status, message, **kwargs)
+            if status == "running":
+                cancel = self.command(1, "stop-before-reserve")
+                cancel["action"] = "cancel_pending"
+                cancel["payload"]["target_action_id"] = "read-1"
+                self.node._handle_picker_command(cancel)
+        with patch.object(self.node, "_publish_picker_read_receipt", side_effect=before_reservation), patch.object(self.node, "_read_scene_mode") as read:
+            self.node._handle_picker_command(self.command(1))
+            self.assertEqual(self.receipts()[SHOTS[0]]["status"], "cancelled")
+            read.assert_not_called()
+            self.node._handle_picker_command(self.command(1, "next-read"))
+            read.assert_called_once()
+
     def test_complete_receipt_follows_the_resolved_scene_for_mask_copy(self):
         # Simulate a mapped drive resolving to a different spelling without a share.
         resolved = (self.base / "resolved" / self.scene.name).as_posix()

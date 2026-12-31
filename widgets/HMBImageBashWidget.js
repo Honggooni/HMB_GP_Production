@@ -614,7 +614,10 @@ function mountEditor(container, props = {}) {
       status.title = error ? text : "";
       status.dataset.error = String(error);
     }
+    const minZoom = .25, maxZoom = 5;
     function fit() {
+      $("[data-zoom-in]").disabled = zoom >= maxZoom;
+      $("[data-zoom-out]").disabled = zoom <= minZoom;
       const scale = Math.min((view.clientWidth - 28) / width, (view.clientHeight - 28) / height, 1) * zoom;
       canvas.style.width = `${Math.max(1, width * scale)}px`;
       canvas.style.height = `${Math.max(1, height * scale)}px`;
@@ -708,7 +711,9 @@ function mountEditor(container, props = {}) {
         if (key === "visible") field.checked = !!layer && layer.visible !== false;
         else field.value = layer ? fieldNumber(layer, key) : "";
       }
-      for (const name of ["up", "down", "copy", "delete"]) $(`[data-${name}]`).disabled = !layer || disabled;
+      $("[data-up]").disabled = !layer || disabled || layer === layers[0];
+      $("[data-down]").disabled = !layer || disabled || layer === layers[layers.length - 1];
+      for (const name of ["copy", "delete"]) $(`[data-${name}]`).disabled = !layer || disabled;
       $("[data-undo]").disabled = !history.length || disabled;
       $("[data-redo]").disabled = !redo.length || disabled;
     }
@@ -761,8 +766,8 @@ function mountEditor(container, props = {}) {
         if (event.shiftKey) restore(redo, history); else restore(history, redo);
       }
     });
-    $("[data-zoom-in]").onclick = () => { zoom = Math.min(zoom * 1.25, 5); fit(); };
-    $("[data-zoom-out]").onclick = () => { zoom = Math.max(zoom / 1.25, .25); fit(); };
+    $("[data-zoom-in]").onclick = () => { zoom = Math.min(zoom * 1.25, maxZoom); fit(); };
+    $("[data-zoom-out]").onclick = () => { zoom = Math.max(zoom / 1.25, minZoom); fit(); };
     $("[data-zoom-fit]").onclick = () => { zoom = 1; fit(); };
     function point(event) {
       const rect = canvas.getBoundingClientRect();

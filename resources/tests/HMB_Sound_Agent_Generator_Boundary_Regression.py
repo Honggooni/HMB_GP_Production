@@ -393,6 +393,27 @@ class GeneratorSoundBoundary(unittest.TestCase):
         self.params["generate_audio"] = True
         self.assertTrue(self.resolve()["generate_audio"])
 
+    def test_prompt_audio_badge_skips_ineligible_tracks_and_verifies_positive_originals(self):
+        effective = deepcopy(self.snapshot)
+        agent = self.install_prompt_authority(effective)
+        agent._hmb_shot_manager_enabled = lambda: False
+        self.node._hmb_seedance_execution_mode = lambda: "shot"
+        self.node.get_parameter_value = self.params.get
+        originals = self.source._hmb_sound_snapshot_for = Mock(wraps=self.source._hmb_sound_snapshot_for)
+        badge = self.node._hmb_has_prompt_sound_audio
+        for tracks in ([], [dict(self.track, enabled=False)], [dict(self.track, purpose="mix")],
+                       [dict(self.track, shot_uuid="33333333-3333-4333-8333-333333333333")]):
+            with self.subTest(tracks=tracks):
+                effective["tracks"] = tracks
+                self.assertFalse(badge())
+                originals.assert_not_called()
+        effective["tracks"] = [deepcopy(self.track)]
+        self.assertTrue(badge())
+        originals.assert_called_once_with(channel_uuid=fixture.CHANNEL, shot_uuid=fixture.SHOT)
+        effective["tracks"][0]["media_signature"] = "f" * 64
+        self.assertFalse(badge())
+        self.assertEqual(originals.call_count, 2)
+
     def test_prompt_disable_overrides_direct_sound_without_erasing_original_selection(self):
         effective = deepcopy(self.snapshot)
         effective["tracks"][0]["enabled"] = False

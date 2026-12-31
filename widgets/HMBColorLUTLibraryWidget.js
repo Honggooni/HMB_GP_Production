@@ -2856,8 +2856,7 @@ function hmbMountCutEditor(root, options) {
     const prefix=review ? "구간 반복 · " : trimSide ? (trimSide==="b"?"시작 · ":"끝 · ") : "";
     const text = `${prefix}${timeLabel(at)} / ${timeLabel(duration)} · F${displayedFrame()}`;
     if (position.textContent !== text) position.textContent = text;
-    const marker=rail.querySelector(".ct-selected .ct-marker");
-    if(marker&&c)marker.style.left=`${100*(frame-c.b+.5)/length(c)}%`;
+    if(marker.parentElement&&c)marker.style.left=`${100*(frame-c.b+.5)/length(c)}%`;
   }
   function summary() {
     // Match the exporter's per-cut rounding to the first clip's frame rate.
@@ -3069,17 +3068,27 @@ function hmbMountCutEditor(root, options) {
     else if(x+item.offsetWidth>parent.scrollLeft+parent.clientWidth)parent.scrollLeft=x+item.offsetWidth-parent.clientWidth;
   }
   const marker=node("i","ct-marker");
+  // Selection changes only affect the old/new buttons. Do not traverse
+  // every thumbnail and cut on a seek, a clip boundary or a trim gesture.
+  const sourceButtons=new Map();
+  let selectedSource=null;
   function decorate(follow=false){
-    for (const el of gallery.querySelectorAll(".ct-source")) {
-      const on=(audition || !clips.length) && el.dataset.source===picked;
-      el.setAttribute("aria-pressed",String(on));
+    const nextSource=(audition || !clips.length) ? sourceButtons.get(picked) : null;
+    if (selectedSource!==nextSource) {
+      selectedSource?.setAttribute("aria-pressed","false");
+      nextSource?.setAttribute("aria-pressed","true");
+      selectedSource=nextSource;
     }
-    if(audition)marker.remove();
-    for (let i=0;i<clips.length;i++){
-      const el=rail.children[i],on=!audition && index===i;
-      el.classList.toggle("ct-selected",on);
-      el.querySelector(".ct-clip").setAttribute("aria-pressed",String(on));
-      if(on)el.append(marker);
+    const prior=marker.parentElement;
+    const nextSlot=!audition && current() ? rail.children[index] : null;
+    if (prior!==nextSlot) {
+      prior?.classList.remove("ct-selected");
+      prior?.querySelector(".ct-clip")?.setAttribute("aria-pressed","false");
+      if (nextSlot) {
+        nextSlot.classList.add("ct-selected");
+        nextSlot.querySelector(".ct-clip").setAttribute("aria-pressed","true");
+        nextSlot.append(marker);
+      } else marker.remove();
     }
     if (follow && !audition) reveal(rail,rail.children[index]);
     options.onSelection?.();
@@ -3221,7 +3230,7 @@ function hmbMountCutEditor(root, options) {
   function galleryUI(appendFrom=0){
     stopWheel();
     const prior=gallery.scrollLeft;
-    if (!appendFrom) gallery.replaceChildren();
+    if (!appendFrom) {gallery.replaceChildren();sourceButtons.clear();selectedSource=null;}
     let i=0;
     for(const s of sources.values()){
       if (i++<appendFrom || s.timeline_only) continue;
@@ -3233,7 +3242,8 @@ function hmbMountCutEditor(root, options) {
         display("두 번 누르거나 타임라인으로 끌어 놓으면 새 컷으로 추가됩니다.");
       });
       el.dataset.source=s.id;el.style.setProperty("--ct-color",accent(s));
-      if (appendFrom) el.setAttribute("aria-pressed","false");
+      sourceButtons.set(s.id,el);
+      el.setAttribute("aria-pressed","false");
       const image=thumb(320);el.append(image);
       el.insertAdjacentHTML("beforeend",'<svg class="ct-used" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.4" stroke-linejoin="round" stroke-linecap="round"><path d="M5 12l4.5 4.5L19 7"/></svg>');
       el.ondblclick=()=>add(s.id,clips.length?index:-1);
@@ -3409,6 +3419,7 @@ function hmbMountCutEditor(root, options) {
       card.setAttribute("aria-label",active ? card.title+" · 타임라인 사용 중" : card.title);
     }
     syncRemovalButtons();
+    marker.remove();
     rail.replaceChildren();
     if(!clips.length) {
       const available=sources.has(picked) && !sources.get(picked).timeline_only;
@@ -3425,6 +3436,7 @@ function hmbMountCutEditor(root, options) {
       const clip=button("ct-clip","",clipTitle(i,c),()=>{
         normalView();select(i);start();
       });
+      clip.setAttribute("aria-pressed","false");
       const head=node("span","ct-caption"),film=node("span","ct-film"),shape=node("canvas","ct-wave");
       head.append(node("b","",label(s)),node("small","",`${length(c)}f`));
       shape.width=256;shape.height=36;wave(shape,c);
@@ -3603,7 +3615,10 @@ function hmbMountCutEditor(root, options) {
     if(previous.length!==sources.size || JSON.stringify(previous.filter(row=>ids.has(row.id)))!==nextGallery)return false;
     stopWheel();
     for(const card of gallery.querySelectorAll(".ct-source")){
-      if(!ids.has(card.dataset.source))card.parentElement.remove();
+      if(!ids.has(card.dataset.source)){
+        sourceButtons.delete(card.dataset.source);
+        card.parentElement.remove();
+      }
     }
     for(const id of sources.keys())if(!ids.has(id))sources.delete(id);
     scrollState();
@@ -3690,7 +3705,8 @@ function hmbMountCutEditor(root, options) {
     interaction?.cancel();disposed=true;life.abort();resize?.disconnect();resetMedia();
     stopWheel();
     if(drawId)win.cancelAnimationFrame(drawId);
-    renderer?.dispose();grades.clear();sources.clear();history=[];redoStack.length=0;clips=[];
+    renderer?.dispose();grades.clear();sources.clear();sourceButtons.clear();selectedSource=null;
+    history=[];redoStack.length=0;clips=[];
     root.removeAttribute("data-cut-preview-active");root.removeAttribute("data-cut-boundary");
   }
   return {sync,restoreSelectedGrade,setGrade,copyGrade,stop,draw,stepPreview,jump,clearTrim,cleanup,getTimeline,getIndex:()=>index,isAuditioning:()=>audition};

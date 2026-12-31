@@ -8885,6 +8885,15 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                 return False
             from _hmb_sound import REFERENCE_EXTENSIONS, normalize_sound_snapshot
             snapshot = normalize_sound_snapshot(snapshot)
+            # This badge cannot be enabled without a usable Prompt reference.
+            # Read and verify independent originals only for a possible positive result.
+            if not (snapshot.get("channel_uuid") == scope["channel_uuid"]
+                    and not snapshot.get("preparing") and not snapshot.get("preparation_error")
+                    and any(row["enabled"] and row["purpose"] in {"reference", "both"}
+                        and all(row[key] == value for key, value in scope.items())
+                        and Path(row["path"]).suffix.casefold() in REFERENCE_EXTENSIONS
+                        for row in snapshot.get("tracks", []))):
+                return False
             source = self._exact_incoming_source(SHOT_SOUND_INPUT_PARAMETER, "SHOT_SOUND_OUT", required=False)
             if source is not None:
                 if self._hmb_preflight_kind(source) != "HMBSoundLibrary":
@@ -8892,12 +8901,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                 originals = normalize_sound_snapshot(source._hmb_sound_snapshot_for(**scope))
                 if originals:
                     self._validate_prompt_sound_originals(snapshot, originals, shot)
-            return (snapshot.get("channel_uuid") == scope["channel_uuid"]
-                    and not snapshot.get("preparing") and not snapshot.get("preparation_error")
-                    and any(row["enabled"] and row["purpose"] in {"reference", "both"}
-                        and all(row[key] == value for key, value in scope.items())
-                        and Path(row["path"]).suffix.casefold() in REFERENCE_EXTENSIONS
-                        for row in snapshot.get("tracks", [])))
+            return True
         except Exception:
             # Unavailable source information must never enable an authored control.
             return False

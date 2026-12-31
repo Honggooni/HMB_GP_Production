@@ -519,19 +519,35 @@ class NativeEditorCoordinator(unittest.TestCase):
              '2a3dce07157ed8f534f9e6e1a6a988d5b3babd70df9284a4ff83b5b3237bdb7e'),
             ('EDITOR_1350', '9e22bd5692844729dd58ace07694e00c6e1e2c6f3b0abbb04d2679cd73d66c12',
              'b14bd4ebe92f533c976351582a64815077e957212301c5a4d912f4ce62efbcc4'),
+            ('EDITOR_1360', '486b91c119fabfd56d700ed4865f521eba4c4d150267e1b7de123868a9230701',
+             '07496ba13d0e8e6b0e6287542e4f8f366ef480d57ad3b9b6228b7cde23840730'),
+            ('EDITOR_1360', '6be8485ae58a1a5e29f491b5fa06e286cac25891541724eb0dfa4abbdca3068f',
+             '2d4b31551d82c0157d534470a663f1166bbbd756dfd67cffca9f9ff1ed663e3a'),
+            ('EDITOR_1360', 'd5a435317c52f2eac0dfc1f080dbff7d7aa2d0eddf333c8b388d50243b77a6bd',
+             'e8b066fa68b3103c891fc023def5c548c8dc208546b71446ca0a2ce159a9dcf0'),
+            ('EDITOR_1360', '910d9eee0e57007eb4c35385ee4e87cc6cdb4f075f80bc2ae04fe930cb9edce1',
+             'e9eea55f58f5e7fafd4a6a90a575c99487a55fe6404b9886ca3d0697e6620b45'),
             ('EDITOR_1360', 'ba597f222815ffce377f59a5072b4bbf0e539ccc9ee4799ac2a5720d75145676',
              'ce0c0778a2bef8af6a68faa66401ca352b390d3b06a8c6a21f0ed893eb577960'),
             ('EDITOR_1350', '37714038c6fa86bfda0c05896c1cd4af86742d6aa6790d8faa83bb75668e592e',
              '275eaeace74db9cea743f634d551f3d359d3d368ad397edbcd44996327ca7edc'),
+            ('EDITOR_1360', '01ee374c6324867b6b126f41897e101c75e5b5da747544ffac4b54a385c17089',
+             '1a3e0b3866eb53e6b57f603a0bedad09ad1e83481418b49f10f012a4faf93fac'),
+            ('EDITOR_1350', 'ef3b6c2e44105724ee2888200350e86be54c4efa826b2d89be88edbfea01e17c',
+             '3a858931ae824247f3edd7aa337ff645bbb23429aacc46315bce159545e53fd2'),
+            ('EDITOR_1350', '832700757b3d34f42ee2f19ab8dd679d18e0a27cb78388bae056794f889fc665',
+             '0c97d14ae0000595cc027216125fa68ec38bd5bd95f52a211a19ca87e5344baf'),
+            ('EDITOR_1360', '82042edc8299fc2c35dd459a221e9f92dd24fe20dab22081019c981b3bcdeea3',
+             'fc9df4be833cd9ebc61ded9d191b158a8312869689a8beb599591650005f1bbe'),
         )
         current_entry_sha256 = {
-            'EDITOR_1360': 'd5a435317c52f2eac0dfc1f080dbff7d7aa2d0eddf333c8b388d50243b77a6bd',
-            'EDITOR_1350': 'ef3b6c2e44105724ee2888200350e86be54c4efa826b2d89be88edbfea01e17c',
+            'EDITOR_1360': '983400a3dea1093b133393409ad356c407bd59da5765b5a41881236588fb3314',
+            'EDITOR_1350': 'b2e572b12e3d34632ce174db9d4bcea8ffab6c5997621c9bfe3c7b3fae23bdb5',
         }
         self.assertEqual(adapter['EDITOR_1360'].overlay_digest,
-            'e8b066fa68b3103c891fc023def5c548c8dc208546b71446ca0a2ce159a9dcf0')
+            '67226f0006e177ec2f32900efb981d214d1e9222f5d31628405cbf7efb9fff24')
         self.assertEqual(adapter['EDITOR_1350'].overlay_digest,
-            '3a858931ae824247f3edd7aa337ff645bbb23429aacc46315bce159545e53fd2')
+            'c44cc1d277fa93d4a7ce61f0d262db58e18d2f1468ed5fe7ba3d2799efcc0c79')
         expected = historical + tuple((name, entry, adapter[name].overlay_digest)
                                       for name, entry in current_entry_sha256.items())
         self.assertEqual(self.ns['_HMB_EDITOR_0130_OUTPUTS'],

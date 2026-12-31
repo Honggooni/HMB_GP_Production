@@ -21,7 +21,13 @@ const originalCss = "920887fe12e607b5e278e43e3f34f4f5721a4bd8280c6b8017dbe8ce2c1
 const css = source.match(/function render\(state\) \{[\s\S]*?<style>([\s\S]*?)<\/style>/)?.[1];
 // Native slots, inline Final controls, and the preview status layout have separate checks.
 // Normalize their CSS here so the original header comparison stays focused.
-const legacyCss = css.replace(/^[ \t]*\/\* HMB_NATIVE_HEADER_SLOTS_BEGIN \*\/[\s\S]*?\/\* HMB_NATIVE_HEADER_SLOTS_END \*\/\r?\n/m, "")
+// Palette values are instance-specific. Require their original inline bindings
+// before reconstructing the old redundant declaration for the CSS checksum.
+const paletteBindings = '--shot-accent:${accent};--shot-rgb:${theme.rgb};--shot-soft:${theme.soft}';
+assert.ok(source.includes('style="' + paletteBindings + '"'), 'Missing per-shot palette');
+assert.ok(!css.includes('--shot-accent:'), 'Shared headers must not capture the first shot palette');
+const legacyCss = css.replace('.hmb-seedance-shot{position:relative;',
+  '.hmb-seedance-shot{' + paletteBindings + ';position:relative;').replace(/^[ \t]*\/\* HMB_NATIVE_HEADER_SLOTS_BEGIN \*\/[\s\S]*?\/\* HMB_NATIVE_HEADER_SLOTS_END \*\/\r?\n/m, "")
   .replace(/^[ \t]*:is\(\.hmb-seedance-shot,[^{}]+\) button:enabled:active,\r?\n\s*button\.hmb-seedance-gallery-icon:enabled:active\{outline:2px solid #89d5ff;outline-offset:-3px\}\r?\n/m, "")
   .replace(/^[ \t]*\/\* HMB_SHOT_PROGRESS_BEGIN \*\/[\s\S]*?\/\* HMB_SHOT_PROGRESS_END \*\/\r?\n/m, "")
   .replace(/^[ \t]*\/\* HMB_FINAL_RESOLUTION_INLINE_BEGIN \*\/[\s\S]*?\/\* HMB_FINAL_RESOLUTION_INLINE_END \*\/\r?\n/m, "")

@@ -5,6 +5,7 @@ import importlib.util
 import sys
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -130,6 +131,29 @@ valid_context = {
     "after": snapshot,
 }
 assert prompt._normalize_manual_video_context(valid_context)["version"] == 1
+
+# The lightweight undo projection must match the full legacy image parser.
+# Neither side of a before/after pair is allowed to share a mutable input list.
+for controls in (
+    {"colorPick": ["Red", "", "Cyan"], "video_number": "2", "custom_scopes": ["Face"]},
+    {"image_main_type": "Character", "surface_2d": True, "picker_auto_video": 2,
+     "color_picks": ["Pink", "Blue"], "binding_video_slots": [1, 2, 3], "binding_scopes": ["Face"]},
+    {"color_picks": ["", "Red"], "frame_range_enabled": True, "frame_range_color_index": 1,
+     "frame_range_bindings": {"stale": {}}, "picker_auto_source": "legacy"},
+):
+    full = prompt._normalize_image_item(controls, 1)
+    expected = {key: full[key] for key in prompt._MANUAL_VIDEO_CONTEXT_IMAGE_FIELDS}
+    shared = {"images": [{"fields": controls}]}
+    with mock.patch.object(prompt, "_refresh_image_frame_bindings", side_effect=AssertionError("range rebuild")):
+        restored = prompt._normalize_manual_video_context({"version": 1, "before": shared, "after": shared})
+    before = restored["before"]["images"][0]["fields"]
+    after = restored["after"]["images"][0]["fields"]
+    assert before == after == expected
+    for field in ("color_picks", "binding_video_slots", "binding_scopes", "binding_custom_scopes"):
+        assert before[field] is not controls.get(field)
+        before[field].clear()
+    assert after == expected
+
 for invalid_version in ("1", True, 1.0, None, 2):
     malformed = copy.deepcopy(valid_context)
     malformed["version"] = invalid_version

@@ -11,6 +11,7 @@ import json
 from pathlib import Path
 import sys
 import time
+import threading
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -207,9 +208,59 @@ with mock.patch.object(images,"_get_parameter_raw",side_effect=lambda _node,_nam
         assert hot._thumbnail_runtime_id(images._catalog_read_view(hot)) == large["shot_routing"]["publisher_instance_uuid"]
     with mock.patch.object(images.json, "loads", side_effect=AssertionError("unnecessary decode")):
         assert hot._preserve_newer_thumbnail_baseline(large) == large
+        before = deepcopy(hot._hmb_catalog_search_authority["shot_routing"])
+        first = hot._hmb_shot_routing_catalog()
+        first["shots"][0]["name"] = "caller mutation"
+        assert hot._hmb_shot_routing_catalog()["shots"][0]["name"] == before["shots"][0]["name"]
+        assert hot._hmb_catalog_search_authority["shot_routing"] == before
     # A peer gets a detached selection, while every changed native value
     # (including same-count replacement selections) invalidates that view.
-    view = hot._selected_routing_state()
+    with mock.patch.object(hot, "_current_state", side_effect=AssertionError("decoded browse rows")):
+        view = hot._selected_routing_state()
+        completion = (images._resolution_cache_state_identity(large), 4, {})
+        work = {"lock": threading.RLock(), "epoch": 4, "ready": completion}
+        with (mock.patch.object(hot, "_hmb_selection_resolution_work", work, create=True),
+              mock.patch.object(hot, "_scan_owner_is_current", return_value=True)):
+            assert hot._consume_selection_resolution()
+            assert work["ready"] is completion
+            with (mock.patch.object(hot, "_sync_output") as sync,
+                  mock.patch.object(hot, "_reconcile_hmb_shot_routing") as reconcile):
+                assert hot._consume_selection_resolution(publish=True)
+                assert work["ready"] is None
+                assert not hot._consume_selection_resolution(publish=True)
+                sync.assert_called_once()
+                assert sync.call_args.kwargs == {"normalized": True, "selection_ready": True}
+                posted = sync.call_args.args[0]
+                assert len(posted["assets"]) == 5
+                assert images._build_synchronized_outputs(posted, {}, normalized=True) == (
+                    images._build_synchronized_outputs(large, {}, normalized=True))
+                assert images._build_shot_routing_snapshot(posted, {}, normalized=True) == (
+                    images._build_shot_routing_snapshot(large, {}, normalized=True))
+                reconcile.assert_called_once_with(images._shot_routing_catalog_identity(large, normalized=True))
+                posted["assets"][0]["color_pick_candidates"].clear()
+                posted["shot_routing"]["shots"].clear()
+                assert hot._hmb_catalog_search_authority == large
+                assert hot._selected_routing_state() == view
+            work["ready"] = completion
+            work["epoch"] = 5
+            assert not hot._consume_selection_resolution()
+        generation = large["shot_routing"]["generation"]
+        with mock.patch.object(images._hmb_shot_routing, "restored_shot_catalog_generation_floor",
+                               return_value=generation):
+            hot._hmb_restore_publication_cursor()
+            assert not hot._hmb_publication_cursor_restore_pending
+        with (mock.patch.object(images._hmb_shot_routing, "restored_shot_catalog_generation_floor",
+                                return_value=generation + 10),
+              mock.patch.object(hot, "_publish_state") as publish):
+            hot._hmb_restore_publication_cursor()
+            repaired = publish.call_args.args[0]
+            assert repaired["shot_routing"]["generation"] == generation + 11
+            assert repaired["shot_routing"] is not hot._hmb_catalog_search_authority["shot_routing"]
+            assert hot._hmb_catalog_search_authority["shot_routing"]["generation"] == generation
+    # Bash can reference a browse row that is not selected. Its last
+    # output can also need clearing as the workspace is retired.
+    with mock.patch.object(hot, "_hmb_last_image_bash_pair", ("old", []), create=True):
+        assert len(hot._selected_routing_state(for_publication=True)["assets"]) == 1000
     expected_uids = [row["source_uid"] for row in large["assets"] if row["selected"]]
     assert [row["source_uid"] for row in view["assets"]] == expected_uids
     view["assets"].clear()
@@ -232,6 +283,9 @@ with mock.patch.object(images,"_get_parameter_raw",side_effect=lambda _node,_nam
     native["value"] = images._json_text(changed)
     assert images._catalog_read_view(hot)["shot_routing"]["active_shot_uuid"] == shots[3]["shot_uuid"]
     assert hot._selected_routing_state()["shot_routing"]["active_shot_uuid"] == shots[3]["shot_uuid"]
+    changed_publication = hot._selected_routing_state(for_publication=True)
+    assert len(changed_publication["assets"]) == 1000
+    assert changed_publication["shot_routing"]["active_shot_uuid"] == shots[3]["shot_uuid"]
     with mock.patch.object(images,"_normalize_state",wraps=images._normalize_state) as normalize:
         assert hot._hmb_shot_channel_subscription()["shot_uuid"] == shots[3]["shot_uuid"]
         assert normalize.call_count == 1
@@ -240,6 +294,26 @@ with mock.patch.object(images,"_get_parameter_raw",side_effect=lambda _node,_nam
     hot._accept_normalized_widget_state_baseline(changed)
     native["value"] = images._json_text(large)
     assert hot._hmb_shot_channel_subscription()["shot_uuid"] == shots[0]["shot_uuid"]
+
+# The producer's own JSON has just received its live lease. External
+# serialized values still have independent clocks and cannot impose a lease.
+with mock.patch.object(images, "_get_parameter_raw", side_effect=lambda *_: native["value"]):
+    queued = deepcopy(large)
+    queued["thumbnail_revision"] = 11
+    queued["image_bash_workspace"] = {"workspace_id": channel, "revision": 0, "instances": []}
+    with mock.patch.object(images.json, "loads", side_effect=AssertionError("decoded fresh widget JSON")):
+        fresh = hot._accept_normalized_widget_state_baseline(queued, publish_if_changed=True)
+        assert fresh == images._json_text(queued)
+        native["value"] = hot._hmb_normalized_widget_json = fresh
+        assert hot._accept_normalized_widget_state_baseline(queued, publish_if_changed=True) is None
+        assert hot._hmb_catalog_read_baseline[2] == 11
+    assert len(hot._selected_routing_state(for_publication=True)["assets"]) == 1000
+    supplied = dict(queued, thumbnail_revision=42)
+    hot._accept_normalized_widget_state_baseline(queued, images._json_text(supplied))
+    assert hot._hmb_catalog_read_baseline[2] == 42
+    supplied[images.WIDGET_RUNTIME_LEASE_KEY] = "foreign"
+    hot._accept_normalized_widget_state_baseline(queued, images._json_text(supplied))
+    assert hot._hmb_last_accepted_widget_state == fresh and hot._hmb_catalog_read_baseline[2] == 11
 
 print("IMAGEASSET_SCALAR_SUBSCRIPTION "+json.dumps(dict(catalog_rows=1000,reads=100,
     accepted_baseline_normalizations=0,read_total_ms=round(hot_ms,3),partial_native_fallback=True)))
@@ -289,6 +363,73 @@ class CountedCatalog(list):
         for value in super().__iter__():
             self.visits += 1
             yield value
+
+
+def check_catalog_projection():
+    owner = images.HMBImageAssetLibrary.__new__(images.HMBImageAssetLibrary)
+    initialize_detached_image_asset(owner, images)
+    snapshot = owner._cache_shot_routing_snapshot
+
+    def publish(source):
+        live = deepcopy(source)
+        live["assets"] = CountedCatalog(live["assets"])
+        owner._hmb_normalized_widget_json = owner._accept_normalized_widget_state_baseline(live)
+        return live
+
+    def full_check(*args, **kwargs):
+        kwargs.pop("catalog_only", None)
+        return snapshot(*args, **kwargs)
+
+    def compare(live, expected_visits):
+        rows = live["assets"]
+        rows.visits = 0
+        with mock.patch.object(owner, "_cache_shot_routing_snapshot", full_check):
+            expected = owner._hmb_shot_routing_catalog()
+        assert rows.visits == 1000, rows.visits
+        rows.visits = 0
+        result = owner._hmb_shot_routing_catalog()
+        assert result == expected and rows.visits == expected_visits, rows.visits
+        result["shots"][0]["name"] = "changed by caller"
+        assert owner._hmb_shot_routing_catalog() == expected
+        return expected
+
+    with mock.patch.object(images, "_get_parameter_raw", lambda *_: owner._hmb_normalized_widget_json):
+        live = publish(large)
+        compare(live, 0)
+        rich = snapshot(deepcopy(live), normalized=True)
+        original = deepcopy(rich)
+        current = compare(live, 0)
+        # An identical roster cannot confer authority on changed media.
+        edited = deepcopy(large)
+        edited["assets"][0]["color_pick_candidates"].append("different")
+        changed = publish(edited)
+        assert compare(changed, 0) == current
+        try:
+            snapshot(changed, normalized=True, cached_only=True)
+        except images._ImageAssetSelectionPreparing:
+            pass
+        else:
+            raise AssertionError("roster-only read certified changed media")
+        assert rich == original
+        replacement = deepcopy(large)
+        replacement["shot_routing"]["shots"][0]["name"] = "renamed"
+        assert compare(publish(replacement), 1000)["shots"][0]["name"] == "renamed"
+        with mock.patch.object(images, "_get_parameter_raw", lambda *_: images._json_text(large)):
+            assert owner._hmb_shot_routing_catalog() == current
+        # An advanced saved clock can differ from the cached generation
+        # even when the media identity matches. Preserve both outcomes.
+        newer = deepcopy(large)
+        newer["shot_routing"]["generation"] = rich["generation"] + 3
+        assert compare(publish(newer), 1000) == current
+        newer["shot_routing"]["shots"][0]["name"] = "same-count replacement"
+        revised = compare(publish(newer), 1000)
+        assert revised["generation"] == rich["generation"] + 3
+        assert revised["shots"][0]["name"] == "same-count replacement"
+        assert rich == original
+    print("IMAGEASSET_ROSTER visits per read: full=1000 cold=0 ready=0 media_change=0 clock_or_roster_change=1000")
+
+
+check_catalog_projection()
 
 
 batch = deepcopy(large)

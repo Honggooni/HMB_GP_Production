@@ -4654,7 +4654,7 @@ def _normalize_folder_paths(
 
     def add_path(raw: Any) -> None:
         text = _clean(raw).replace("\\", "/").strip("/")
-        if not text:
+        if not text or text in paths:
             return
         parts = [part for part in text.split("/") if part and part != "."]
         if not parts or any(part == ".." for part in parts):
@@ -4681,6 +4681,8 @@ def _build_asset_tree(
     project_id: str,
     folders: Sequence[str],
     assets: Sequence[Dict[str, Any]],
+    *,
+    normalized_folders: bool = False,
 ) -> Dict[str, Any]:
     """Build a persistent tree from folders that really exist in the project."""
     root: Dict[str, Any] = {
@@ -4693,7 +4695,12 @@ def _build_asset_tree(
         "children": [],
     }
     folder_nodes: Dict[str, Dict[str, Any]] = {"": root}
-    for folder_path in _normalize_folder_paths(folders, assets):
+    # A complete normalized list already contains every asset parent.
+    # Preserve the second sort for tied natural keys. A capped list or
+    # a parent that changes when stripped still needs the original rows.
+    complete = (normalized_folders and len(folders) < MAX_FOLDERS
+                and all(path == path.strip() for path in folders))
+    for folder_path in _normalize_folder_paths(folders, () if complete else assets):
         parent_path = folder_path.rsplit("/", 1)[0] if "/" in folder_path else ""
         node = {
             "kind": "folder",
@@ -5214,6 +5221,12 @@ def _catalog_read_view(node: Any) -> Dict[str, Any]:
     # the raw value first and match a single completed publication, never
     # the authority from one assignment and the JSON from another.
     raw = _get_parameter_raw(node, WIDGET_STATE_PARAMETER)
+    state = _committed_catalog_state(node, raw)
+    return state if state is not None else node._current_state()
+
+
+def _committed_catalog_state(node: Any, raw: Any) -> Dict[str, Any] | None:
+    """Borrow the exact normalized catalog for read-only use, never a pending edit."""
     baseline = getattr(node, "_hmb_catalog_read_baseline", None)
     if baseline is not None and isinstance(raw, str) and raw:
         accepted, state, _ = baseline
@@ -5222,7 +5235,7 @@ def _catalog_read_view(node: Any) -> Dict[str, Any]:
                 and raw == getattr(node, "_hmb_normalized_widget_json", None)
                 and state is getattr(node, "_hmb_catalog_search_authority", None)):
             return state
-    return node._current_state()
+    return None
 
 
 def _shot_routing_catalog_identity(
@@ -5569,7 +5582,7 @@ def _normalize_state(value: Any) -> Dict[str, Any]:
                 source.get("shot_routing"),
                 ordered_selected_source_uids,
             ),
-            "tree": _build_asset_tree(project_root, project_id, folders, assets),
+            "tree": _build_asset_tree(project_root, project_id, folders, assets, normalized_folders=True),
             "root_edit_enabled": bool(source.get("root_edit_enabled", False)),
             "selected_folder_path": selected_folder_path,
             "expanded_folders": expanded_folders,
@@ -8789,10 +8802,15 @@ def _merge_import_input(
     *,
     defer_thumbnail: bool = False,
     reconnected_uids: set[str] | None = None,
+    restored_catalog: bool = False,
 ) -> tuple[Dict[str, Any], Dict[str, Any]]:
-    normalized = _normalize_state(state)
     if not _flatten_import_values(value):
-        return normalized, {}
+        return _normalize_state(state), {}
+    # after_deserialize already read a normalized, detached catalog. We
+    # copy asset rows below and only edit Shot membership before the final
+    # full normalization. Keep even failed restores isolated from the input.
+    normalized = ({**state, "shot_routing": copy.deepcopy(state["shot_routing"])}
+                  if restored_catalog else _normalize_state(state))
     imports, media_by_uid = _normalize_import_input(
         value,
         normalized["assets"],
@@ -8936,14 +8954,20 @@ def _hydrate_live_import_thumbnails(
 def _merge_live_import_thumbnail_result(
     live_state: Dict[str, Any],
     results: Dict[str, tuple[str, str, str]],
+    *,
+    detached_baseline: bool = False,
 ) -> Dict[str, Any] | None:
-    """Patch presentation only for the same still-connected input path."""
+    """Patch presentation only for the same still-connected input path.
+
+    A private decode of this owner's committed wire has canonical selections,
+    folders and tree. Only the touched preview rows need rechecking before
+    publication. The native value-set hook still validates the full catalog.
+    """
 
     merged = dict(live_state)
     assets: List[Dict[str, Any]] = []
     changed = False
-    for raw_asset in live_state.get("assets", []):
-        asset = dict(raw_asset)
+    for asset in live_state.get("assets", []):
         uid = _clean(asset.get("source_uid"))
         update = results.get(uid)
         if (
@@ -8959,12 +8983,21 @@ def _merge_live_import_thumbnail_result(
                 or _clean(asset.get("thumbnail_url")) != url
                 or bool(asset.get("import_thumbnail_failed")) != (not url)
             ):
+                asset = dict(asset)
                 asset["media_signature"] = signature
                 asset["thumbnail_url"] = url
                 if url:
                     asset.pop("import_thumbnail_failed", None)
                 else:
                     asset["import_thumbnail_failed"] = True
+                if detached_baseline:
+                    canonical = _normalize_asset(asset)
+                    if canonical != asset:
+                        # A relocated URL, truncated signature or other
+                        # normalization needs the original full merge.
+                        detached_baseline = False
+                    else:
+                        asset = canonical
                 changed = True
         assets.append(asset)
     if not changed:
@@ -8973,7 +9006,7 @@ def _merge_live_import_thumbnail_result(
     merged["thumbnail_revision"] = (
         _non_negative_int(live_state.get("thumbnail_revision")) + 1
     )
-    return _normalize_state(merged)
+    return merged if detached_baseline else _normalize_state(merged)
 
 
 def _remove_live_imports(state: Dict[str, Any]) -> Dict[str, Any]:
@@ -10355,6 +10388,15 @@ _OUTPUT_FINGERPRINT_ASSET_FIELDS = (
 )
 
 
+def _catalog_shot_rows(routing: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Only these ordered fields are public in a media-free catalog."""
+    return [
+        {"shot_uuid": row["shot_uuid"], "number": row["number"],
+         "name": row["name"], "revision": row["revision"]}
+        for row in routing["shots"]
+    ]
+
+
 def _project_output_fingerprint(
     state: Dict[str, Any],
     media_by_uid: Dict[str, Any] | None = None,
@@ -11366,6 +11408,8 @@ def _install_asset_initial_value_admission(engine: Any) -> None:
                     workspace["active"] = False
                     workspace_context.reset(workspace_token)
                     lease["active"] = False
+                    lease.pop("normalized_echo", None)
+                    lease.pop("pending_normalized_wires", None)
                     context.reset(token)
     else:
         def wrapped(request, *args, **kwargs):
@@ -11385,6 +11429,8 @@ def _install_asset_initial_value_admission(engine: Any) -> None:
                     workspace["active"] = False
                     workspace_context.reset(workspace_token)
                     lease["active"] = False
+                    lease.pop("normalized_echo", None)
+                    lease.pop("pending_normalized_wires", None)
                     context.reset(token)
     if mapping.get(SetParameterValueRequest) is not original:
         raise RuntimeError("SDK 이미지 라이브러리 복원 핸들러가 설치 중 변경되었습니다.")
@@ -11823,6 +11869,10 @@ class HMBImageAssetLibrary(DataNode):
 
     def _admit_widget_state(self, value: Any) -> Dict[str, Any]:
         raw = dict(_parse_mapping(value))
+        if type(value) is str and getattr(self, "_hmb_pending_image_dimensions_wire", None) is value:
+            # Record authored dimensions before normalization can clear missing media.
+            from _hmb_legacy_shared_media import finish_saved_image_dimensions
+            finish_saved_image_dimensions(self, value, raw)
         lease_id = self._hmb_widget_runtime_lease
         if (getattr(self, "_hmb_widget_constructing", False)
                 or getattr(self, "_hmb_state_syncing", False)
@@ -11833,6 +11883,12 @@ class HMBImageAssetLibrary(DataNode):
             assignment = self._widget_initial_assignment(WIDGET_STATE_PARAMETER)
         if assignment is not None:
             digest = _widget_assignment_digest(raw)
+            if digest not in assignment["allowed"]:
+                # An SDK copy or a reentrant callback must still pass the
+                # canonical check. Derive permissions only from our private
+                # immutable snapshots, never from the incoming candidate.
+                for wire in assignment.pop("pending_normalized_wires", ()):
+                    assignment["allowed"].add(_widget_assignment_digest(json.loads(wire)))
             if digest not in assignment["allowed"]:
                 accepted = _parse_mapping(getattr(self, "_hmb_last_accepted_widget_state", ""))
                 pristine = (not getattr(self, "_hmb_widget_live_authored", False)
@@ -11916,7 +11972,26 @@ class HMBImageAssetLibrary(DataNode):
         """Adopt serialized hydration as a fresh instance-local baseline."""
 
         parent_setter = getattr(super(), "set_parameter_value")
-        if param_name == WIDGET_STATE_PARAMETER:
+        # The SDK hands the immutable result of before_value_set straight
+        # back to this setter. Only consume that very same admitted wire,
+        # once, within its native initial-assignment lease. Changed values,
+        # detached nodes and direct initial_setup calls must re-enter admission.
+        initial_echo = False
+        if initial_setup and skip_before_value_set and param_name == WIDGET_STATE_PARAMETER:
+            assignment = self._widget_initial_assignment(param_name)
+            if assignment is not None:
+                initial_echo = (type(value) is str
+                                and assignment.pop("normalized_echo", None) is value
+                                and value is self._hmb_last_accepted_widget_state
+                                and value is getattr(self, "_hmb_normalized_widget_json", None))
+        # During a full native publication before_value_set still admits,
+        # expands and normalizes this exact private string. Expanding it
+        # here too would round-trip the entire catalog before that hook.
+        publishing = (param_name == WIDGET_STATE_PARAMETER and not initial_setup
+                      and not skip_before_value_set and getattr(self, "_hmb_state_syncing", False)
+                      and type(value) is str and value is getattr(self, "_hmb_publication_wire", None)
+                      and value is self._hmb_last_accepted_widget_state)
+        if param_name == WIDGET_STATE_PARAMETER and not initial_echo and not publishing:
             expanded = self._expand_widget_edit(value)
             if (skip_before_value_set and not initial_setup and not self._hmb_state_syncing
                     and not self._hmb_restoring_widget_state and not self._hmb_widget_constructing):
@@ -11963,7 +12038,8 @@ class HMBImageAssetLibrary(DataNode):
             self._hmb_pending_named_shots = None
             self._forget_cgt_path_restore()
             self._hmb_publication_cursor_restore_pending = True
-            self._accept_widget_state_baseline(value)
+            if not initial_echo:
+                self._accept_widget_state_baseline(value)
         if (
             ParameterMode is None
             and param_name in {WIDGET_STATE_PARAMETER, THUMBNAIL_PATCH_PARAMETER}
@@ -12106,6 +12182,9 @@ class HMBImageAssetLibrary(DataNode):
             state = json.loads(raw)
         else:
             state = _normalize_state(raw)
+        return self._with_current_work_notice(state)
+
+    def _with_current_work_notice(self, state: Dict[str, Any]) -> Dict[str, Any]:
         authority = getattr(self, "_hmb_cgt_work_notice", None)
         if authority and authority[0] == _hmb_shot_routing.hierarchy_project_key(state):
             state["cgt_work_start_notice"] = dict(authority[1])
@@ -12116,18 +12195,37 @@ class HMBImageAssetLibrary(DataNode):
             state["cgt_work_start_notice"] = {**notice, "status": "unknown"}
         return state
 
-    def _selected_routing_state(self) -> Dict[str, Any]:
+    def _selected_routing_state(self, *, for_publication: bool = False) -> Dict[str, Any]:
         """Detach a Shot query from the browse catalog. Only selected sources feed routing."""
         raw = _get_parameter_raw(self, WIDGET_STATE_PARAMETER)
+        committed = _committed_catalog_state(self, raw)
+        # A selection-ready wake publishes only selected media and routing
+        # facts. Bash can also use unselected images, including when retiring
+        # its last pair. Preserve full reads for it and for in-flight setters.
+        if for_publication and (committed is None or committed.get("image_bash_workspace")
+                                or getattr(self, "_hmb_last_image_bash_pair", None) is not None):
+            return self._current_state()
         cached = getattr(self, "_hmb_selected_routing_view", None)
         if isinstance(raw, str) and cached is not None and raw == cached[0]:
-            return json.loads(cached[1])
-        state = self._current_state()
+            detached = json.loads(cached[1])
+            if for_publication:
+                # Notices may have advanced independently of the widget JSON.
+                detached["cgt_work_start_notice"] = dict(committed.get("cgt_work_start_notice") or {})
+                self._with_current_work_notice(detached)
+            return detached
+        # Detach only the small selection. Decoding all browse rows first
+        # can stall every Shot even though none of those rows is routed.
+        state = (self._with_current_work_notice(dict(committed))
+                 if committed is not None else self._current_state())
         state["assets"] = [asset for asset in state["assets"] if asset["selected"]]
         for key in ("tree", "folders", "projects", "expanded_folders"):
             state.pop(key, None)
-        if isinstance(raw, str) and raw == _get_parameter_raw(self, WIDGET_STATE_PARAMETER):
-            self._hmb_selected_routing_view = (raw, _json_text(state))
+        if isinstance(raw, str):
+            detached = _json_text(state)
+            if raw == _get_parameter_raw(self, WIDGET_STATE_PARAMETER):
+                self._hmb_selected_routing_view = (raw, detached)
+            if committed is not None:
+                return json.loads(detached)
         return state
 
     def _hmb_current_source_shot_key(self, channel, shot):
@@ -12255,13 +12353,15 @@ class HMBImageAssetLibrary(DataNode):
         cached = getattr(self, "_hmb_project_fields_cache", None)
         if cached is not None and raw == cached[0]:
             return dict(cached[1])
-        state = json.loads(raw)
+        return self._cache_project_fields(raw, json.loads(raw))
+
+    def _cache_project_fields(self, raw: str, state: Any) -> Dict[str, str] | None:
         # Nested or non-string project candidates need the full identity validator.
         if not isinstance(state, dict) or any(key in state for key in (
                 "project", "library", "image_asset", "asset_payload")):
             return None
         fields = {key: state[key] for key in (
-            "project_id", "project_name", "project_folder", "project_root") if key in state}
+            "project_id", "project_name", "project_folder", "project_root", "project_uid") if key in state}
         if not all(isinstance(value, str) for value in fields.values()):
             return None
         self._hmb_project_fields_cache = (raw, tuple(fields.items()))
@@ -12287,6 +12387,7 @@ class HMBImageAssetLibrary(DataNode):
         force: bool = False,
         normalized: bool = False,
         cached_only: bool = False,
+        catalog_only: bool = False,
     ) -> Dict[str, Any]:
         import_media = getattr(self, "_hmb_import_media_by_uid", {})
         if not isinstance(import_media, dict):
@@ -12300,6 +12401,22 @@ class HMBImageAssetLibrary(DataNode):
         )
         normalized_state = state if normalized else _normalize_state(state)
         routing = normalized_state["shot_routing"]
+        if catalog_only and cached_only and not force:
+            # Inside the normal binding guard, compare both possible catalog
+            # results. If a cache hit and miss expose the same ordered roster
+            # and publication clock, no asset fingerprint can alter this read.
+            # Do not certify a media hit or update the rich snapshot here.
+            candidate = getattr(self, "_hmb_shot_routing_cache", None)
+            generation = max(1, _non_negative_int(routing.get("generation")),
+                             _non_negative_int(getattr(self, "_hmb_shot_routing_generation", 0)))
+            if (not isinstance(candidate, dict)
+                    or not getattr(self, "_hmb_shot_routing_input_identity", "")
+                    or (candidate.get("generation") == generation
+                        and candidate.get("publisher_instance_uuid") == routing["publisher_instance_uuid"]
+                        and candidate.get("channel_uuid") == routing["channel_uuid"]
+                        and isinstance(candidate.get("shots"), list)
+                        and _catalog_shot_rows(candidate) == _catalog_shot_rows(routing))):
+                return {**routing, "generation": generation}
         routing_contract = {
             "publisher_instance_uuid": routing["publisher_instance_uuid"],
             "channel_uuid": routing["channel_uuid"],
@@ -12768,9 +12885,21 @@ class HMBImageAssetLibrary(DataNode):
     def _hmb_shot_routing_catalog(self) -> Dict[str, Any]:
         """Return the bounded, media-free Shot catalog used by same-flow peers."""
 
-        state = self._selected_routing_state()
+        # Only an exact native echo can use the committed roster. Keep
+        # routing rows detached because a differing publication clock or
+        # roster still needs full verification and may refresh Shot facts.
+        committed = _committed_catalog_state(self, _get_parameter_raw(self, WIDGET_STATE_PARAMETER))
+        if committed is not None:
+            routing = committed["shot_routing"]
+            state = {**committed, "shot_routing": {
+                **routing, "shots": [dict(row) for row in routing["shots"]],
+            }}
+        else:
+            state = self._selected_routing_state()
         try:
-            snapshot = self._cache_shot_routing_snapshot(state, normalized=True, cached_only=True)
+            snapshot = self._cache_shot_routing_snapshot(
+                state, normalized=True, cached_only=True, catalog_only=committed is not None,
+            )
         except ValueError:
             # Discovery needs only authored Shot names/IDs. Resolving images
             # here would put UNC IO back on the event loop while a selection
@@ -12780,15 +12909,7 @@ class HMBImageAssetLibrary(DataNode):
                 1, _non_negative_int(snapshot.get("generation")),
                 _non_negative_int(getattr(self, "_hmb_shot_routing_generation", 0)),
             )
-        shots = [
-            {
-                "shot_uuid": item["shot_uuid"],
-                "number": item["number"],
-                "name": item["name"],
-                "revision": item["revision"],
-            }
-            for item in snapshot["shots"]
-        ]
+        shots = _catalog_shot_rows(snapshot)
         catalog_document = {
             "channel_uuid": snapshot["channel_uuid"],
             "generation": snapshot["generation"],
@@ -13321,7 +13442,9 @@ class HMBImageAssetLibrary(DataNode):
         commands; it cannot supply catalog rows, source paths or media facts.
         Legacy full snapshots keep their existing hydration/scan contract.
         """
-        raw = self._admit_widget_state(value)
+        return self._expand_admitted_widget_edit(self._admit_widget_state(value))
+
+    def _expand_admitted_widget_edit(self, raw: Dict[str, Any]) -> Dict[str, Any]:
         privileged = (getattr(self, "_hmb_widget_constructing", False)
             or getattr(self, "_hmb_state_syncing", False) or getattr(self, "_hmb_restoring_widget_state", False)
             or self._widget_initial_assignment(WIDGET_STATE_PARAMETER) is not None)
@@ -13658,8 +13781,28 @@ class HMBImageAssetLibrary(DataNode):
         self,
         normalized_state: Dict[str, Any],
         serialized: str = "",
-    ) -> None:
+        *,
+        publish_if_changed: bool = False,
+        initial_assignment: Dict[str, Any] | None = None,
+    ) -> str | None:
         normalized_state[WIDGET_RUNTIME_LEASE_KEY] = self._hmb_widget_runtime_lease
+        # For a new publication we can establish the wire's lease here.
+        # Other callers may supply a different JSON projection, which must
+        # still be decoded and checked independently below.
+        generated = ""
+        if publish_if_changed or initial_assignment is not None:
+            if serialized:
+                raise ValueError("A supplied catalog cannot also request a fresh widget publication.")
+            generated = _json_text(normalized_state)
+            generated_revision = _non_negative_int(normalized_state.get("thumbnail_revision"))
+            if (publish_if_changed and generated == getattr(self, "_hmb_last_accepted_widget_state", None)
+                    and generated == _get_parameter_raw(self, WIDGET_STATE_PARAMETER)):
+                return None
+            if initial_assignment is not None:
+                # The SDK normally echoes this same string by identity. Keep
+                # it until the request ends, before any callback can reenter,
+                # and only sort/hash the normalized catalog on a second check.
+                initial_assignment.setdefault("pending_normalized_wires", []).append(generated)
         routing = normalized_state["shot_routing"]
         shots = routing["shots"]
         history = {row["shot_uuid"]: row["image_link_notices"] for row in shots if "image_link_notices" in row}
@@ -13697,6 +13840,7 @@ class HMBImageAssetLibrary(DataNode):
         if serialized:
             parsed = _parse_mapping(serialized)
             if parsed.get(WIDGET_RUNTIME_LEASE_KEY) != self._hmb_widget_runtime_lease:
+                parsed = normalized_state
                 serialized = _json_text(normalized_state)
         # A detached scalar search projection owns index invalidation. Selection
         # and thumbnail edits do not rebuild it; same-count metadata edits do.
@@ -13715,7 +13859,7 @@ class HMBImageAssetLibrary(DataNode):
             asset for asset in normalized_state.get("assets", []) if asset.get("selected"))
         if getattr(self, "_hmb_source_checks", None) or getattr(self, "_hmb_last_shot_status", None):
             self._publish_source_status_if_changed(normalized_state, committed=True)
-        accepted = serialized or _json_text(normalized_state)
+        accepted = serialized or generated or _json_text(normalized_state)
         self._hmb_last_accepted_widget_state = accepted
         self._hmb_durable_shot_generation = (
             self._hmb_last_accepted_widget_state,
@@ -13738,7 +13882,12 @@ class HMBImageAssetLibrary(DataNode):
         )
         revision = _non_negative_int(normalized_state.get("thumbnail_revision"))
         self._hmb_last_accepted_thumbnail_revision = revision
-        self._hmb_catalog_read_baseline = (accepted, normalized_state, None if serialized else revision)
+        # The exact wire was decoded for its lease above. Record its
+        # actual clock even if a caller supplied a different projection.
+        wire_revision = (_non_negative_int(parsed.get("thumbnail_revision")) if serialized
+                         else generated_revision if generated else revision)
+        self._hmb_catalog_read_baseline = (accepted, normalized_state, wire_revision)
+        return accepted
 
     @staticmethod
     def _rebase_fresh_project_selection(
@@ -13942,7 +14091,9 @@ class HMBImageAssetLibrary(DataNode):
         if ready is None or not self._scan_owner_is_current():
             return False
         identity, epoch, entries = ready
-        live = self._current_state()
+        # Cache warming only reads the identity. A publisher still needs
+        # the detached live document, including transient work notices.
+        live = self._selected_routing_state(for_publication=True) if publish else _catalog_read_view(self)
         if (identity != _resolution_cache_state_identity(live)
             or epoch != work["epoch"]):
             return False
@@ -14585,7 +14736,9 @@ class HMBImageAssetLibrary(DataNode):
         """Repair an older saved cursor only after live hydration is complete."""
         if bool(getattr(self, "_hmb_restoring_publication_cursor", False)):
             return
-        state = self._current_state()
+        raw = _get_parameter_raw(self, WIDGET_STATE_PARAMETER)
+        committed = _committed_catalog_state(self, raw)
+        state = committed if committed is not None else self._current_state()
         routing = state["shot_routing"]
         own = max(1, _non_negative_int(routing["generation"]),
                   _non_negative_int(getattr(self, "_hmb_shot_routing_generation", 0)))
@@ -14598,6 +14751,10 @@ class HMBImageAssetLibrary(DataNode):
             return
         if floor >= 9007199254740991:
             raise ValueError("ImageAsset restored Shot generation exceeds the safe publication range.")
+        if committed is not None:
+            # Only the uncommon repair path needs to detach the full catalog.
+            state = self._with_current_work_notice(json.loads(raw))
+            routing = state["shot_routing"]
         routing["generation"] = floor + 1
         self._hmb_restoring_publication_cursor = True
         self._hmb_publication_cursor_restore_pending = False
@@ -15186,17 +15343,17 @@ class HMBImageAssetLibrary(DataNode):
             # A busy acknowledgement deliberately keeps the last staged outputs:
             # it must be paintable without touching a manifest, image, or share.
             self._cache_shot_routing_snapshot(normalized, normalized=True)
-        serialized = _json_text(normalized)
-        # The SDK echoes the complete widget parameter to the editor. An
-        # unchanged execution can still owe downstream ports a readiness
-        # notification, but the editor already has this exact catalog.
-        if (serialized != getattr(self, "_hmb_last_accepted_widget_state", None)
-                or serialized != _get_parameter_raw(self, WIDGET_STATE_PARAMETER)):
-            self._accept_normalized_widget_state_baseline(normalized, serialized)
+        # An unchanged catalog can still owe downstream ports a readiness
+        # notification. Skip only the redundant editor publication.
+        serialized = self._accept_normalized_widget_state_baseline(normalized, publish_if_changed=True)
+        if serialized is not None:
+            previous_wire = getattr(self, "_hmb_publication_wire", None)
+            self._hmb_publication_wire = serialized
             self._hmb_state_syncing = True
             try:
                 _set_parameter_value(self, WIDGET_STATE_PARAMETER, serialized)
             finally:
+                self._hmb_publication_wire = previous_wire
                 self._hmb_state_syncing = False
         self._hmb_refresh_revision = _non_negative_int(
             normalized.get("refresh_revision")
@@ -16354,7 +16511,22 @@ class HMBImageAssetLibrary(DataNode):
             self._hmb_import_thumbnail_processing_generation = generation
         completed = False
         try:
-            live = self._current_state()
+            wire = _get_parameter_raw(self, WIDGET_STATE_PARAMETER)
+            detached_baseline = (
+                type(wire) is str and wire is getattr(self, "_hmb_normalized_widget_json", None)
+                and wire is self._hmb_last_accepted_widget_state
+                and _committed_catalog_state(self, wire) is not None
+                and not getattr(self, "_hmb_state_syncing", False)
+                and not getattr(self, "_hmb_restoring_widget_state", False)
+                and not getattr(self, "_hmb_widget_constructing", False)
+            )
+            # Decode our immutable wire, never borrow rows from the mutable
+            # search view or normalize a client edit as a preview-only delta.
+            if detached_baseline:
+                live = self._with_current_work_notice(json.loads(wire))
+                detached_baseline = live.get(WIDGET_RUNTIME_LEASE_KEY) == self._hmb_widget_runtime_lease
+            else:
+                live = self._current_state()
             if getattr(self, "_hmb_active_image_resolves", 0) and not any(
                 row.get("selected") and row.get("media_signature")
                 and row.get("path") == update[0] and row["media_signature"] != update[1]
@@ -16365,7 +16537,7 @@ class HMBImageAssetLibrary(DataNode):
                 # metadata. A replacement of an already known file signature
                 # must still invalidate an execution that captured the old one.
                 return False
-            merged = _merge_live_import_thumbnail_result(live, results)
+            merged = _merge_live_import_thumbnail_result(live, results, detached_baseline=detached_baseline)
             with self._hmb_import_thumbnail_lock:
                 if (
                     generation != self._hmb_import_thumbnail_generation
@@ -16613,6 +16785,7 @@ class HMBImageAssetLibrary(DataNode):
                     _diagnostic_warning("Image Bash feedback classification unavailable", exc)
             state, media_by_uid = _merge_import_input(
                 state, value, defer_thumbnail=True, reconnected_uids=reconnected_uids,
+                restored_catalog=restored_state is not None,
             )
             if feedback_uids:
                 for row in state.get("assets", []):
@@ -16624,7 +16797,10 @@ class HMBImageAssetLibrary(DataNode):
             previous_import_publication = bool(getattr(self, "_hmb_unrelated_import_publication", False))
             self._hmb_unrelated_import_publication = True
             try:
-                published = self._publish_state(state)
+                # Both the import merger and the feedback branch above
+                # already normalized the fresh, detached restore result.
+                published = (self._publish_state(state, normalized=True)
+                             if restored_state is not None else self._publish_state(state))
             finally:
                 self._hmb_unrelated_import_publication = previous_import_publication
             self._schedule_live_import_thumbnail_hydration(published)
@@ -17947,7 +18123,13 @@ class HMBImageAssetLibrary(DataNode):
         name = _clean(getattr(parameter, "name", ""))
         # Reject old live containers before consuming pending work or changing
         # any baseline. Only real initial native assignments may rebase a file.
+        initial_wire = None
+        publishing_wire = None
         if name == WIDGET_STATE_PARAMETER:
+            if type(value) is str:
+                initial_wire = self._widget_initial_assignment(name)
+                if getattr(self, "_hmb_state_syncing", False) and value is getattr(self, "_hmb_publication_wire", None):
+                    publishing_wire = value
             value = self._admit_widget_state(value)
             if value.get("schema") == IMAGE_ASSET_CANVAS_LOAD_SCHEMA:
                 return self._load_catalog_image_on_canvas(value)
@@ -18002,10 +18184,20 @@ class HMBImageAssetLibrary(DataNode):
                         return self._hmb_last_accepted_widget_state
                     value = rebased
         if name == WIDGET_STATE_PARAMETER:
-            raw_state = self._expand_widget_edit(value)
+            # A parsed initial string is private to this hook. Reuse its
+            # admission only if no project/rebase helper received that dict.
+            # Mutable requests and every live edit still take the full path.
+            if (initial_wire is not None and initial_wire is self._widget_initial_assignment(name)
+                    and value is original_value and not previous and compact_before is None
+                    and value.get("schema") == STATE_SCHEMA):
+                raw_state = self._expand_admitted_widget_edit(value)
+            else:
+                raw_state = self._expand_widget_edit(value)
             if not bool(getattr(self, "_hmb_restoring_widget_state", False)):
                 authority = getattr(self, "_hmb_cgt_work_notice", None)
-                accepted = _parse_mapping(getattr(self, "_hmb_last_accepted_widget_state", {}))
+                accepted = (original_value if publishing_wire is not None
+                            and publishing_wire is self._hmb_last_accepted_widget_state
+                            else _parse_mapping(getattr(self, "_hmb_last_accepted_widget_state", {})))
                 retained_notice = (authority[1] if authority and authority[0] == _hmb_shot_routing.hierarchy_project_key(raw_state)
                     else accepted.get("cgt_work_start_notice") if _hmb_shot_routing.hierarchy_project_key(accepted) == _hmb_shot_routing.hierarchy_project_key(raw_state) else {})
                 raw_state["cgt_work_start_notice"] = _normalize_cgt_work_start_notice(retained_notice)
@@ -18034,12 +18226,20 @@ class HMBImageAssetLibrary(DataNode):
                         )
                         if lease["named_shots"]:
                             lease["previous_picker_sources"] = _authored_picker_sources(accepted)
-                if assignment is not None:
-                    assignment["allowed"].add(_widget_assignment_digest(normalized))
-                self._accept_normalized_widget_state_baseline(normalized)
-                if self._hmb_last_accepted_widget_state != getattr(self, "_hmb_normalized_widget_json", None):
-                    self._hmb_project_fields_cache = None
+                if assignment is not None and assignment is initial_wire:
+                    self._accept_normalized_widget_state_baseline(normalized, initial_assignment=assignment)
+                else:
+                    if assignment is not None:
+                        assignment["allowed"].add(_widget_assignment_digest(normalized))
+                    self._accept_normalized_widget_state_baseline(normalized)
+                # Seed immutable project fields from the same normalized
+                # snapshot that produced this JSON. Every read still checks
+                # the exact current native wire before exposing those fields.
+                self._hmb_project_fields_cache = None
                 self._hmb_normalized_widget_json = self._hmb_last_accepted_widget_state
+                self._cache_project_fields(self._hmb_normalized_widget_json, normalized)
+                if assignment is not None:
+                    assignment["normalized_echo"] = self._hmb_normalized_widget_json
                 if external_state and assignment is None:
                     # SDK is_output assignments still run this hook but may
                     # skip after_value_set. They must retire the first-load
@@ -18069,7 +18269,14 @@ class HMBImageAssetLibrary(DataNode):
     @hmb_binding_mutation
     def after_value_set(self, parameter: Any, value: Any) -> Any:
         name = _clean(getattr(parameter, "name", ""))
-        if name == WIDGET_STATE_PARAMETER:
+        # Only the exact output of before_value_set, already committed by
+        # this synchronous publication, has nothing left to reconcile.
+        publication_echo = (name == WIDGET_STATE_PARAMETER and self._hmb_state_syncing
+                            and type(value) is str and getattr(self, "_hmb_publication_wire", None) is not None
+                            and value is getattr(self, "_hmb_normalized_widget_json", None)
+                            and value is self._hmb_last_accepted_widget_state
+                            and value == _get_parameter_raw(self, WIDGET_STATE_PARAMETER))
+        if name == WIDGET_STATE_PARAMETER and not publication_echo:
             try:
                 clean_state = self._expand_widget_edit(value)
                 value = _json_text(clean_state)
@@ -18093,7 +18300,7 @@ class HMBImageAssetLibrary(DataNode):
                 result = parent(parameter, value)
         except Exception as exc:
             _diagnostic_exception("Parent after_value_set failed", exc)
-        if (self._hmb_state_syncing or self._hmb_thumbnail_bridge_syncing
+        if (publication_echo or self._hmb_state_syncing or self._hmb_thumbnail_bridge_syncing
                 or self._hmb_restoring_widget_state):
             return result
         name = _clean(getattr(parameter, "name", ""))

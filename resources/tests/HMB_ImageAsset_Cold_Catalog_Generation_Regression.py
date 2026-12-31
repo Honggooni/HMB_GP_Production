@@ -31,7 +31,8 @@ def node_for(state, token=None):
 def check_project_reads():
     node = node_for({})
     other = node_for({})
-    first = {"project_id": "superwings12", "project_root": "P:/projects/superwings12/Ai_Ct_image"}
+    first = {"project_id": "superwings12", "project_root": "P:/projects/superwings12/Ai_Ct_image",
+             "project_uid": "stable-image-library-uid"}
     second = {"project_id": "Katuri8", "project_name": "", "project_root": ""}
     a, b = json.dumps(first), json.dumps(second)
     node._hmb_normalized_widget_json = a

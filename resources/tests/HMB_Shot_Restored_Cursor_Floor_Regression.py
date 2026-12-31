@@ -43,6 +43,14 @@ class CursorFloor(unittest.TestCase):
         self.assertEqual(self.floor(), 2)
         self.assertEqual(self.picker.state, before)
         self.assertFalse(hasattr(self.source, '_hmb_shot_catalog_snapshot'))
+    def test_cursor_only_borrows_exact_current_catalog(self):
+        self.source._basket_status_state = lambda: self.source.state
+        before = deepcopy(self.source.state)
+        with patch.object(self.source, "_current_state", side_effect=AssertionError("copied all assets")):
+            self.assertEqual(self.floor(), 2)
+            self.assertEqual(self.source.state, before)
+            self.source.state["shot_routing"]["channel_uuid"] = "other"
+            self.assertEqual(self.floor(), 1)
     def test_healthy_cursor_does_not_advance(self): self.assertEqual(self.floor(2), 2)
     def test_all_three_other_durable_watermark_shapes(self):
         self.nodes = [self.source]

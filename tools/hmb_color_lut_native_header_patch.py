@@ -1295,8 +1295,8 @@ def _git_override_apply_active_unlocked() -> dict:
 
 EDITOR_0130_OVERLAY_INPUTS = {
     "tools/hmb_editor_0130_header.py": "4ab4bb0dfda2ce4f72a50daf899cdbe77f5c6c83351d2b9a152a463522f1e12a",
-    "tools/restore_rodong_local_editor.py": "21b1213bd507d04764b003fff80a49c6f5824b7712f5039f13b7fe11c7b34ac7",
-    "tools/hmb_rodong_editor_0130.py": "9b6912c609b59037c3c982d23f8d7be9d34aa7221cb77f88d7e14112425ff25c",
+    "tools/restore_rodong_local_editor.py": "04c002a32cd661d34b31048ed5aa0cd0eddaeaa0e980cd493bda5a57dca8dcb3",
+    "tools/hmb_rodong_editor_0130.py": "3bd3ddfe7d76fe5f2d6753a435303f43c0aa57b22fd69ee1d578421fec941e73",
     "tools/hmb_editor_0130_override.py": "9d9cc2d4004ad8bb2b8322036fbb700c72e5d035f158f23e7aa7303bb3f72058",
     "resources/editor/hmb-header-0130.js": "8e78aa113dd6dfe8896ebfd6423383acfb19c5469c778c78b98ab1121cd88f61",
     "resources/editor/hmb-rodong-editor-0130.js": "9b67e621e18aaf02765afa9138a291ee7496cbb396e9e6580d81c58a17262e55",

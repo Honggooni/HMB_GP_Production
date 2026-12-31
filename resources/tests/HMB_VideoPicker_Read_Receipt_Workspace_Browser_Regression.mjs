@@ -154,6 +154,29 @@ try{
   assert.equal(badgeTargets.unrelated,0,"A badge-only update must not touch the other Shot or the media panel");
   assert.match(await firstRow.innerText(),/로동중\.\.\. 수정불가/);
   assert.equal(await firstRow.locator('[data-picker-shot-load]').isDisabled(),true);
+  // Keep the exact same media value through two concurrent renders. A
+  // successful first shot keeps its check but must regain editing immediately.
+  const finish = await page.evaluate(()=>{
+    const other={...firstScope,shot_uuid:initialPickerState.picker_shots[1].bound_shot_uuid};
+    const send=(revision,locks)=>controller.update({...props(initialPickerState),ui_options:{
+      picker_shot_status:{...leasePacket,shot_edit_locks:locks,picker_shot_status_revision:revision}}});
+    const row=scope=>document.querySelector('[data-picker-shot-layout="compact"][data-picker-shot-row="'+scope.shot_uuid+'"]');
+    const snapshot=scope=>{
+      const el=row(scope);
+      return [el.dataset.renderLocked, !!el.querySelector('.picker-shot-lock'),
+        el.querySelector('[data-picker-shot-load]').disabled, !!el.querySelector('[data-hmb-shot-check="true"]')];
+    };
+    const count=publications.length;
+    send(5,[firstScope,other]);
+    send(6,[other]);
+    send(5,[firstScope,other]); // Late update from the running phase.
+    const result=[snapshot(firstScope),snapshot(other)];
+    send(7,[]);
+    result.push(snapshot(other),publications.length-count);
+    send(8,[firstScope]);
+    return result;
+  });
+  assert.deepEqual(finish,[[ "false",false,false,true ],[ "true",true,true,false ],[ "false",false,false,false ],0]);
   await page.evaluate(()=>controller.update(props({...initialPickerState,state_revision:10})));
   assert.match(await firstRow.innerText(),/로동중\.\.\. 수정불가/);
   await assertCheckedNumber('compact');
@@ -307,8 +330,56 @@ try{
   if(await page.locator('.hmbvp').getAttribute('data-picker-view')!=='expanded')await page.locator('[data-picker-toggle-surface="header"]').dispatchEvent('dblclick');
   await page.waitForSelector('#maya-scene-path');
   assert.deepEqual(await sceneSnapshot(),blankScene,'A new workflow runtime must not hydrate a previous workflow scene');
+  // Real hit testing catches a parent inert even when the button reports enabled.
+  for (const mode of ['queued','running','playblast','other','foreign','ready']) {
+    await page.evaluate(mode=>{
+      const state=structuredClone(initialPickerState);
+      const [own,other]=state.picker_shots.map(row=>row.workspace_uuid);
+      const run=mode==='playblast'||mode==='other', owner=mode==='queued'||mode==='other'?other:own;
+      state.runtime_instance_id='cancel-fixture-'+mode;
+      Object.assign(state,{picker_read_busy:mode==='queued'||mode==='running',shot_edit_locks:[firstScope],
+        picker_shot_status_revision:101,operation_id:'op-'+mode,operation_picker_shot_uuid:owner,
+        operation_kind:run?'run_video':'read_scene',operation_started_at_ms:Date.now(),operation_finished_at_ms:0,
+        active_process_pid:123,status:run?'RUNNING':'READING_SCENE',scene_stage:run?'VIDEO_READY':'MAYA_READING',
+        read_requests_by_shot:run?{}:{[own]:{status:mode==='queued'?'queued':'running',action_id:'alias',
+          operation_action_id:'read-'+mode,runtime_instance_id:mode==='foreign'?'another-runtime':state.runtime_instance_id}}});
+      if(mode==='ready')Object.assign(state,{status:'VIDEO_READY',scene_stage:'VIDEO_READY',operation_id:'',
+        operation_kind:'',active_process_pid:0,read_requests_by_shot:{}});
+      controller.update(props(state));
+      publications.length=0;
+    },mode);
+    if(await page.locator('.hmbvp').getAttribute('data-picker-view')!=='expanded')await page.locator('[data-picker-toggle-surface="header"]').dispatchEvent('dblclick');
+    await page.waitForSelector('#run-video');
+    assert.ok(await page.locator('#maya-scene-path').evaluate(el=>!!el.closest('[inert]')),mode+' scene edit lock');
+    if(mode==='other'||mode==='foreign'||mode==='ready'){
+      assert.ok(await page.locator('#stop-read').isHidden());
+      assert.equal(await page.locator('#run-video').getAttribute('data-picker-action'),'generate');
+      assert.ok(await page.locator('#run-video').evaluate(el=>!!el.closest('[inert]')));
+      continue;
+    }
+    const play=mode==='playblast', button=page.locator(play?'#run-video':'#stop-read');
+    assert.ok(await button.isVisible(),mode);
+    assert.ok(await button.isEnabled(),mode);
+    if(!play){
+      assert.ok(await page.locator('#read-scene').isHidden());
+      assert.equal(await button.innerText(),mode==='queued'?'읽기 대기 취소':'읽기 중지');
+    }
+    await button.click({timeout:1800});
+    assert.ok(await button.isDisabled(),mode+' repeated stop');
+    await button.dispatchEvent('click');
+    const commands=await page.evaluate(()=>publications.map(p=>p.__hmb_picker_command__).filter(Boolean));
+    assert.equal(commands.length,1,mode);
+    const [cancel]=commands;
+    assert.equal(cancel.action,play?'cancel_generate':mode==='queued'?'cancel_pending':'stop_read');
+    assert.equal(cancel.payload.picker_shot_uuid,sceneFirst);
+    if(play)assert.equal(cancel.payload.operation_id,'op-playblast');
+    else {
+      assert.equal(cancel.payload.target_action_id,'read-'+mode);
+      assert.equal(cancel.payload.active_process_pid,mode==='queued'?0:123);
+    }
+  }
   assert.deepEqual(errors,[]);
-  console.log(JSON.stringify({passed:true,rawReceiptCases:5,coldCompactLock:true,staleRelockRejected:true,
+  console.log(JSON.stringify({passed:true,scopedCancellation:true,rawReceiptCases:5,coldCompactLock:true,staleRelockRejected:true,
     nativeHeaderStatuses:true,newCatalogShotEditable:true,actualReadClick:true,staleAckRejected:true,mediaOrderPreserved:true,completedReload:true,
     staleSceneReceiptRejected:true,compactSceneRetained:true,independentLeasePreserved:true,scopedSceneRestored:true,
     scopedBindingRestored:true,explicitSceneReset:true,workflowIsolation:true,updateMs:terminal.updateMs}));

@@ -24,10 +24,14 @@ python -B tools/hmb_team_managed_update.py --approval $approval --approval-sha25
 
 새 Desktop에서 HMB 노드와 위젯을 먼저 검증할 때는 검증된 Local 패키지를 풀고 Desktop을 종료한 뒤 `./Install_HMB_GP_Production.ps1 -EditorIntegration LibraryOnly`로 설치할 수 있다. 설치기는 SDK와 패키지 파일을 확인하고 현재 편집기 파일을 보존한다. 이후 같은 설치기로 라이브러리만 갱신해도 이 선택을 유지한다. 로동마트 시작 화면과 통합 헤더까지 적용하려면 해당 Desktop용 확장 검증 후 `-EditorIntegration Managed`로 설치한다.
 
-Windows에서 **HMB Griptape Local** 또는 `%LOCALAPPDATA%\HMB_GP_Production\Start-HMB.lnk`로 실행한다. 바로가기는 검증된 호스트의 `pythonw.exe`로 실행기를 직접 호출한다. `Start-HMB.cmd`는 명령줄 검사와 구버전 도구 호환용으로 유지한다. 빈 작업 화면에서는 로동마트에 먼저 초점이 간다. 기존 작업을 복원하거나 직접 열면 해당 작업이 유지된다.
+Windows에서 **HMB Griptape Local** 또는 `%LOCALAPPDATA%\HMB_GP_Production\Start-HMB.lnk`로 실행한다. 바로가기는 검증된 호스트의 `pythonw.exe`로 실행기를 직접 호출한다. `Start-HMB.cmd`는 명령줄 검사와 구버전 도구 호환용으로 유지한다. Desktop 0.35.0에서는 오른쪽 알림 영역에서 엔진을 준비한다. 편집기에 연결된 뒤 열린 작업을 확인할 때 로동마트가 먼저 보인다. 세이브를 확인하는 동안에는 배너를 눌러 새 작업을 시작할 수 없다. 빈 작업으로 확인되면 같은 배너에서 바로 시작할 수 있다. 기존 작업을 복원하거나 직접 열면 해당 작업으로 이어진다. 로그인 요청이나 실제 엔진 종료, 연결 시간 초과가 발생하면 상태 창을 표시한다.
 
 1. 승인된 Local 라이브러리를 설치한 뒤, Desktop을 종료한 상태에서 `tools/set_hmb_local_launcher.py --gold <검증된 호스트> --library <설치한 라이브러리> --archive <승인 ZIP> --archive-sha256 <승인 SHA256> --private-editor --all-versions --local-updates --start-menu`로 등록한다. Windows 시작 메뉴에서 사용자 소유의 다른 바로가기가 발견되면 기존 파일을 유지한다.
-2. 전용 실행기는 공식 설치와 패키지 폴더를 분리한 `isolated` 아래에 Desktop과 엔진을 보관한다. 승인된 HMB 편집기, 실행기, 설치 영수증과 라이브러리 파일을 확인한다. 일반 Griptape 업데이트가 진행돼도 전용 실행기의 호스트는 그대로 유지된다. 업데이트 차단 환경 설정은 전용 프로세스에만 적용된다.
+2. 전용 실행기는 공식 설치와 패키지 폴더를 분리한 `isolated` 아래에 Desktop과 엔진을 보관한다. 승인된 HMB 편집기, 실행기, 설치 영수증과 라이브러리 파일을 확인한다. 일반 Griptape 업데이트가 진행돼도 전용 실행기의 호스트는 그대로 유지된다. Local 실행기는 사용자 메뉴에서 공식 Desktop 업데이트를 확인하고 받을 수 있다. 업데이트 차단은 Team 전용 프로세스에만 적용한다. 두 실행기는 서로 다른 폴더를 쓴다. Local에서 받은 새 버전과 대기 패키지는 검증용으로 보존한다. 새 버전을 검증하는 동안 HMB 바로가기는 승인된 환경을 사용하고, 아래 절차로 검증한 새 조합만 다음 실행에 전환한다. Team에는 관리자 승인 후 별도로 반영한다.
+   - 두 환경 모두 시작 메뉴 바로가기로 다시 열면 같은 환경의 기존 편집기 창을 복원한다. 새 실행 시에는 모든 파일의 무결성을 검사한다.
+   - 엔진 준비와 편집기 연결을 따로 확인한다. HMB 등록 확인 후 편집기 연결이 지연되면 해당 창의 `Try again`을 한 번만 시도한다. `Engine failed to start` 문구는 현재 실행의 엔진 준비 기록과 해당 Desktop이 시작한 동일 경로의 엔진 프로세스 한 개가 모두 확인될 때만 재시도한다. 실제 엔진 종료나 인증·업데이트 요청에는 개입하지 않는다. 직접 확인하려면 트레이 아이콘을 우클릭해 **시작 상태 보기**를 선택한다.
+   - 업데이트 후에는 작업을 저장하고 트레이에서 **종료…**를 선택해 Desktop 종료를 확인한다. Desktop과 엔진이 모두 종료된 뒤 새 실행기로 연다. 재시작 전용 `--restart-after-quit` 경로는 창 복귀를 생략하고 종료가 확인되어야 시작한다. 설치 중에는 로그인 자동 실행을 건너뛴다.
+   - Local에서 Windows 로그인 직후 미리 준비하려면 등록 명령에 `--login-start`를 추가한다. 이 옵션은 현재 사용자 시작프로그램에 알림 영역 실행 바로가기를 만든다. 오른쪽 알림 영역의 Griptape 아이콘을 클릭하면 준비가 끝난 창을 연다. 준비 중 클릭은 열기 요청 한 건으로 유지한다. 직접 실행하면 연결 확인 후 편집기가 열린다. 마우스 오른쪽 메뉴에서 시작 상태를 보거나 종료할 수 있다. Windows가 알림 영역을 제공하지 못하면 일반 창을 표시한다. 기존 Griptape 로그인 세션을 사용하며 별도 인증 정보를 저장하지 않는다. 해제하려면 시작프로그램 폴더의 `HMB Griptape Local.lnk`만 제거한다. Quit 후에는 다음 로그인까지 자동으로 다시 시작하지 않는다.
 3. 신규 호스트를 검증할 때는 분리한 사용자 프로필과 임시 작업 폴더에서 테스트 세이브만 사용한다. 로동마트·위젯·12개 노드·복원·삭제 보호를 확인한다. 등록 명령에 `--next-gold <새 호스트> --next-package <공식 nupkg> --next-preflight <upgrade-check.json> --next-desktop-evidence <실동작 증빙> --standard <검사한 Standard 라이브러리>`를 함께 전달한다. 동일한 Local 매니페스트, 런타임, 편집기, SDK와 공식 패키지에 대해 전체 필수 검사 및 Desktop 실동작 검사를 통과한 후보만 등록한다.
 4. 다음 HMB 실행에서 승인된 새 조합을 선택한다. 후보 검증이나 등록에 실패하면 기존 환경으로 돌아간다. 새 창이 이미 떠 있으면 사용자가 종료한 다음 실행에서 기존 환경을 연다. 실패한 후보는 같은 증빙으로 반복 실행하지 않는다. 원래 Desktop, 대기 업데이트, 세이브를 복구 대상으로 덮어쓰지 않는다. 검증 대상은 Desktop 0.34.0과 0.35.0이다.
 
@@ -79,7 +83,7 @@ Team은 Git으로 배포한다. 공개 Releases의 기존 v1.0.31이 마지막 R
 별도 워크트리에서 배포할 때는 Team 게시물과 Local 설치 검증이 끝난 뒤 개발 PC의 배포 완료 절차에서 다음 명령을 실행한다. 팀원 PC의 일반 설치 절차는 이 명령을 사용하지 않는다.
 
 ```powershell
-python tools/sync_published_workspace.py --workspace C:\HMB_GP_Production --tag <Team태그> --verified-stage <검증폴더>
+python tools/sync_published_workspace.py --workspace D:\Codex_AI\HMB_GP_Production --tag <Team태그> --verified-stage <검증폴더>
 ```
 
 검증 폴더의 `publication/verified.json`, `local-verified.json`과 실제 설치 영수증이 같은 배포를 가리켜야 한다. 채팅 작업 폴더의 `main`이 깨끗하고 원격 `main`과 Team 태그가 검증 커밋을 가리키면 fast-forward한다. 작업 중인 변경이나 분기된 커밋이 있으면 보존하고 중단한다. 출력의 `fast_forwarded` 또는 `already_current`와 함께 완료를 기록한다.

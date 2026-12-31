@@ -199,6 +199,8 @@ def _run_regression():
                            "warnings": []}
                 if role == "original" and not missing_contact_profile[0]:
                     sidecar["original_contact_shadow_profile"] = job["original_contact_shadow_profile"]
+                if role == "original" and job.get("original_hidden_paths"):
+                    sidecar["original_hidden_paths"] = job["original_hidden_paths"]
                 if role == "original" and job.get("original_color_bindings"):
                     sidecar["original_color_bindings"] = job["original_color_bindings"]
                 if role != "original":
@@ -343,6 +345,25 @@ def _run_regression():
             assert launches == ["snapshot_batch", "snapshot", "snapshot"]
             isolation_failed[0] = False
 
+            # Undo cannot verify the VP2 state left by world patterns and hidden
+            # geometry. Never risk the initial shared render in these cases.
+            for patterned, hidden in ((True, False), (False, True), (True, True)):
+                stored[0] = dict(copy.deepcopy(base), original_enabled=True, mask_enabled=True,
+                                 depth_enabled=True, original_use_mask_colors=True)
+                if patterned:
+                    stored[0]["slot_assignments"][0]["bindings"][0]["color"] = "Direction Checker"
+                if hidden:
+                    stored[0]["slot_visibility"] = [{"video_slot": 1, "hidden_paths": ["|Excluded"]}]
+                launches.clear()
+                captured.clear()
+                selected = node._create_operation_context("render_snapshot", str(scene), stored[0])
+                result = node._snapshot_mode(str(scene), 1, selected)
+                assert launches == ["snapshot"] * 3
+                assert [job["output_name"] for job in captured] == ["snapshot_original", "snapshot_mask", "snapshot_depth"]
+                assert captured[0].get("original_hidden_paths", []) == (["|Excluded"] if hidden else [])
+                assert not captured[-1].get("original_color_bindings") and not captured[-1]["bindings"]
+                assert len({record["snapshot_batch_uid"] for record in stored[0]["snapshots"]}) == 1
+
             # The reuse index is in memory only. A verified self-contained
             # scene can reuse individual roles, never a deleted/stale PNG.
             (root / "mayabatch.exe").write_bytes(b"fake")
@@ -388,7 +409,7 @@ def _run_regression():
                 stored[0]["slot_assignments"][0]["bindings"].append(
                     {"full_dag_path": "|Actor0|Child", "color": "Floor Grid", "picker_order": 7})
                 assert snapshot()[0] == ["snapshot_original"]
-                assert captured[0]["original_color_bindings"][0]["excluded_pattern_paths"] == ["|Actor0|Child"]
+                assert [(x["full_dag_path"], x["color"]) for x in captured[0]["original_color_bindings"]][-1] == ("|Actor0|Child", "Floor Grid")
                 stored[0] = picker._parse_state(json.loads(json.dumps(stored[0])))
                 assert snapshot()[0] == []
                 stored[0]["slot_assignments"][0]["bindings"].pop()

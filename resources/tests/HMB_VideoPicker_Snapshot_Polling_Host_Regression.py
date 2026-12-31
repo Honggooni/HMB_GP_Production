@@ -106,6 +106,26 @@ async def scenario(engine, folder):
         assert details["ui_options"]["picker_shot_status"]["shot_edit_locks"] == [scope]
         assert current.get_parameter_value(parameter) == before
         records.append(dict(case="shot_status_sends_options_only_once", media_value_unchanged=True))
+        # Rendering a sibling may continue after this shot has finished. The
+        # completion only changes options, even with its verification retained.
+        sibling = {**scope, "shot_uuid": "other-shot"}
+        previous_revision = details["ui_options"]["picker_shot_status"]["picker_shot_status_revision"]
+        with mock.patch.object(picker._shot_routing, "source_shot_status_fields") as flags, \
+                mock.patch.object(engine.event_manager, "put_event") as events:
+            for locks in ([scope, sibling], [sibling], []):
+                flags.return_value = {"shot_edit_locks": locks, "verified_shots": [scope]}
+                current._hmb_shot_edit_locks_changed()
+                current._hmb_shot_edit_locks_changed()
+                assert events.call_count == 1
+                details = events.call_args.args[0].wrapped_event.payload.element_details
+                assert details["name"] == parameter and "value" not in details
+                packet = details["ui_options"]["picker_shot_status"]
+                assert packet["shot_edit_locks"] == locks and packet["verified_shots"] == [scope]
+                assert packet["picker_shot_status_revision"] > previous_revision
+                previous_revision = packet["picker_shot_status_revision"]
+                events.reset_mock()
+        assert current.get_parameter_value(parameter) == before
+        records.append(dict(case="shot_finish_releases_only_owner", media_value_unchanged=True))
 
         class CountedRows(list):
             visits = 0

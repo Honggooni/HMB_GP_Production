@@ -158,6 +158,9 @@ function hmbNativeStockSafetyImplementation(element, props) {
       .hmb-image-generation-header[data-hmb-native-header=active] .hmb-image-generation-header__native-identity{display:flex;align-items:center;flex:1 1 auto}
       .hmb-image-generation-header[data-hmb-native-header=active] .hmb-image-generation-header__native-actions{display:flex;align-items:center;flex:0 0 auto}
       .hmb-image-generation-header__native-identity>div{min-width:0;max-width:100%}
+      /* Let the native name wrapper shrink before it clips the rename control. */
+      .hmb-image-generation-header__native-identity span:has(>button[aria-label="Rename node"],>input){min-width:0}
+      .hmb-image-generation-header__native-identity button[aria-label="Rename node"]{flex:none}
       .hmb-image-generation-header__actions{display:flex;flex:none;align-items:center;gap:.25rem}
       .hmb-image-generation-header:has([data-image-billing]:not([hidden])){container:hmb-image-billing / inline-size}
       .hmb-image-generation-header [data-image-billing]{display:grid;grid-template-columns:minmax(0,1.08fr) minmax(0,1fr) 24px;gap:4px;align-items:center;pointer-events:auto;flex:0 1 265px;min-width:0;color-scheme:dark}

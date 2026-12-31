@@ -18,6 +18,7 @@ import json
 import os
 from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
 import time
 from types import SimpleNamespace
 from unittest import mock
@@ -320,14 +321,22 @@ async def exercise(engine, phase, out):
 
 
 def main():
-    global SELECTED_CASES
     parser = argparse.ArgumentParser()
-    parser.add_argument("--out", type=Path, default=ROOT/"reports/release809-local810-20261019/flow/five-shot-host")
+    parser.add_argument("--out", type=Path, help="Keep evidence in a dedicated output folder.")
     parser.add_argument("--cases", choices=("all", "tail", "concurrent"), default="all")
     args = parser.parse_args()
-    out = args.out.resolve()
+    if args.out is not None:
+        run_cases(args.out.resolve(), args.cases)
+    else:
+        # Independent runs must not inherit a previous fake project/profile.
+        with TemporaryDirectory(prefix="five-shot-", dir=os.environ.get("HMB_RUN_TEMP")) as folder:
+            run_cases(Path(folder), args.cases)
+
+
+def run_cases(out: Path, cases: str) -> None:
+    global SELECTED_CASES
     out.mkdir(parents=True, exist_ok=True)
-    SELECTED_CASES = args.cases
+    SELECTED_CASES = cases
     before = {name:hashlib.sha256((ROOT/name).read_bytes()).hexdigest() for name in PRODUCTS}
     os.environ.pop("HMB_AGENT_POLICY_PATH", None)
     host.exercise = exercise

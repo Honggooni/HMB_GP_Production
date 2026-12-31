@@ -574,6 +574,22 @@ def project_follow_tests():
     nodes[0].get_parameter_value = lambda _key: json.dumps(state)
     routing._reconcile_color_lut_projects(nodes)
     assert seen[-1]["name"] == "superwings12" and seen[-1]["root"] == state["project_root"]
+    state["project_uid"] = "uid-one"
+    exact = json.dumps(state)
+    fields = dict(state)
+    nodes[0]._hmb_normalized_project_fields = lambda raw: fields if raw == exact else None
+    with mock.patch.object(routing.json, "loads", side_effect=AssertionError("catalog decoded twice")):
+        assert routing._reconcile_color_lut_projects(nodes)
+        assert seen[-1]["id"] == "uid-one"
+    state["project_uid"] = "uid-two"
+    assert routing._reconcile_color_lut_projects(nodes)
+    assert seen[-1]["id"] == "uid-two"
+    fields.pop("project_uid")
+    nodes[0]._hmb_normalized_project_fields = lambda raw: fields
+    assert routing._reconcile_color_lut_projects(nodes)
+    assert seen[-1]["id"] == "uid-two"
+    del nodes[0]._hmb_normalized_project_fields
+    state.pop("project_uid")
     with mock.patch.object(routing, "_same_flow_nodes", return_value=("Flow", nodes)):
         routing.notify_color_lut_project_change(nodes[0], state)
         count = len(seen)

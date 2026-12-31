@@ -71,11 +71,16 @@ class BlenderPaletteGraphRegression(unittest.TestCase):
             self.assertEqual(active["|Group|Right|Tip"]["color"], "Green")
         for name, entry in markers.items():
             job = {"original_color_bindings": [{"full_dag_path": "|Other", "color": name}]}
-            if entry["kind"] == "solid":
-                self.assertEqual(resolve(job, objects, markers, original=True)[0]["rgb"], entry["rgb"])
-            else:
-                with self.assertRaisesRegex(ValueError, "only solid colors"):
-                    resolve(job, objects, markers, original=True)
+            original = resolve(job, objects, markers, original=True)
+            self.assertEqual(original, resolve({"bindings": job["original_color_bindings"]}, objects, markers))
+            self.assertEqual(original[0]["kind"], entry["kind"])
+        current = resolve({"original_color_bindings": mixed["bindings"]}, objects, markers, original=True)
+        with patch.dict(visible.__globals__, {"_visible": lambda obj: True}):
+            self.assertEqual(visible(current, objects, whole_scene=True), dict(mask, **{"|Other": {}}))
+            hidden = visible(current, objects, whole_scene=True, hidden=["|Group|Right"])
+        self.assertNotIn("|Group|Right", hidden)
+        self.assertNotIn("|Group|Right|Tip", hidden)
+        self.assertIn("|Group|RightTwo", hidden)
 
     def test_palette_bindings_and_checker_nodes_without_blender(self):
         bpy = MagicMock()
@@ -427,6 +432,107 @@ class BlenderWorkerRegression(unittest.TestCase):
                     pixels.append(image.convert("RGB").tobytes())
             self.assertEqual(pixels[0], pixels[1], "Pattern objects must retain their normal Original shading.")
             self.assertNotEqual(pixels[0], pixels[2], "Rendering the whole group red must be visibly different.")
+
+    def test_original_patterns_match_mask_and_keep_unassigned_siblings(self):
+        with tempfile.TemporaryDirectory(prefix="hmb-blender-original-patterns-") as temporary:
+            directory = Path(temporary)
+            scene = self._make_scene(directory, grouped=True, palette_extra=True)
+            colors = [
+                {"full_dag_path": "|Group", "color": "Direction Checker"},
+                {"full_dag_path": "|Group|PatternSky", "color": "Sky Grid"},
+                {"full_dag_path": "|Group|PatternFloor", "color": "Floor Grid"},
+                {"full_dag_path": "|Group|PatternPosition", "color": "Position Pattern"},
+                {"full_dag_path": "|PaletteExtra", "color": "Contrast Checker"},
+            ]
+            def capture(case, **fields):
+                work = directory / case
+                work.mkdir()
+                job, result, process = self._run_job(
+                    work, scene, "render" if case == "original" else "snapshot",
+                    apply_marker_shaders=case == "mask", capture_pass="color",
+                    width=320, height=180, end_frame=1, marker_catalog_path=str(CATALOG), **fields,
+                )
+                self.assertEqual(process.returncode, 0, result.get("error", process.stdout + process.stderr))
+                sidecar = json.loads(Path(job["sidecar_path"]).read_text(encoding="utf-8"))
+                with Image.open(next(Path(job["frames_folder"]).glob("*.png"))) as image:
+                    return sidecar, image.convert("RGB")
+            _, mask = capture("mask", bindings=colors)
+            metadata, original = capture("original", original_color_bindings=colors, hidden_paths=["|Group"])
+            self.assertEqual(metadata["assignment_mode"], "blender_original_world_patterns")
+            self.assertEqual(metadata["render_profile"], "hmb_blender_eevee_original_patterns_v1")
+            self.assertEqual(metadata["original_color_bindings"], colors)
+            self.assertEqual(metadata["markers"], [])
+            self.assertEqual(metadata["hidden_paths"], [])
+            self.assertEqual(original.tobytes(), mask.tobytes(), "All five assigned patterns must match Mask")
+            mixed = [colors[-1], {"full_dag_path": "|Group|PatternSky", "color": "Red"}]
+            hidden = ["|Group|PatternPosition", "|Group|PatternFloor"]
+            metadata, original = capture("mixed", original_color_bindings=mixed, original_hidden_paths=hidden)
+            self.assertEqual(metadata["original_hidden_paths"], hidden)
+            self.assertEqual(metadata["original_color_bindings"], mixed)
+            pixels = list(original.get_flattened_data())
+            self.assertGreater(sum(min(p) > 32 and max(p) - min(p) < 6 for p in pixels), 100)
+            self.assertGreater(sum(r > 100 and r > 2 * max(g, b) for r, g, b in pixels), 100)
+            self.assertGreater(sum(min(r, g) > 130 and b < 20 for r, g, b in pixels), 50)
+            _, visible = capture("visible", original_color_bindings=mixed)
+            self.assertNotEqual(original.tobytes(), visible.tobytes(), "Original must honor explicit hiding")
+            metadata, default = capture("off", bindings=colors, hidden_paths=["|Group"])
+            self.assertNotIn("original_color_bindings", metadata)
+            self.assertNotIn("original_hidden_paths", metadata)
+            self.assertEqual(metadata["hidden_paths"], [])
+            metadata, hidden_only = capture("hidden", original_hidden_paths=["|Group"])
+            self.assertEqual(metadata["original_hidden_paths"], ["|Group"])
+            self.assertEqual(metadata["assignment_mode"], "blender_original_neutral_grayscale")
+            self.assertNotEqual(default.tobytes(), hidden_only.tobytes())
+
+    def test_original_pattern_snapshot_batch_restores_depth_and_mask(self):
+        with tempfile.TemporaryDirectory(prefix="hmb-blender-original-batch-") as temporary:
+            directory = Path(temporary)
+            scene = self._make_scene(directory, grouped=True, palette_extra=True)
+            rows = {}
+            for role in ("original", "depth", "mask"):
+                root = directory / "snapshot_batch" / role
+                rows[role] = {
+                    "operation": "snapshot", "scene_path": str(scene), "camera": "|Camera",
+                    "capture_pass": "depth" if role == "depth" else "color",
+                    "start_frame": 1, "end_frame": 1, "fps": 24, "width": 160, "height": 96,
+                    "apply_marker_shaders": role == "mask", "marker_catalog_path": str(CATALOG),
+                    "result_path": str(root / "result.json"), "output_name": "preview",
+                    "frames_folder": str(root / "frames"), "sidecar_path": str(root / "sidecar.json"),
+                }
+            pattern = [{"full_dag_path": "|Group", "color": "Direction Checker"}]
+            rows["original"].update(original_color_bindings=pattern, original_hidden_paths=["|PaletteExtra"])
+            rows["depth"].update(
+                hidden_paths=["|Group|PatternSky"],
+                depth_frames_folder=str(directory / "snapshot_batch/depth/depth_frames"),
+                depth_sidecar_path=str(directory / "snapshot_batch/depth/depth.json"),
+            )
+            # The only visible Mask object was hidden in Original. Its parent pattern
+            # is not active, but the requested shader profile still includes it.
+            rows["mask"].update(
+                bindings=pattern + [{"full_dag_path": "|PaletteExtra", "color": "Green"}],
+                hidden_paths=["|Group"],
+            )
+            _, result, process = self._run_job(directory, scene, "snapshot_batch", snapshot_jobs=rows)
+            self.assertEqual(process.returncode, 0, result.get("traceback", process.stdout + process.stderr))
+            self.assertTrue(result["isolation_verified"])
+            for role, row in rows.items():
+                prefix = "depth_" if role == "depth" else ""
+                metadata = json.loads(Path(row[prefix + "sidecar_path"]).read_text(encoding="utf-8"))
+                with Image.open(next(Path(row[prefix + "frames_folder"]).glob("*.png"))) as image:
+                    pixels = list(image.convert("RGB").get_flattened_data())
+                if role == "original":
+                    self.assertEqual(metadata["original_color_bindings"], pattern)
+                    self.assertEqual(metadata["original_hidden_paths"], ["|PaletteExtra"])
+                    continue
+                self.assertNotIn("original_color_bindings", metadata)
+                self.assertNotIn("original_hidden_paths", metadata)
+                self.assertEqual(metadata["hidden_paths"], row["hidden_paths"])
+                if role == "depth":
+                    self.assertEqual(metadata["markers"], [])
+                    self.assertTrue(all(max(p) - min(p) <= 1 for p in pixels))
+                else:
+                    self.assertEqual(metadata["render_profile"], "hmb_blender_eevee_world_patterns_v1")
+                    self.assertGreater(sum(g > 100 and g > 2 * max(r, b) for r, g, b in pixels), 50)
 
     def test_invalid_capture_pass_fails_before_frame_publication(self):
         with tempfile.TemporaryDirectory(prefix="hmb-blender-invalid-pass-") as temporary:

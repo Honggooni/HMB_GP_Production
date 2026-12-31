@@ -45,7 +45,15 @@ try{
    for(const shot of shots){widget.hmbSwitchPromptShot(latest,shot.shot_uuid);latest.images=images(shot.number);latest.videos=structuredClone(videos);latest.text[textKey]=`Shot ${shot.number} 한글 {literal} OFF 0`;widget.hmbStorePromptShotDocument(latest);}
    widget.hmbSwitchPromptShot(latest,shots[0].shot_uuid);
    const host=document.querySelector('#host');let controller,publications=0,publishedBytes=0;
-   const props=value=>({value:JSON.stringify(value),disabled:false,onChange(next){publications++;publishedBytes+=new TextEncoder().encode(next).length;latest=JSON.parse(next);controller.update(props(latest));}});
+   let switching=null;
+   const props=value=>({value:JSON.stringify(value),disabled:false,onChange(next){
+    publications++;publishedBytes+=new TextEncoder().encode(next).length;latest=JSON.parse(next);controller.update(props(latest));
+    // Keep the original two-frame measurement. Separately time the local
+    // save echo with the matching Shot already mounted in the editor.
+    if(switching && latest.shot.shot_uuid===switching.uuid && host.querySelector('.prompt-shot-content')?.dataset.shotEditor===switching.uuid){
+     switching.savedAt??=performance.now();
+    }
+   }});
    const mountStart=performance.now();controller=widget.default(host,props(latest));
    const initialMountMs=performance.now()-mountStart;
    const frames=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
@@ -65,12 +73,15 @@ try{
    for(let index=0;index<60;index++){
     const previous=structuredClone(latest);let target=shots[Math.floor(rnd()*5)];
     if(target.shot_uuid===latest.shot.shot_uuid)target=shots[(target.number)%5];
+    switching={uuid:target.shot_uuid};
     const clickStart=performance.now();host.querySelector('[data-prompt-shot="'+target.shot_uuid+'"]').click();
     const clickReturnMs=performance.now()-clickStart;
     await frames();
     let spins=0;while(latest.shot.shot_uuid!==target.shot_uuid&&spins++<30)await frames();
     if(latest.shot.shot_uuid!==target.shot_uuid)throw Error('Tab never acknowledged');
-    timings.push({kind:'tab',click_return_ms:clickReturnMs,settle_ms:performance.now()-clickStart});inspect();
+    if(!Number.isFinite(switching.savedAt))throw Error('Save echo did not match the attached Shot editor');
+    timings.push({kind:'tab',click_return_ms:clickReturnMs,editor_saved_ms:switching.savedAt-clickStart,settle_ms:performance.now()-clickStart});
+    switching=null;inspect();
     if(index%4===0){
      const next=structuredClone(latest);next.images.reverse();next.images.forEach((image,i)=>image.slot=i+1);
      next.source_sync_revision++;next.image_asset.shot_catalog_routing.generation++;next.image_asset.shot_catalog_routing.metadata_sha256=String(next.source_sync_revision).padStart(64,'a');
@@ -89,6 +100,8 @@ try{
    const stats={selected_images_per_shot:count,shots:5,reference_videos_per_shot:10,seed:'0x734a2f61',random_tabs:60,
      source_reorders:15,cleanup_remounts:checks.filter(value=>value==='cleanup_remount').length,stale_echoes:checks.filter(value=>value==='stale_echo_rejected').length,
      initial_mount_ms:initialMountMs,tab_click_ms:percentile(timings.filter(row=>row.kind==='tab').map(row=>row.click_return_ms)),
+     first_tab_saved_ms:timings[0].editor_saved_ms,first_tab_settle_ms:timings[0].settle_ms,
+     tab_editor_saved_ms:percentile(timings.filter(row=>row.kind==='tab').map(row=>row.editor_saved_ms)),
      tab_settle_ms:percentile(timings.filter(row=>row.kind==='tab').map(row=>row.settle_ms)),source_reorder_ms:percentile(timings.filter(row=>row.kind==='source_reorder').map(row=>row.settle_ms)),
      cleanup_remount_ms:percentile(timings.filter(row=>row.kind==='cleanup_remount').map(row=>row.settle_ms)),
      same_state_updates_100_ms:noOpMs,publications,published_bytes_total:publishedBytes,full_state_bytes:new TextEncoder().encode(JSON.stringify(latest)).length,
@@ -115,7 +128,7 @@ finally{
    '4-image and 50-image profiles share machine resources with other offline audits. Timings are diagnostic, not a universal latency guarantee.',
    'No real reference media are uploaded; reference rows here exercise UI state only.'];
  fs.writeFileSync(output,JSON.stringify(receipt,null,2)+'\n');
- console.log(JSON.stringify({passed:receipt.passed,profiles:receipt.profiles.map(profile=>({images:profile.selected_images_per_shot,tab_p95_ms:profile.tab_settle_ms.p95,click_p95_ms:profile.tab_click_ms.p95,full_state_bytes:profile.full_state_bytes,long_tasks:profile.long_tasks.length})),report:output}));
+ console.log(JSON.stringify({passed:receipt.passed,profiles:receipt.profiles.map(profile=>({images:profile.selected_images_per_shot,tab_p95_ms:profile.tab_settle_ms.p95,first_saved_ms:profile.first_tab_saved_ms,first_settle_ms:profile.first_tab_settle_ms,saved_p95_ms:profile.tab_editor_saved_ms.p95,click_p95_ms:profile.tab_click_ms.p95,full_state_bytes:profile.full_state_bytes,long_tasks:profile.long_tasks.length})),report:output}));
 }
 if(failure)throw failure;
 assert.equal(receipt.passed,true);

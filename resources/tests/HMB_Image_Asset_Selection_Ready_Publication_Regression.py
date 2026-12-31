@@ -23,7 +23,8 @@ TREE = ast.parse(SOURCE.read_text("utf-8-sig"), filename=str(SOURCE))
 
 def extracted_consumer(*, legacy_unconditional=False):
     helpers = {"_clean", "_non_negative_int", "_resolution_cache_state_identity",
-               "_resolution_cache_put"}
+               "_resolution_cache_put", "_catalog_read_view", "_committed_catalog_state",
+               "_get_parameter_raw", "_get_parameter_obj"}
     definitions = [deepcopy(node) for node in TREE.body
                    if isinstance(node, ast.FunctionDef) and node.name in helpers]
     owner = next(node for node in TREE.body
@@ -46,6 +47,7 @@ def extracted_consumer(*, legacy_unconditional=False):
         assert changed == 1, "The legacy ordering proof must affect exactly one gate"
     namespace = {"Any": Any, "Dict": Dict, "OrderedDict": OrderedDict,
                  "json": json, "hashlib": hashlib,
+                 "WIDGET_STATE_PARAMETER": "HMB_IMAGE_ASSET_STATE",
                  "_ASSET_RESOLUTION_CACHE_LIMIT": 256,
                  "_shot_routing_catalog_identity": lambda state, **_: state["project_uid"]}
     module = ast.fix_missing_locations(ast.Module(body=definitions + [consumer], type_ignores=[]))
@@ -130,6 +132,10 @@ class RetainedHost:
 
     def _current_state(self):
         return deepcopy(self.live)
+
+    def _selected_routing_state(self, *, for_publication=False):
+        assert for_publication
+        return self._current_state()
 
     def _resolution_cache_for_state(self, _state):
         return self.cache

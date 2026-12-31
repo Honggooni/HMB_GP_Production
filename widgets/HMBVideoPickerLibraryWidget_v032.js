@@ -387,8 +387,8 @@ const TEXT = {
     deleteSnapshot: "Delete Snapshot",
     originalPreview: "Original Playblast",
     originalMaskColors: "Use Mask colors",
-    originalMaskColorsHint: "Apply solid Mask colors to Original even when Mask output is off. Patterns, unassigned objects and protected materials keep their original appearance.",
-    originalMaskColorsOn: "Original will use assigned solid Mask colors.",
+    originalMaskColorsHint: "Apply Mask colors, patterns and visibility to Original even when Mask output is off. Depth stays grayscale.",
+    originalMaskColorsOn: "Original will use Mask colors, patterns and visibility.",
     originalMaskColorsOff: "Original will use the scene materials.",
     mask: "Mask",
     depth: "Depth",
@@ -454,8 +454,8 @@ const TEXT = {
   ko: {
     originalPreview: "\uC6D0\uBCF8 \uD50C\uB808\uC774\uBE14\uB77C\uC2A4\uD2B8",
     originalMaskColors: "Mask 색 적용",
-    originalMaskColorsHint: "Mask 출력을 꺼도 원본에 지정한 단색을 적용합니다. 패턴, 색을 지정하지 않은 오브젝트, 보호 재질은 원래 모습을 유지합니다.",
-    originalMaskColorsOn: "원본에 Mask에서 지정한 단색을 적용합니다.",
+    originalMaskColorsHint: "Mask 출력을 꺼도 Original에 지정한 색상, 체커 등 패턴과 숨김 설정을 적용합니다. Depth는 깊이값으로 표시합니다.",
+    originalMaskColorsOn: "Original에 Mask 색상, 패턴과 숨김 설정을 적용합니다.",
     originalMaskColorsOff: "원본에 씬의 기존 재질을 사용합니다.",
     generatingOriginal: "\uC6D0\uBCF8 \uD504\uB9AC\uBDF0",
     browse: "찾아보기",
@@ -6561,6 +6561,37 @@ function hmbPatchPickerRunAction(button, state, container, availability) {
   if (button.disabled !== view.disabled) button.disabled = view.disabled;
 }
 
+// A READ is cancellable only after the backend has acknowledged this Shot.
+// Never infer its target from a global busy flag, process ID or a different Shot's ACK.
+function hmbPickerReadStop(state) {
+  const shot = clean(state.active_picker_shot_uuid);
+  const receipt = state.read_requests_by_shot?.[shot];
+  const id = clean(receipt?.operation_action_id || receipt?.action_id);
+  const queued = receipt?.status === "queued";
+  if (!shot || !id || (!queued && receipt?.status !== "running")
+      || (receipt.runtime_instance_id && receipt.runtime_instance_id !== state.runtime_instance_id)
+      || (!queued && state.operation_kind === "read_scene" && state.operation_picker_shot_uuid
+          && state.operation_picker_shot_uuid !== shot)) return null;
+  return { shot, id, queued, key: JSON.stringify([state.runtime_instance_id, shot, id]),
+    stopping: !!receipt.cancel_requested || (!queued && state.operation_kind === "read_scene"
+      && (state.status === "CANCELLING" || state.scene_stage === "CANCELLING")) };
+}
+
+function hmbPatchPickerReadStop(container, state, readButton, stopButton) {
+  if (!readButton || !stopButton) return;
+  const target = hmbPickerReadStop(state);
+  readButton.hidden = Boolean(target);
+  stopButton.hidden = !target;
+  stopButton.dataset.readTarget = target?.key || "";
+  const stopping = target && (target.stopping || container.__hmbStoppingReadKey === target.key);
+  stopButton.disabled = !target || Boolean(stopping);
+  if (!target) return;
+  const text = state.language === "en"
+    ? (stopping ? "Stopping…" : target.queued ? "Cancel queued read" : "Stop read")
+    : (stopping ? "중지 중…" : target.queued ? "읽기 대기 취소" : "읽기 중지");
+  if (stopButton.textContent !== text) stopButton.textContent = text;
+}
+
 function hmbPickerSceneRangeHint(state) {
   if (!state?.native_read_ready) return "";
   const range = [state.start_frame, state.end_frame].map(Number);
@@ -8639,11 +8670,9 @@ export function hmbCaptureVideoPickerExpandedGeometry(container) {
   };
 }
 
-export function hmbVideoPickerExpandedGeometryForCompactMount(container, stateValue = null) {
+export function hmbVideoPickerExpandedGeometryForCompactMount(container, stateValue = null, initialShell = null) {
   const remembered = hmbVideoPickerRememberedExpandedGeometry(container);
   if (remembered) return remembered;
-  const captured = hmbCaptureVideoPickerExpandedGeometry(container);
-  if (!captured) return captured;
   const rawExpandedSize = stateValue?.expanded_node_size
     && typeof stateValue.expanded_node_size === "object"
     ? stateValue.expanded_node_size
@@ -8651,6 +8680,13 @@ export function hmbVideoPickerExpandedGeometryForCompactMount(container, stateVa
   const hasAuthoritativeExpandedSize = Number(rawExpandedSize.width) > 0
     && Number(rawExpandedSize.width) >= HMB_EXPANDED_NODE_MIN_WIDTH
     && Number(rawExpandedSize.height) >= HMB_EXPANDED_NODE_MIN_HEIGHT;
+  // The saved size replaces all six shell properties. On a native cold mount
+  // keep that restore snapshot synchronous without laying out the transient
+  // expanded body. Unknown sizes and explicit transitions still measure it.
+  const captured = initialShell && hasAuthoritativeExpandedSize
+    ? { shell: initialShell, actualHeight: 0 }
+    : hmbCaptureVideoPickerExpandedGeometry(container);
+  if (!captured) return captured;
   if (
     !hasAuthoritativeExpandedSize
     && captured.actualHeight >= HMB_EXPANDED_NODE_MIN_HEIGHT
@@ -9719,6 +9755,7 @@ export function hmbInstallVideoPickerCompactHostSizing(
   cleanupList = [],
   props = null,
   initialStateValue = undefined,
+  stillOwned = null,
 ) {
   if (!container) return () => {};
   let firstFrame = 0;
@@ -9743,6 +9780,7 @@ export function hmbInstallVideoPickerCompactHostSizing(
       if (
         disposed
         || container.__hmbVideoPickerExpanded === true
+        || (stillOwned && !stillOwned())
         || hmbVideoPickerIsHostMeasurementClone(container)
       ) return;
       const compactContentHeight = hmbApplyVideoPickerCompactHostSizing(
@@ -11593,11 +11631,14 @@ export function hmbPatchVideoPickerShotWorkspace(
   }
   const active = hmbActivePickerWorkspace(state);
   const editingLocked = !!pickerShotStatus(state, active);
-  for (const section of container?.querySelectorAll?.(".scene-load-bar,.outliner-palette,.outliner-scroll,.depth-range-settings,.generate-playblast-toolbar,.snapshot-toolbar,.picker-tools-panel") || []) {
-    if (editingLocked && !section.hasAttribute?.("inert")) {
+  // Never make a cancellation control inert via its parent. The scene fields
+  // and the generate action remain protected even when another node renders.
+  for (const section of container?.querySelectorAll?.(".scene-load-bar > :not(#stop-read),.outliner-palette,.outliner-scroll,.depth-range-settings,#run-video,.snapshot-toolbar,.picker-tools-panel") || []) {
+    const block = editingLocked && !(section.id === "run-video" && pickerButtonAvailability(state).stopPlayblastEnabled);
+    if (block && !section.hasAttribute?.("inert")) {
       section.setAttribute?.("data-render-edit-disabled", "");
       section.setAttribute?.("inert", "");
-    } else if (!editingLocked && section.hasAttribute?.("data-render-edit-disabled")) {
+    } else if (!block && section.hasAttribute?.("data-render-edit-disabled")) {
       section.removeAttribute?.("data-render-edit-disabled");
       section.removeAttribute?.("inert");
     }
@@ -14171,7 +14212,6 @@ function hmbNativeUiImplementation(container, props) {
   // stale `locked=true` after rejection or ACK timeout recovery.
   const runningOperation = buttonAvailability.operationBusy;
   const runAction = hmbPickerRunAction(state, container, buttonAvailability);
-  const stopReady = buttonAvailability.stopEnabled;
   const selectedAssets = hmbSelectedVideoAssets(state);
   const snapshotHistory = hmbSnapshotHistory(state);
   const video = previewVideo(state);
@@ -14461,6 +14501,8 @@ function hmbNativeUiImplementation(container, props) {
       .hmbvp[data-theme] .activity-body{background:var(--hmb-deep)}
       .hmbvp[data-theme] .activity-log-view{color:var(--hmb-text)}
       .activity-section .section-head>.grow{display:flex;align-items:center;gap:8px;min-width:0;white-space:nowrap}.activity-progress{min-width:0;overflow:hidden;text-overflow:ellipsis;color:var(--hmb-text);font-variant-numeric:tabular-nums}
+      .scene-load-bar :is(#read-scene,#stop-read)[hidden]{display:none!important}
+      .hmbvp[data-theme] .scene-load-bar #stop-read{background:linear-gradient(#b53b56,#86203e);color:white}
       .generate-playblast-toolbar #run-video{flex:1 1 100%;width:100%;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
       .hmbvp .picker-progress-overlay{
         position:absolute;inset:0;z-index:3;pointer-events:none;user-select:none;
@@ -14521,6 +14563,7 @@ function hmbNativeUiImplementation(container, props) {
         <input type="text" class="scene-path-input nodrag" id="maya-scene-path" title="${escapeHtml(hmbPickerSceneRangeHint(state))}" value="${escapeHtml(mayaSceneDraftPath)}" placeholder="${escapeHtml(browseSceneHint)}" ${runningOperation ? "disabled" : ""}/>
         <button type="button" id="browse-maya-scene" title="${escapeHtml(browseSceneHint)}" ${runningOperation ? "disabled" : ""}>${escapeHtml(tr.browse)}</button>
         <button type="button" class="load-scene-button read-button" id="read-scene" ${!buttonAvailability.readEnabled ? "disabled" : ""}>${escapeHtml(buttonAvailability.reload ? tr.reload : tr.read)}</button>
+        <button type="button" class="load-scene-button" id="stop-read" data-picker-action="stop" hidden disabled></button>
         <div class="original-pass-options">
           <label class="original-preview-toggle pass-choice"><input type="checkbox" id="original-preview-toggle" ${originalPreviewChecked ? "checked" : ""} ${runningOperation ? "disabled" : ""}/>${hmbPickerControlIcon("original")}<span>${escapeHtml(tr.originalPreview || "Original Playblast")}</span></label>
           <label class="original-mask-colors" title="${escapeHtml(tr.originalMaskColorsHint)}"><input type="checkbox" id="original-mask-colors-toggle" ${state.original_use_mask_colors === true ? "checked" : ""} ${runningOperation || !originalPreviewChecked ? "disabled" : ""}/>${escapeHtml(tr.originalMaskColors)}</label>
@@ -14650,7 +14693,17 @@ function hmbNativeUiImplementation(container, props) {
   }
   // Every factory mounts the expanded subtree first, even for compact view.
   // Register outside that branch so later mode switches have a settled fit.
-  hmbInstallVideoPickerCompactHostSizing(container, activeCleanup, props || {}, state);
+  const compactView = container.ownerDocument?.defaultView;
+  const compactShell = !desiredPickerExpanded && pickerRenderMode === "mount" && container.isConnected
+    ? hmbVideoPickerExactReactFlowNode(container) : null;
+  const batchFit = compactShell?.getAttribute?.("data-hmb-size-floor") === "HMBVideoPickerLibrary"
+    && typeof compactView?.queueMicrotask === "function";
+  // The first fit, its allocator correction and the general settled pass
+  // belong to the same live picker, even if React reuses the container.
+  const ownsCompactFit = () => !batchFit || (!disposed && !container.__hmbVideoPickerDeleted
+    && container.isConnected && container.__hmbVideoPickerMountGeneration === pickerMountGeneration
+    && hmbVideoPickerExactReactFlowNode(container) === compactShell);
+  hmbInstallVideoPickerCompactHostSizing(container, activeCleanup, props || {}, state, ownsCompactFit);
   // Node internals publish is deferred to the single settled scheduler below;
   // never expose the pre-fit mount frame to the host allocator.
   const replacementViewportVideo = container.querySelector("#picker-video");
@@ -15056,6 +15109,7 @@ function hmbNativeUiImplementation(container, props) {
       readButton.textContent = availability.reload ? labels.reload : labels.read;
     }
     hmbPatchPickerMayaSettingsMetadata(container, next);
+    hmbPatchPickerReadStop(container, next, readButton, stopButton);
     hmbPatchPickerRunAction(playblastButton, next, container, availability);
     for (const [button, action] of [
       [playblastButton, "run_video"],
@@ -15650,6 +15704,17 @@ function hmbNativeUiImplementation(container, props) {
       cardsState: cardsPatched ? visibleState : null,
     };
   };
+  // WidgetLoader issues its first update immediately after mount. Let the
+  // first compact fit consume its latest row count in the same turn.
+  let pendingCompactHeight = 0;
+  const reconcileCompactRows = (nextState) => {
+    if (!ownsCompactFit()) return false;
+    if (!pendingCompactHeight) return hmbReconcileVideoPickerCompactGeometry(container, nextState);
+    if (pendingCompactHeight === hmbVideoPickerCompactMeasurementHeightFromNormalizedState(nextState)) return false;
+    pendingCompactHeight = hmbApplyVideoPickerCompactHostSizing(container, nextState);
+    container.__hmbScheduleVideoPickerCompactHostSizing?.(nextState);
+    return true;
+  };
   const patchPickerWorkspaceExperience = (nextStateValue) => {
     const nextState = normalize(nextStateValue);
     const liveExpanded = container.__hmbVideoPickerExpanded === true;
@@ -15674,7 +15739,7 @@ function hmbNativeUiImplementation(container, props) {
     container.__hmbPickerToolsController?.refresh?.(nextState, patched);
     if (layout) for (const restore of layout.restore) restore();
     if (liveExpanded) schedulePickerFit();
-    else if (hmbReconcileVideoPickerCompactGeometry(container, nextState)) {
+    else if (reconcileCompactRows(nextState)) {
       hmbSyncVideoPickerHostMeasurement(container, nextState, false);
     }
     return nextState;
@@ -16142,7 +16207,7 @@ function hmbNativeUiImplementation(container, props) {
       hmbApplyPickerPaletteSelectionToDom(container, visibleState, immediateMediaLocked);
     }
     if (liveExpanded) schedulePickerFit();
-    else if (hmbReconcileVideoPickerCompactGeometry(container, visibleState)) {
+    else if (reconcileCompactRows(visibleState)) {
       hmbSyncVideoPickerHostMeasurement(container, visibleState, false);
     }
     container.__hmbPickerRegionalUpdateCount = Number(container.__hmbPickerRegionalUpdateCount || 0) + 1;
@@ -16759,7 +16824,7 @@ function hmbNativeUiImplementation(container, props) {
       const labels = TEXT[liveState.language] || TEXT.ko;
       readButton.textContent = availability.reload ? labels.reload : labels.read;
     }
-    if (stopButton) stopButton.disabled = !availability.stopEnabled;
+    hmbPatchPickerReadStop(container, liveState, readButton, stopButton);
     hmbPatchPickerRunAction(playblastButton, liveState, container, availability);
     syncMaskCopy(liveState);
     return draftPath;
@@ -17087,85 +17152,25 @@ function hmbNativeUiImplementation(container, props) {
     event?.preventDefault?.();
     event?.stopPropagation?.();
     const currentLocal = currentWidgetState();
-    const localReadPending = !!container.__hmbReadCommandPending;
-    const localOriginalPending = !!container.__hmbOriginalCommandPending;
-    const shotRead = currentLocal.read_requests_by_shot?.[clean(currentLocal.active_picker_shot_uuid)];
-    const processPid = clean(shotRead?.status) === "queued" ? 0 : Math.max(0, Number(currentLocal.active_process_pid || 0));
-    const activeNow = pickerButtonAvailability(currentLocal, "", localReadPending, localOriginalPending).stopEnabled;
-    if (!activeNow) {
-      appendImmediateLogLine("INFO", "STOP ignored because no active or pending operation is visible.");
-      return;
-    }
-    const actionId = `stop-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
+    const target = hmbPickerReadStop(currentLocal);
+    if (!target || target.stopping || event.currentTarget?.dataset.readTarget !== target.key
+        || container.__hmbStoppingReadKey === target.key) return;
+    const processPid = target.queued ? 0 : Math.max(0, Number(currentLocal.active_process_pid || 0));
     const action = processPid > 0 ? "stop_read" : "cancel_pending";
-    const activeOperationKind = clean(currentLocal.operation_kind);
-    const targetOriginal = (
-      localOriginalPending
-      || activeOperationKind === "render_original_preview"
-      || clean(currentLocal.status).toUpperCase() === "GENERATING_ORIGINAL"
-      || clean(currentLocal.scene_stage).toUpperCase() === "ORIGINAL_RENDERING"
-    );
-    const readActionId = clean(container.__hmbReadActionId);
-    const originalActionId = clean(container.__hmbOriginalActionId);
-    const targetActionId = clean(
-      (["queued", "running"].includes(clean(shotRead?.status)) ? shotRead.action_id : "")
-      ||
-      (targetOriginal ? originalActionId : readActionId)
-      || (targetOriginal ? readActionId : originalActionId)
-      || currentLocal.backend_ack_action_id,
-    );
+    container.__hmbStoppingReadKey = target.key;
+    hmbPatchPickerReadStop(container, currentLocal, container.querySelector("#read-scene"), event.currentTarget);
     const result = dispatchCommand(action, {
-      target_action_id: targetActionId,
+      picker_shot_uuid: target.shot,
+      target_action_id: target.id,
       active_process_pid: processPid,
-    }, actionId);
-    if (!result.delivered) {
-      appendImmediateLogLine("ERROR", "STOP could not be delivered to HMB_PICKER_COMMAND.");
-      return;
-    }
-    const clearStoppedLocalPending = () => {
-      if (targetActionId && targetActionId === readActionId) {
-        const requests = container.__hmbPickerReadRequests;
-        const ownedRead = requests?.get(hmbPickerReadRequestKey(currentLocal.runtime_instance_id, currentLocal.active_picker_shot_uuid));
-        if (ownedRead?.actionId === targetActionId) hmbReleasePickerReadRequest(container, ownedRead);
-        if (requests instanceof Map) {
-          hmbProjectPickerReadRequest(container, currentWidgetState(false));
-        } else if (clean(container.__hmbReadActionId) === targetActionId) {
-          container.__hmbReadCommandPending = false;
-          container.__hmbReadActionId = "";
-          if (container.__hmbReadAckTimer) {
-            try { clearTimeout(container.__hmbReadAckTimer); } catch (_error) {}
-            delete container.__hmbReadAckTimer;
-          }
-        }
-      }
-      if (targetActionId && targetActionId === originalActionId) {
-        container.__hmbOriginalCommandPending = false;
-        container.__hmbOriginalActionId = "";
-        delete container.__hmbOriginalRequestedEnabled;
-        if (container.__hmbOriginalAckTimer) {
-          try { clearTimeout(container.__hmbOriginalAckTimer); } catch (_error) {}
-          delete container.__hmbOriginalAckTimer;
-        }
-      }
+    });
+    const retryOnFailure = () => {
+      if (container.__hmbStoppingReadKey !== target.key) return;
+      delete container.__hmbStoppingReadKey;
+      applyImmediateCommandUi(currentWidgetState());
     };
-    if (result.deliveryPromise) {
-      result.deliveryPromise.then((outcome) => {
-        if (outcome?.ok) {
-          clearStoppedLocalPending();
-          return;
-        }
-        appendImmediateLogLine("ERROR", "STOP transport was rejected; the pending guard remains active.");
-      });
-    } else {
-      clearStoppedLocalPending();
-    }
-    if (processPid > 0) {
-      appendImmediateLogLine("WARNING", `STOP requested termination of PID ${processPid}.`);
-      applyImmediateCommandUi({ ...currentLocal, message: `Stopping active process PID ${processPid}.` });
-    } else {
-      appendImmediateLogLine("WARNING", "Pending operation cancelled before an external process PID existed.");
-      applyImmediateCommandUi({ ...currentLocal, message: "Pending operation cancelled before Maya or FFmpeg started." });
-    }
+    if (!result.delivered) retryOnFailure();
+    else result.deliveryPromise?.then(outcome => { if (!outcome.ok) retryOnFailure(); });
   });
   on(container.querySelector("#create-snapshot"), "click", (event) => {
     event?.preventDefault?.();
@@ -18065,6 +18070,7 @@ function hmbNativeUiImplementation(container, props) {
     }
     const fittedState = currentWidgetState(false);
     const expanded = container.__hmbVideoPickerExpanded === true;
+    if (!expanded && (!ownsCompactFit() || hmbVideoPickerIsHostMeasurementClone(container))) return false;
     hmbSyncVideoPickerHostMeasurement(container, fittedState, expanded);
     if (!expanded) {
       return hmbReconcileVideoPickerCompactGeometry(container, fittedState);
@@ -18465,16 +18471,32 @@ function hmbNativeUiImplementation(container, props) {
   };
   if (!desiredPickerExpanded) {
     container.__hmbVideoPickerExpandedGeometry = container.__hmbVideoPickerExpandedGeometry
-      || hmbVideoPickerExpandedGeometryForCompactMount(container, state)
+      || hmbVideoPickerExpandedGeometryForCompactMount(container, state, batchFit ? compactShell : null)
       || null;
     if (hmbSetVideoPickerHybridView(container, false, compactPickerMarkup)) {
       hmbRememberVideoPickerViewMode(container, false);
       installCompactModeInteractions();
       delete container.__hmbPickerFitSignature;
       const compactContentHeight = hmbApplyVideoPickerCompactHostSizing(container, state);
-      hmbApplyVideoPickerCompactGeometry(container, compactContentHeight);
+      if (!batchFit) hmbApplyVideoPickerCompactGeometry(container, compactContentHeight);
       hmbSetVideoPickerNativeResizeLocked(container, true);
       hmbSyncVideoPickerHostMeasurement(container, state, false);
+      if (batchFit) {
+        // Read the title inset once, after sibling widget styles are present
+        // and before paint. Publish readiness only after the shell is fitted.
+        const root = container.querySelector(".hmbvp");
+        pendingCompactHeight = compactContentHeight;
+        compactView.queueMicrotask(() => {
+          const height = pendingCompactHeight;
+          pendingCompactHeight = 0;
+          if (!ownsCompactFit() || container.__hmbVideoPickerExpanded
+              || !root?.isConnected || !container.contains(root)
+              || hmbVideoPickerIsHostMeasurementClone(container)) return;
+          hmbApplyVideoPickerCompactGeometry(container, height);
+          hmbInstallVideoPickerNativeHeader(container)?.sync();
+        });
+        return container.__hmbVideoPickerControllerProxy;
+      }
     } else {
       hmbRememberVideoPickerViewMode(container, true);
       fitInitialExpandedView();

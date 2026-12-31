@@ -803,7 +803,8 @@ assert 'pending_action: "run_video"' not in widget_source
 assert 'pending_action: "render_snapshot"' not in widget_source
 assert 'pending_action: "stop_read"' not in widget_source
 assert 'const action = processPid > 0 ? "stop_read" : "cancel_pending";' in widget_source
-assert "Pending operation cancelled before an external process PID existed." in widget_source
+assert "target_action_id: target.id" in widget_source
+assert "event.currentTarget?.dataset.readTarget !== target.key" in widget_source
 assert "READ request submitted through HMB_PICKER_COMMAND. Waiting for Python acknowledgement." in widget_source
 assert "READ transport timed out before Python acknowledgement (20 seconds)." in widget_source
 assert "export function pickerButtonAvailability" in widget_source

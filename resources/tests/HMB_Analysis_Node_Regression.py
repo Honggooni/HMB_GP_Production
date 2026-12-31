@@ -476,6 +476,20 @@ class AnalysisNodeRegression(unittest.TestCase):
             self.assertEqual(self.context("agent"), {})
         self.assertEqual(self.node._slots, saved)
 
+    def test_model_helpers_follow_live_sdk_registration_across_agent_reload(self):
+        name = "test_dynamic_shot_agent"
+        fallback = SimpleNamespace()
+        with mock.patch.dict(sys.modules, {"HMBAgentLibrary": fallback}):
+            self.assertIs(analysis._shot_agent_module(), fallback)
+            for _ in range(2):
+                agent = type("HMBAgentLibrary", (), {"__module__": name})
+                module = SimpleNamespace(HMBAgentLibrary=agent)
+                sys.modules[name] = module
+                with mock.patch.object(analysis, "_registered_node_class", return_value=agent):
+                    self.assertIs(analysis._shot_agent_module(), module)
+                    sys.modules[name] = SimpleNamespace(HMBAgentLibrary=object)
+                    self.assertIs(analysis._shot_agent_module(), fallback)
+
     def test_new_analysis_defaults_to_carbon_and_preserves_selected_model(self):
         self.assertTrue(self.pick())
         key = analysis._scope("channel", "shot-1")

@@ -51,15 +51,22 @@ def sdk_fixture() -> None:
     logging.disable(logging.CRITICAL)
     base = fixture.base
     modules = {kind: importlib.import_module(kind) for kind in base.KINDS}
+    include_bash = os.environ.get("HMB_BENCHMARK_SHOT_COMPLETION") == "1"
+    if include_bash:
+        modules["HMBImageBash"] = importlib.import_module("HMBImageBash")
 
     async def collect(schema):
         nodes = await fixture.common.setup(engine, modules, work, schema)
+        if include_bash:
+            from griptape_nodes.retained_mode.events.node_events import CreateNodeRequest
+            base.send(engine, CreateNodeRequest(node_type="HMBImageBash", specific_library_name=schema.name,
+                                                node_name="Standalone Bash", create_error_proxy_on_failure=False))
         await asyncio.sleep(0.5)
         authoring, edges = fixture.common.authoring(nodes), fixture.common.edges(engine)
         workflow = engine.current_workflow().workflow_id
         flow = base.send(engine, GetTopLevelFlowRequest()).flow_name
         names = base.send(engine, ListNodesInFlowRequest(flow_name=flow)).node_names
-        assert len(names) == 10
+        assert len(names) == 10 + int(include_bash)
         payload = {}
         for cls in (GetNodeMetadataRequest, GetAllNodeInfoRequest):
             samples = []
@@ -124,6 +131,8 @@ def main() -> None:
     modes.add_argument("--compare", action="store_true", help="Check both against the same SDK responses and compare settled UI.")
     parser.add_argument("--candidate-first", action="store_true", help="Reverse --compare order to check timing drift.")
     parser.add_argument("--trace-mounts", action="store_true", help="Time synchronous mount calls separately from the frame.")
+    parser.add_argument("--shot-completion", action="store_true", help="Exercise render lock updates and Agent controls after timing.")
+    parser.add_argument("--motion", action="store_true", help="Measure canvas pan, node drag and zoom after the last settled switch.")
     parser.add_argument("--installed-library", type=Path,
                         default=Path.home() / "Documents/GriptapeNodes/libraries/HMB_GP_Production")
     args = parser.parse_args()
@@ -150,6 +159,7 @@ def main() -> None:
                    HMB_MODE_TEST_LIBRARY_ROOT=str(ROOT), HMB_IMAGE_PROJECTS_ROOT=str(work / "images"),
                    PYTHONNOUSERSITE="1", HOME=env["USERPROFILE"], XDG_STATE_HOME=str(work / "state"),
                    XDG_DATA_HOME=str(work / "data"), PYTHONUTF8="1")
+        env["HMB_BENCHMARK_SHOT_COMPLETION"] = "1" if args.shot_completion else "0"
         launch = "import sys; sys.path.insert(0,sys.argv[1]); from benchmark_hmb_editor_tabs import sdk_fixture; sdk_fixture()"
         run_hidden([sdk / "python.exe", "-B", "-X", "utf8", "-c", launch, Path(__file__).resolve().parent],
                    cwd=work, env=env, timeout=200)
@@ -163,7 +173,8 @@ def main() -> None:
             (work / "overlay.js").write_bytes(bundle)
             print("Desktop", manifest["desktop"], mode, sha256(bundle).hexdigest(), "widgets", source / "widgets", flush=True)
             config = dict(root=str(ROOT), library=str(source), editor=str(editor), active=active,
-                          rounds=args.rounds, trace=args.trace_mounts, candidate=mode == "candidate", sdk=manifest["sdk"])
+                          rounds=args.rounds, trace=args.trace_mounts, motion=args.motion,
+                          candidate=mode == "candidate", sdk=manifest["sdk"], shotCompletion=args.shot_completion)
             node_env = dict(os.environ, TEMP=str(work), TMP=str(work), TMPDIR=str(work), HMB_RUN_TEMP=str(work))
             run_hidden(["node", "--input-type=module", "-"], cwd=work, env=node_env,
                        input="const cfg=" + json.dumps(config) + ";\n" + PROBE, timeout=100 + 20 * args.rounds)
@@ -228,7 +239,7 @@ function parentBridge(sdk, fixture, lib) {
     HMBShotBasketRequest:{data:{status:'empty', flow_name:'main', projects:[], shots:[]}},
     ListFlowsInWorkflowRequest:{flow_names:['main']}, ListFlowsInFlowRequest:{flow_names:[]},
     ListNodesInFlowRequest:{node_names:Object.keys(fixture.GetAllNodeInfoRequest)},
-    ListConnectionsForFlowRequest:{connections:[]},
+    // The SDK sends connections per node in GetAllNodeInfoRequest.
     ListRegisteredLibrariesRequest:{libraries:['HMB_GP_Production']}, GetAllInfoForLibraryRequest:lib,
     GetFlowStateRequest:{control_nodes:[], resolving_nodes:[], involved_nodes:[]}, ListRunsRequest:{runs:[]},
   };
@@ -253,6 +264,11 @@ function parentBridge(sdk, fixture, lib) {
       calls.push({type, t:performance.now(), workflow:req.open_workflow_id, name:args.node_name, parameter:args.parameter_name});
       const graph = byTab.get(req.open_workflow_id) ?? fixture;
       let dataResult = graph[type]?.[args.node_name] ?? results[type] ?? {};
+      // Standalone Bash requests its non-serialized header when mounted.
+      // Only its exact refresh command is a read. Edits must still fail.
+      if (type === 'SetParameterValueRequest' && args.node_name === 'Standalone Bash' &&
+          args.parameter_name === 'HMB_IMAGE_BASH_UI' && args.value?.hmb_image_bash_command?.operation === 'refresh')
+        calls.at(-1).bashRefresh = true;
       if (type === 'SetParameterValueRequest' && args.parameter_name === 'HMB_IMAGE_ASSET_THUMBNAIL_PATCH' &&
           args.value?.operation === 'widget_authority') {
         const sender = workflows.find(tab =>
@@ -271,6 +287,153 @@ function parentBridge(sdk, fixture, lib) {
         openWorkflowId:req.open_workflow_id});
     }
   });
+}
+
+// Deliver option-only events through the native Editor. Calling the widget
+// directly would miss a stale screen if WidgetLoader skips its update effect.
+async function verifyShotCompletion(page) {
+  const picker = Object.entries(fixture.GetAllNodeInfoRequest).find(([,node]) =>
+    Object.values(node.element_id_to_value).some(value => value?.picker_shots?.length === 5));
+  assert.ok(picker, 'Expected the five-shot Picker');
+  const [name, node] = picker;
+  const [id, state] = Object.entries(node.element_id_to_value).find(([,v]) => v?.picker_shots?.length === 5);
+  const find = el => el.element_id === id ? el : (el.children ?? []).map(find).find(Boolean);
+  const element = find(node.root_node_element);
+  assert.equal(element.name, 'HMB_PICKER_STATE');
+  const scopes = state.picker_shots.map(row => ({channel_uuid:state.channel_uuid, shot_uuid:row.bound_shot_uuid}));
+  const rows = state.picker_shots.map(row => row.workspace_uuid);
+  const frame = page.frames().find(f => f.url().includes('index-editor.html'));
+  const agent = frame.locator('[data-hmb-size-floor="HMBAgentLibrary"]');
+  assert.equal(await agent.count(), 1);
+  assert.equal(await agent.locator('.agent-shot-row:visible').count(), 5);
+  assert.equal(await agent.locator('button').filter({hasText:/^Enlarge$/}).count(), 0);
+  const bash=frame.locator('[data-hmb-size-floor="HMBImageBash"]');
+  assert.equal(await bash.count(),1);
+  assert.equal(await bash.locator('button').filter({hasText:/^Enlarge$/}).count(),0);
+  for (const [revision, running, expected] of [[1,[0,1],[0,1]], [2,[1],[1]], [1,[0,1],[1]], [3,[],[]]]) {
+    const packet = {channel_uuid:state.channel_uuid,runtime_instance_id:state.runtime_instance_id,
+      picker_shot_status_revision:revision,shot_edit_locks:running.map(i=>scopes[i]),verified_shots:[scopes[0]]};
+    await page.evaluate(details => {
+      const editor = document.querySelector('iframe').contentWindow;
+      const tab = editor.document.querySelector('[data-workflow-id][aria-selected=true]');
+      editor.postMessage({type:'WS_EVENT',eventType:'ExecutionEvent',openWorkflowId:tab.dataset.workflowId,
+        data:{payload_type:'AlterElementEvent',payload:{element_details:details}}}, location.origin);
+    }, {element_id:id,element_type:element.element_type,node_name:name,name:element.name,
+        ui_options:{...element.ui_options,picker_shot_status:packet}});
+    // A stale packet could appear to pass before the posted message is consumed.
+    if (running.length !== expected.length) await page.waitForTimeout(180);
+    await frame.waitForFunction(({rows,expected}) => rows.every((uuid,i) => {
+      const row = document.querySelector('[data-picker-shot-layout="compact"][data-picker-shot-row="'+uuid+'"]');
+      return row?.dataset.renderLocked === String(expected.includes(i))
+        && Boolean(row.querySelector('.picker-shot-lock')) === expected.includes(i)
+        && row.querySelector('[data-picker-shot-load]')?.disabled === expected.includes(i)
+        && row.querySelector('.picker-shot-number')?.dataset.hmbShotCheck === String(i===0);
+    }), {rows,expected}, {timeout:3500});
+  }
+  console.log('shotCompletion', JSON.stringify({agentRows:5,enlarge:0,verifiedRetained:true,remainingLocks:0}));
+}
+
+// Use trusted pointer input. A CSS class change or recording the click
+// without a corresponding transform must not count as a successful gesture.
+async function measureMotion(page, kind) {
+  const point = await page.evaluate(kind => {
+    const frame = document.querySelector("iframe"), doc = frame.contentDocument;
+    const pane = doc.querySelector(".react-flow__pane"), canvas = doc.querySelector(".react-flow__viewport");
+    const node = doc.querySelector('[data-id="Retained Generator 2"]');
+    const drag = kind === "drag", target = drag ? node : canvas;
+    const bounds = (drag ? node : pane).getBoundingClientRect();
+    const host = frame.getBoundingClientRect();
+    let point;
+    find: for (let y=bounds.top+(drag?5:50);y<bounds.bottom-45;y+=drag?4:32) {
+      for (let x=bounds.left+(drag?25:100);x<bounds.right-10;x+=drag?9:80) {
+        const hit = doc.elementFromPoint(x,y);
+        if (drag ? hit?.closest('.react-flow__node')===node &&
+            !hit.closest('.nodrag,button,a,input,textarea,select,[role=button],.react-flow__resize-control,.react-flow__handle')
+            : hit===pane) {
+          point = {x:Math.round(x+host.left+frame.clientLeft),y:Math.round(y+host.top+frame.clientTop)};
+          break find;
+        }
+      }
+    }
+    if (!point) throw Error("No usable interaction surface for "+kind);
+    const frames=[], changes=[], inputs=[], stamps=[];
+    const timeOffset = frame.contentWindow.performance.timeOrigin - performance.timeOrigin;
+    let initial, last, start=0, raf;
+    const event = kind==='zoom'?'wheel':'pointerdown';
+    const begin = () => {
+      initial=last=target.style.transform;
+      start=performance.now();
+      frames.push(start);
+      const tick=()=>{frames.push(performance.now());raf=requestAnimationFrame(tick)};
+      raf=requestAnimationFrame(tick);
+    };
+    const input = ev => {
+      if (!start) return;
+      inputs.push(performance.now());
+      stamps.push(ev.timeStamp + timeOffset);
+    };
+    doc.addEventListener(event,begin,{once:true,capture:true,passive:true});
+    doc.addEventListener(kind==='zoom'?'wheel':'pointermove',input,{capture:true,passive:true});
+    const observer = new MutationObserver(()=>{
+      const current=target.style.transform;
+      if(start && current!==last){last=current;changes.push(performance.now());}
+    });
+    observer.observe(target,{attributes:true,attributeFilter:['style']});
+    window.finishMotion=()=>{
+      cancelAnimationFrame(raf);
+      observer.disconnect();
+      doc.removeEventListener(kind==='zoom'?'wheel':'pointermove',input,true);
+      const stats=values=>{
+        values.sort((a,b)=>a-b);
+        return {count:values.length,p95Ms:values[Math.floor(values.length*.95)],maxMs:values.at(-1),
+          over25:values.filter(v=>v>25).length,over100:values.filter(v=>v>100).length};
+      };
+      if(!start||!target.isConnected||changes.length<3||!inputs.length||initial===last) throw Error("No verified "+kind);
+      const gaps=list=>stats(list.slice(1).map((t,i)=>t-list[i]));
+      // Wheel delivery can itself be more than 100ms apart. Measure latency
+      // to the next real transform independently, including coalesced inputs.
+      // rAF bounds main-thread scheduling; it is not a display timestamp.
+      const transform=[], nextFrame=[], queued=[], dispatch=[], frameFromInput=[];
+      inputs.forEach((t,i)=>{
+        const change=changes.find(v=>v>=t);
+        if (change===undefined) return;
+        transform.push(change-t);
+        const tick=frames.slice(1).find(v=>v>=change);
+        if (tick!==undefined) {
+          nextFrame.push(tick-t);
+          frameFromInput.push(tick-stamps[i]);
+        }
+        dispatch.push(t-stamps[i]);
+        queued.push(change-stamps[i]);
+      });
+      if (!transform.length || !nextFrame.length) throw Error("No matching transform or frame for "+kind);
+      return {kind,initial,last,firstChangeMs:changes[0]-start,
+              // A fast DOM mutation can still follow a long input queue.
+              eventToDispatch:stats(dispatch),eventToRaf:stats(frameFromInput),
+              firstInputToLastChangeMs:changes.at(-1)-stamps[0],
+              dispatchedToChange:stats(transform),eventToChange:stats(queued),dispatchedToRaf:stats(nextFrame),
+              unmatchedInputs:inputs.length-transform.length,frames:gaps(frames),
+              transforms:gaps(changes),inputs:gaps(inputs),marker:pane.closest('.react-flow').hasAttribute('data-viewport-moving')};
+    };
+    return point;
+  },kind);
+  const {x,y}=point;
+  await page.mouse.move(x,y);
+  await page.waitForTimeout(200);
+  if(kind==='zoom'){
+    for(let i=0;i<9;i++)await page.mouse.wheel(0,-30);
+  }else{
+    const button = kind==='drag'?'left':'middle';
+    await page.mouse.down({button});
+    // Clear the native drag threshold before sampling the continuous motion.
+    await page.mouse.move(x+12,y+5);
+    await page.mouse.move(x+112,y+52,{steps:48});
+    await page.mouse.up({button});
+  }
+  await page.waitForTimeout(kind==='zoom'?500:200);
+  const result=await page.evaluate(()=>{const result=finishMotion();delete window.finishMotion;return result;});
+  assert.equal(result.marker,false,'Motion marker survived release');
+  console.log('motion', JSON.stringify(result,(key,v)=>typeof v==='number'?Math.round(v*10)/10:v));
 }
 
 const browser = await nativeTestPlaywright().chromium.launch({headless:true, executablePath:nativeTestBrowserPath(),
@@ -305,16 +468,17 @@ try {
   // Editor 0.135 has no agent-tour attribute. Both reviewed editors expose
   // the same Open workflows tablist and the actual workflow ID on its tabs.
   const workflowTab = '[role="tablist"][aria-label="Open workflows"] [role="tab"][data-workflow-id]';
-  await page.waitForFunction(selector => {
+  const nodeCount = Object.keys(fixture.GetAllNodeInfoRequest).length;
+  await page.waitForFunction(({selector, nodeCount}) => {
     const doc = document.querySelector('iframe')?.contentDocument;
     return doc?.querySelectorAll(selector).length === 2 &&
-      doc.querySelectorAll('.react-flow__node').length === 10 && doc.querySelector('[data-gallery-retrieve]') !== null;
-  }, workflowTab, {timeout:20000});
+      doc.querySelectorAll('.react-flow__node').length === nodeCount && doc.querySelector('[data-gallery-retrieve]') !== null;
+  }, {selector:workflowTab, nodeCount}, {timeout:20000});
   await page.waitForTimeout(800);
   const warm = [], snapshots = [];
   for(let round=0; round<=cfg.rounds; round++) {
     const expected = '00000000-0000-4000-8000-00000000013' + (3 - round%2);
-    const outcome = await page.evaluate(async ({selector, expected}) => {
+    const outcome = await page.evaluate(async ({selector, expected, nodeCount}) => {
       const frame = document.querySelector('iframe').contentWindow, doc = frame.document;
       const target = doc.querySelector(selector + '[data-workflow-id="' + expected + '"]');
       const old = doc.querySelector('.react-flow__node');
@@ -324,7 +488,7 @@ try {
       const start = performance.now(), times = {};
       const observer = new MutationObserver(() => {
         if (!times.dom && !old.isConnected && target.getAttribute('aria-selected')==='true' &&
-            doc.querySelectorAll('.react-flow__node').length === 10) times.dom = performance.now() - start;
+            doc.querySelectorAll('.react-flow__node').length === nodeCount) times.dom = performance.now() - start;
       });
       observer.observe(doc.body,{childList:true,subtree:true,attributes:true,attributeFilter:['aria-selected']});
       target.click();
@@ -336,7 +500,7 @@ try {
         const info = calls.filter(c => c.type==='GetAllNodeInfoRequest');
         // Empty React Flow wrappers alone do not mean the new tab is ready.
         // Wait for its own bridge and the visible saved recovery controls.
-        if (!times.ready && times.secondRaf && info.length>=10 &&
+        if (!times.ready && times.secondRaf && info.length>=nodeCount &&
             calls.some(c => c.authorityRead && c.sender === expected)) {
           const loaded = [...doc.querySelectorAll('.react-flow__node')].filter(node =>
             [...node.querySelectorAll('[data-gallery-retrieve]')].some(el =>
@@ -352,12 +516,12 @@ try {
       for(const [name,ms] of frame.mounts) mounts[name] = (mounts[name] || 0) + ms;
       const events = {};
       for(const {type} of calls) events[type] = (events[type] || 0) + 1;
-      if(!times.ready || new Set(info.map(c => c.name)).size!==10 || events.OpenWorkflowRequest ||
-          doc.querySelectorAll('.react-flow__node').length!==10 || !doc.querySelector('[data-gallery-retrieve]'))
+      if(!times.ready || new Set(info.map(c => c.name)).size!==nodeCount || events.OpenWorkflowRequest ||
+          doc.querySelectorAll('.react-flow__node').length!==nodeCount || !doc.querySelector('[data-gallery-retrieve]'))
         throw Error('Incomplete warm tab or missing saved recovery action: '+JSON.stringify(events));
       return {dom:times.dom, ready:times.ready, firstRaf:times.firstRaf, secondRaf:times.secondRaf, lastInfo:info.at(-1).t-start,
         events, mounts:Object.entries(mounts).sort((a,b)=>b[1]-a[1]).slice(0,8)};
-    }, {selector:workflowTab, expected});
+    }, {selector:workflowTab, expected, nodeCount});
     console.log(round ? 'warm' : 'coldTarget', round, JSON.stringify(outcome, (key,v) =>
       typeof v === 'number' ? Math.round(v*10)/10 : v));
     if(round) warm.push(outcome);
@@ -374,11 +538,13 @@ try {
         el.getClientRects().length && frame.getComputedStyle(el).visibility === 'visible';
       const result = {
         selected:doc.querySelector(selector + '[aria-selected="true"][data-workflow-id="' + expected + '"]')?.textContent,
-        edges:doc.querySelectorAll('.react-flow__edge').length,
+        edges:[...doc.querySelectorAll('.react-flow__edge')].map(edge =>
+          edge.dataset.id.replace(/-\d{13}-[a-z0-9]*$/, '')).sort(),
         requests:calls.filter(({type}) => ['GetNodeMetadataRequest','GetAllNodeInfoRequest'].includes(type))
           .map(({type,workflow,name}) => [type,workflow,name]).sort(),
         authorityReads:calls.filter(c => c.authorityRead).map(c => [c.workflow,c.sender]),
-        writes:calls.filter(c => !c.authorityRead && !/^(Get|List)/.test(c.type))
+        bashRefreshes:calls.filter(c => c.bashRefresh).map(c => c.workflow),
+        writes:calls.filter(c => !c.authorityRead && !c.bashRefresh && !/^(Get|List)/.test(c.type))
           .map(({type,workflow,name,parameter}) => [type,workflow,name,parameter]).sort(),
       };
       for(const node of doc.querySelectorAll('.react-flow__node')) {
@@ -402,12 +568,33 @@ try {
               'alignItems','justifyContent','opacity','width','height','minWidth','maxWidth','maxHeight','visibility'];
             return [el.tagName, bounds(el), ...fields.map(key => style[key])];
           });
-        result['node:' + name] = {bounds:bounds(node), headers, geometry, recovery, appearance};
+        const palette = parts('.hmb-seedance-shot').map(el => {
+          const style = frame.getComputedStyle(el);
+          return [el.dataset.shotNumber, ...['--shot-accent','--shot-rgb','--shot-soft'].map(k =>
+            style.getPropertyValue(k).trim()), el.offsetHeight, style.backgroundImage, style.border];
+        });
+        // Port locations, widget owners and editable controls must survive the
+        // footer optimization. The transparent duplicate is not a user control.
+        const controls = parts('[data-parameter-name] :is(input,textarea,select,button)')
+          .filter(el => !el.closest('[data-handle-param]')).map(el => [
+            el.closest('[data-parameter-name]').dataset.parameterName, el.tagName, el.type, el.disabled, bounds(el)]);
+        const footer = [...node.querySelectorAll('[data-handle-param]')].map(row => [
+          row.dataset.handleParam, row.querySelector('[data-parameter-name]')?.dataset.parameterName,
+          row.querySelectorAll('.widget-container').length, bounds(row),
+          [...row.querySelectorAll('[data-param-node][data-parameter-name]')].map(el => {
+            const style = frame.getComputedStyle(el);
+            return [el.dataset.paramNode, el.dataset.parameterName, style.visibility !== 'hidden'
+              && style.opacity !== '0' && [...el.getClientRects()].some(r => r.width > 0 && r.height > 0)];
+          }),
+          [...row.querySelectorAll('.react-flow__handle')].map(h => [h.dataset.handleid, h.dataset.nodeid,
+            h.dataset.handlepos, h.classList.contains('connectable'), h.getAttribute('aria-label'), bounds(h)]),
+        ]);
+        result['node:' + name] = {bounds:bounds(node), headers, geometry, recovery, appearance, palette, controls, footer};
       }
       return result;
     }, {selector:workflowTab, expected});
     assert.ok(settled.selected, 'Expected a selected workflow tab');
-    assert.equal(settled.requests.length, 20);
+    assert.equal(settled.requests.length, 2 * nodeCount);
     const {authorityReads} = settled;
     // The new tab owns one measuring and one visible bridge. Older installed
     // editors also mount the previous tab's pair with the same node name.
@@ -418,10 +605,35 @@ try {
       'Retired workflow issued a thumbnail authority query');
     console.log('authorityReads', round, authorityReads.length);
     delete settled.authorityReads;
+    if (cfg.candidate) assert.deepEqual(settled.bashRefreshes, cfg.shotCompletion ? [expected] : []);
+    delete settled.bashRefreshes;
     assert.ok(settled.requests.every(([,workflow]) => workflow === expected), 'Request belongs to another tab');
-    assert.equal(Object.keys(settled).filter(key => key.startsWith('node:')).length, 10);
+    assert.equal(Object.keys(settled).filter(key => key.startsWith('node:')).length, nodeCount);
     const recoveryNodes = Object.values(settled).filter(entry => entry?.recovery?.some(([button]) => button)).length;
     assert.equal(recoveryNodes, 5, 'Every retained generator must show its recovery action');
+    const palettes = Object.values(settled).flatMap(entry => entry?.palette || []);
+    assert.equal(palettes.length, 5, 'Every retained generator needs a visible shot header');
+    assert.equal(new Set(palettes.map(row => row[0])).size, 5, 'Shot identity lost');
+    assert.equal(new Set(palettes.map(row => row[1])).size, 5, 'A shot inherited a sibling colour');
+    assert.deepEqual(palettes.map(row => row.slice(0,5)).sort(), [
+      ['1','#F472B6','244,114,182','#FBCFE8',64],['2','#3B82F6','59,130,246','#DBEAFE',64],
+      ['3','#10B981','16,185,129','#D1FAE5',64],['4','#8B5CF6','139,92,246','#EDE9FE',64],
+      ['5','#EAB308','234,179,8','#FEF3C7',64]
+    ], 'Shot palette or header height changed');
+    // SDK sends 18 hidden shot bindings plus 5 visible Agent-to-generator wires.
+    const nodes = Object.entries(fixture.GetAllNodeInfoRequest);
+    const incoming = nodes.flatMap(([target, node]) => node.connections.incoming_connections.map(wire =>
+      [wire.source_node_name, wire.source_parameter_name, target, wire.target_parameter_name].join('-')));
+    const outgoing = nodes.flatMap(([source, node]) => node.connections.outgoing_connections.map(wire =>
+      [source, wire.source_parameter_name, wire.target_node_name, wire.target_parameter_name].join('-')));
+    // Adding Bash registers two more hidden bindings with the shared source.
+    const bashWires = outgoing.filter(key => key.includes('Standalone Bash'));
+    assert.equal(bashWires.length, cfg.shotCompletion ? 2 : 0);
+    assert.equal(outgoing.length - bashWires.length, 23);
+    assert.deepEqual(incoming.sort(), outgoing.sort(), 'Mismatched SDK connections');
+    const visible = outgoing.filter(key => key.endsWith('-prompt'));
+    assert.equal(visible.length, 5);
+    assert.deepEqual(settled.edges, visible, 'Missing or misrouted editor edge');
     console.log('settled', round, 'recoveryNodes', recoveryNodes, 'sha256',
       createHash('sha256').update(JSON.stringify(settled)).digest('hex'));
     snapshots.push(settled);
@@ -434,6 +646,11 @@ try {
     summary[key] = Math.round((v[(v.length-1)>>1] + v[v.length>>1])*5)/10;
   }
   console.log('warmMedianMs', JSON.stringify(summary));
+  if (cfg.shotCompletion) {
+    await verifyShotCompletion(page);
+    assert.deepEqual(errors, []);
+  }
+  if (cfg.motion) for(const kind of ['pan','drag','zoom']) await measureMotion(page,kind);
 } finally {
   await browser.close();
 }

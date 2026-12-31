@@ -259,6 +259,36 @@ try {
   assert.equal(geometry.restored, 40);
   for (const field of ["mounted", "reapplied", "row", "content"]) assert.equal(geometry[field], geometry.measured, field);
   console.log("PASS hidden and visible gallery row allocation, same-value update and measurement cleanup", geometry);
+  // XYFlow can hide the painted row on a short restored node. A sizing
+  // shell then becomes the only source for the header's gallery shortcut.
+  assert.deepEqual(await page.evaluate(async fixture => {
+    const {default:mount} = await import("/widget.js");
+    const node = document.createElement("div");
+    node.className = "react-flow__node";
+    node.dataset.id = "short-restore";
+    node.innerHTML = `<div data-parameter-name="HMB_SEEDANCE_SHOT_UI"><div class="widget-container"></div></div>
+      <div class="absolute left-0 right-0 pointer-events-none" style="visibility:hidden;position:absolute">
+      <div data-parameter-name="HMB_SEEDANCE_GALLERY"><div class="widget-container"></div></div></div>`;
+    document.body.append(node);
+    const [head, size] = node.querySelectorAll(".widget-container");
+    const header = mount(head,{...headerProps,nodeName:node.dataset.id});
+    const gallery = mount(size, {parameterName:"HMB_SEEDANCE_GALLERY",...props({...fixture, items:[]})});
+    const idle = !size.querySelector("video,dialog,[data-gallery-expand]");
+    gallery.update(props(fixture));
+    await Promise.resolve();
+    const jump = node.querySelector("[data-gallery-jump]");
+    jump.click();
+    const board = size.querySelector("dialog[data-gallery-board]");
+    const opened = !!board?.open;
+    const count = board?.querySelectorAll("[data-gallery-id]").length;
+    board?.close();
+    gallery.cleanup();
+    header.cleanup();
+    const released = !size.firstElementChild;
+    node.remove();
+    return {idle, opened, count, released};
+  }, fixture), {idle:true,opened:true,count:fixture.items.length,released:true});
+
   const card = i => page.locator("[data-gallery-id]").nth(i);
   const expand = async () => {
     if (!await board.isVisible()) await page.locator("main [data-gallery-expand]").click();
@@ -527,6 +557,40 @@ try {
       immediate:"생성 중", first:[2,1,"생성 중",false,2,"81px","00:12"], revealed:"생성 중", restored:"5px"});
   }
   console.log("PASS native cold recovery, superseding live state, rapid remount, broker padding and standalone headers");
+  // Three sibling generators must measure their own headers before the
+  // first recovery action is painted. A fourth is removed before the flush.
+  assert.deepEqual(await page.evaluate(async () => {
+    const {default: mountGallery} = await import("/widget.js");
+    const nativeStyle = window.getComputedStyle, nodes = [], reads = [];
+    try {
+      window.getComputedStyle = function(el, ...args) {
+        if (el.matches(".hmb-seedance-shot")) {
+          const index = nodes.findIndex(item => item.node.contains(el));
+          if (index >= 0) reads.push([index, nodes.some(item => item.target.querySelector("[data-gallery-retrieve]"))]);
+        }
+        return nativeStyle.call(this, el, ...args);
+      };
+      for (let i = 0; i < 4; i++) {
+        const node = document.createElement("section");
+        node.className = "react-flow__node";
+        node.innerHTML = '<div data-parameter-name="HMB_SEEDANCE_GALLERY" data-stack-row><div></div></div>';
+        document.body.append(node);
+        const target = node.firstElementChild.firstElementChild;
+        const header = makeHeader(node);
+        header.set(i === 1 ? "timed_out" : "queued", {action:"refresh_existing"});
+        const gallery = mountGallery(target, props(value));
+        nodes.push({node, header, target, gallery});
+      }
+      const close = ({node, header, gallery}) => { gallery.cleanup(); header.close(); node.remove(); };
+      close(nodes.pop());
+      await Promise.resolve();
+      return [reads, nodes.map(({target}) => target.querySelector("[data-activity-phase]").textContent),
+        nodes.every(({target}) => !!target.querySelector("[data-gallery-retrieve]"))];
+    } finally {
+      window.getComputedStyle = nativeStyle;
+      for (const {node, header, gallery} of nodes) { gallery.cleanup(); header.close(); node.remove(); }
+    }
+  }), [[[0,false],[1,false],[2,false]], ["대기 중","응답 시간 초과","대기 중"], true]);
   const mainActivity = activity;
   const peerActivity = page.locator("#other [data-gallery-activity]");
   const retrieve = page.locator("main [data-gallery-retrieve]");

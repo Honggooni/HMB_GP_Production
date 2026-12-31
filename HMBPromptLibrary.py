@@ -2212,7 +2212,11 @@ def _current_frame_range_binding(item: Dict[str, Any]) -> Dict[str, Any] | None:
         len(picks),
         MAX_VIDEOS,
     )
-    slot = video_slots[selected_index]
+    return _project_frame_range_binding(intent, video_slots[selected_index], color)
+
+
+def _project_frame_range_binding(intent: Dict[str, Any], slot: int, color: str) -> Dict[str, Any] | None:
+    """Project one canonical draft without sharing its editable ranges."""
     if not _has_range_draft(intent):
         return None
     return {
@@ -2361,6 +2365,16 @@ def _normalize_image_binding_fields(item: Dict[str, Any], video_count: int = MAX
     item["binding_custom_scopes"] = custom_scopes[:count]
     item["binding_video_slots"] = legacy_video_slots[:count]
     item["marker_video"] = item["binding_video_slots"][0]
+    # Normalize every authored address once before updating the visible draft.
+    item["frame_range_bindings"] = _normalize_frame_range_bindings(
+        item.get("frame_range_bindings"), item.get("frame_range_binding"),
+    )
+    return _refresh_image_frame_bindings(item, count, frame_range_intent)
+
+
+def _refresh_image_frame_bindings(
+    item: Dict[str, Any], count: int, frame_range_intent: Dict[str, Any],
+) -> Dict[str, Any]:
     item["frame_range_intent"] = frame_range_intent
     item["frame_range_enabled"] = frame_range_intent["enabled"]
     try:
@@ -2378,13 +2392,6 @@ def _normalize_image_binding_fields(item: Dict[str, Any], video_count: int = MAX
             ),
             item["frame_range_color_index"],
         )
-    # Preserve every accepted authored address, then refresh only the current
-    # UI projection. Earlier code rebuilt this dictionary from scratch and
-    # silently discarded other authored video/color range entries.
-    item["frame_range_bindings"] = _normalize_frame_range_bindings(
-        item.get("frame_range_bindings"),
-        item.get("frame_range_binding"),
-    )
     # Carry the original control index through repeated edits and save/reload.
     # This is private widget state. It never becomes an Agent range field.
     tracked = set()
@@ -2398,15 +2405,15 @@ def _normalize_image_binding_fields(item: Dict[str, Any], video_count: int = MAX
             _move_picker_range(item, slot, binding["color_pick"], index)
     _move_picker_range(item, item.get("picker_auto_video"), item.get("picker_auto_color"))
     item["frame_range_selected_index"] = frame_range_intent["selected_index"]
-    projected_binding = _current_frame_range_binding(item)
+    selected = item["frame_range_color_index"]
+    slot = item["binding_video_slots"][selected]
+    projected_binding = _project_frame_range_binding(frame_range_intent, slot, item["color_picks"][selected])
     item["frame_range_binding"] = projected_binding
     if isinstance(projected_binding, dict):
         key = _frame_binding_key(
             projected_binding.get("video_slot"),
             projected_binding.get("color_pick"),
         )
-        selected = item["frame_range_color_index"]
-        slot = item["binding_video_slots"][selected]
         if selected in tracked or (
             slot == item.get("picker_auto_video")
             and item.get("picker_auto_color")
@@ -2664,6 +2671,35 @@ def _normalize_asset_registration(value: Any) -> Dict[str, Any]:
     return registration if not _metadata_contains_private_media(registration) else {}
 
 
+def _normalize_image_controls(item: Dict[str, Any], out: Dict[str, Any]) -> None:
+    """Populate a fresh row with authored controls shared by images and manual undo."""
+    out["image_main_type"] = _clean_string(item.get("image_main_type"))
+    out["image_sub_type"] = _clean_string(item.get("image_sub_type"))
+    out["source_type"] = _clean_string(item.get("source_type")) or out["source_type"]
+    out["custom_source_type"] = _clean_string(item.get("custom_source_type"))
+    out["look_custom_instruction"] = _clean_string(
+        item.get("look_custom_instruction")
+    )[:MAX_DESCRIPTION_CHARS]
+    out["surface_2d"] = item.get("surface_2d") is True
+    out["scope"] = _clean_string(item.get("scope"))
+    out["color_picks"] = _normalize_color_picks(item.get("color_picks") or item.get("colorPick") or item.get("color_pick") or item.get("color") or item.get("preview_color"))
+    out["binding_custom_scopes"] = _normalize_parallel_text_list(item.get("binding_custom_scopes") or item.get("custom_scopes"), len(out["color_picks"]), MAX_COLOR_PICKS)
+    legacy_video_slots = _normalize_binding_video_slots(item.get("binding_video_slots"), item.get("marker_video") or item.get("color_video") or item.get("video_slot") or item.get("video_number") or item.get("video_pick"), len(out["color_picks"]), MAX_VIDEOS)
+    out["binding_video_slots"] = legacy_video_slots
+    out["marker_video"] = legacy_video_slots[0]
+    raw_binding_scopes = item.get("binding_scopes")
+    out["owner"] = _clean_string(item.get("owner"))
+    out["preview_marker"] = _clean_string(item.get("preview_marker") or item.get("target_marker") or item.get("replacement_target"))
+    out["picker_auto_color"] = _clean_string(item.get("picker_auto_color"))
+    try:
+        out["picker_auto_video"] = int(item.get("picker_auto_video") or 0)
+    except Exception:
+        out["picker_auto_video"] = 0
+    out["picker_auto_source"] = _clean_string(item.get("picker_auto_source"))
+    out["binding_scopes"] = _normalize_binding_scopes(raw_binding_scopes, out["scope"], len(out["color_picks"]))
+    _normalize_image_taxonomy(out)
+
+
 def _normalize_image_item(item: Dict[str, Any], slot: int) -> Dict[str, Any]:
     out = _default_image_item(slot)
     out["label"] = _clean_string(item.get("label") or item.get("name_override") or item.get("description"))
@@ -2719,29 +2755,7 @@ def _normalize_image_item(item: Dict[str, Any], slot: int) -> Dict[str, Any]:
     registration = _normalize_asset_registration(item.get("asset_registration"))
     if registration and out["asset_verified"] and out["asset_managed"]:
         out["asset_registration"] = registration
-    out["image_main_type"] = _clean_string(item.get("image_main_type"))
-    out["image_sub_type"] = _clean_string(item.get("image_sub_type"))
-    out["source_type"] = _clean_string(item.get("source_type")) or out["source_type"]
-    out["custom_source_type"] = _clean_string(item.get("custom_source_type"))
-    out["look_custom_instruction"] = _clean_string(
-        item.get("look_custom_instruction")
-    )[:MAX_DESCRIPTION_CHARS]
-    out["surface_2d"] = item.get("surface_2d") is True
-    out["scope"] = _clean_string(item.get("scope"))
-    out["color_picks"] = _normalize_color_picks(item.get("color_picks") or item.get("colorPick") or item.get("color_pick") or item.get("color") or item.get("preview_color"))
-    out["binding_custom_scopes"] = _normalize_parallel_text_list(item.get("binding_custom_scopes") or item.get("custom_scopes"), len(out["color_picks"]), MAX_COLOR_PICKS)
-    legacy_video_slots = _normalize_binding_video_slots(item.get("binding_video_slots"), item.get("marker_video") or item.get("color_video") or item.get("video_slot") or item.get("video_number") or item.get("video_pick"), len(out["color_picks"]), MAX_VIDEOS)
-    out["binding_video_slots"] = legacy_video_slots
-    out["marker_video"] = legacy_video_slots[0]
-    raw_binding_scopes = item.get("binding_scopes")
-    out["owner"] = _clean_string(item.get("owner"))
-    out["preview_marker"] = _clean_string(item.get("preview_marker") or item.get("target_marker") or item.get("replacement_target"))
-    out["picker_auto_color"] = _clean_string(item.get("picker_auto_color"))
-    try:
-        out["picker_auto_video"] = int(item.get("picker_auto_video") or 0)
-    except Exception:
-        out["picker_auto_video"] = 0
-    out["picker_auto_source"] = _clean_string(item.get("picker_auto_source"))
+    _normalize_image_controls(item, out)
     out["frame_range_intent"] = (
         _normalize_frame_range_intent(item.get("frame_range_intent"))
         if "frame_range_intent" in item
@@ -2762,8 +2776,8 @@ def _normalize_image_item(item: Dict[str, Any], slot: int) -> Dict[str, Any]:
         out["frame_range_selected_index"] = -1
     out["manual"] = bool(item.get("manual", True))
 
-    out["binding_scopes"] = _normalize_binding_scopes(raw_binding_scopes, out["scope"], len(out["color_picks"]))
-    _normalize_image_binding_fields(out, MAX_VIDEOS)
+    # The controls above already own normalized, equally sized binding lists.
+    _refresh_image_frame_bindings(out, len(out["color_picks"]), out["frame_range_intent"])
     return out
 
 def _migrate_old_video_item(item: Dict[str, Any], slot: int) -> Dict[str, Any]:
@@ -2956,7 +2970,11 @@ def _normalize_items(state: Dict[str, Any], key: str, max_count: int) -> List[Di
     result: List[Dict[str, Any]] = []
     for idx in range(1, visible_count + 1):
         prev = migrated[idx - 1] if idx <= len(migrated) else {}
-        row = _normalize_image_item(prev, idx)
+        # The first pass already owns independent nested data. Reuse that
+        # fresh result for a canonical row, never the caller's object. Retain
+        # the second migration pass for legacy, partial and malformed rows.
+        original = source[idx - 1] if idx <= len(source) else None
+        row = prev if type(original) is dict and prev == original else _normalize_image_item(prev, idx)
         row["slot"] = idx
         row["token"] = f"@image{idx}"
         row["name"] = _slot_name("IMAGE", idx)
@@ -3288,12 +3306,15 @@ def _normalize_manual_video_context_snapshot(value: Any) -> Dict[str, Any]:
         except Exception:
             index = fallback_index
         fields_source = raw.get("fields") if isinstance(raw.get("fields"), dict) else {}
-        normalized_item = _normalize_image_item(fields_source, index + 1)
+        # Undo snapshots only store controls. Build their own lists directly,
+        # without constructing discarded registration or frame-range data.
+        normalized_item = _default_image_item(index + 1)
+        _normalize_image_controls(fields_source, normalized_item)
         images.append({
             "identity": _clean_string(raw.get("identity")) or f"slot:{index + 1}",
             "index": index,
             "fields": {
-                field: copy.deepcopy(normalized_item.get(field))
+                field: normalized_item[field]
                 for field in _MANUAL_VIDEO_CONTEXT_IMAGE_FIELDS
             },
         })
@@ -11606,8 +11627,8 @@ class HMBPromptLibrary(DataNode):
     def _arm_routing_hydration_rebase(self, value: Any) -> None:
         if bool(getattr(self, "_hmb_routing_hydration_epoch_started", False)):
             return
-        if not self._state_has_persisted_shot_routing(value):
-            state = value if isinstance(value, dict) else _parse_state(value)
+        state = value if isinstance(value, dict) else _parse_state(value)
+        if not self._state_has_persisted_shot_routing(state):
             saved = state.get("shot_documents") if isinstance(state, dict) else None
             if not isinstance(saved, dict) or not any(self._state_has_persisted_shot_routing(document)
                     for document in saved.values()):
@@ -12952,8 +12973,9 @@ class HMBPromptLibrary(DataNode):
         with self._hmb_sync_lock:
             raw = _get_parameter_raw(self, WIDGET_PARAMETER_NAME)
             state = _normalize_state(_parse_state(raw) or _default_widget_state())
-            materialized = copy.deepcopy(state)
-            materialized["multi_shot_enabled"] = True
+            # The document writer replaces only the top-level shot_documents
+            # map. Detach nested authoring once, with the returned snapshot.
+            materialized = {**state, "multi_shot_enabled": True}
             _store_prompt_shot_document(materialized)
             return copy.deepcopy({"schema": "hmb-prompt-merge-snapshot", "version": 1,
                 "node_name": self.name, "raw_widget": raw, "state": state,
@@ -13246,7 +13268,6 @@ class HMBPromptLibrary(DataNode):
                     reader = getattr(node, "_hmb_prompt_view_epoch", None)
                     result.append(reader(channel, shot) if callable(reader) else None)
                 return tuple(result)
-            projection_base = None
             for selected in catalog:
                 key = _prompt_document_key(selected)
                 try:
@@ -13261,14 +13282,14 @@ class HMBPromptLibrary(DataNode):
                             and cached.get("_view_source_epochs") == display_epochs(reads, channel, shot)
                             and current_prompt_sources(reads, channel, shot)):
                         continue
-                    # All pages in this pass start from the same editor. Normalize
-                    # its projection once, then isolate every mutable page and
-                    # validate its own source bindings as before.
+                    # current is already normalized under the sync lock. A
+                    # different bound shot reads a private JSON document and
+                    # replaces only the top-level archive on its input. Active
+                    # and unbound pages can inherit the body and need a deep copy.
                     if current.get("multi_shot_enabled") is True:
-                        if projection_base is None:
-                            projection_base = _normalize_state(copy.deepcopy(current))
-                        state = _project_normalized_prompt_shot(
-                            copy.deepcopy(projection_base), _normalize_shot_selection(selected))
+                        isolated = (dict(current) if key != active_key and active_key != "__unbound__"
+                                    else copy.deepcopy(current))
+                        state = _project_normalized_prompt_shot(isolated, _normalize_shot_selection(selected))
                     else:
                         state = _select_prompt_shot_document(copy.deepcopy(current), selected)
                     view = self._new_shot_view()
@@ -13277,7 +13298,8 @@ class HMBPromptLibrary(DataNode):
                     # editor's deleted-source authoring recovery archive.
                     view._hmb_execution_registered_owner = self
                     with collect_prompt_source_reads(self) as observations:
-                        state, _images, _videos, exact, _picker = view._apply_exact_shot_routes(state)
+                        state, _images, _videos, exact, _picker = view._apply_exact_shot_routes(
+                            state, already_normalized=True)
                     if not exact or _prompt_document_key(state.get("shot")) != key:
                         self._hmb_prompt_shot_views.pop(key, None)
                         continue
@@ -14611,6 +14633,31 @@ class HMBPromptLibrary(DataNode):
     def _hmb_shot_routing_status(self, value: Any) -> None:
         if isinstance(value, dict):
             self._hmb_shot_route_status = copy.deepcopy(value)
+            if not value.get("ok") or value.get("code") != "ready":
+                self._hmb_verified_prompt_inputs = None
+
+    def _hmb_prompt_inputs_match(self, verified: tuple | None) -> bool:
+        if verified is None:
+            return False
+        channel, shot, asset, video = verified
+        sources = self._hmb_connected_source_nodes
+        status = getattr(self, "_hmb_shot_route_status", {})
+        if (not status.get("ok") or status.get("code") != "ready"
+                or asset is None or getattr(asset, "_hmb_node_deleted", False)
+                or getattr(video, "_hmb_node_deleted", False)
+                or getattr(self, "_hmb_node_deleted", False)
+                or sources.get(SHOT_ASSET_INPUT_PARAMETER_NAME) is not asset
+                or sources.get(SHOT_PICKER_INPUT_PARAMETER_NAME) is not video):
+            return False
+        owner = self._hmb_shot_channel_subscription()
+        return owner["enabled"] and owner["channel_uuid"] == channel and owner["shot_uuid"] == shot
+
+    def _hmb_confirm_prompt_input_topology(self, channel: str, shot: str, asset: Any, video: Any) -> None:
+        """Reuse a completed pass only while its incoming wires and Shot still match."""
+        self._hmb_verified_prompt_inputs = None
+        verified = (channel, shot, asset, video)
+        if self._hmb_prompt_inputs_match(verified):
+            self._hmb_verified_prompt_inputs = verified
 
     def _reconcile_shared_shot_edges(self):
         if bool(getattr(self, "_hmb_node_deleted", False)) or self._hmb_shared_routing_in_progress:
@@ -14621,17 +14668,17 @@ class HMBPromptLibrary(DataNode):
             return
         try:
             self._hmb_shared_routing_in_progress = True
+            # A whole-flow success can include an input which is still preparing.
+            # Only the exact per-Prompt confirmation may mark our topology ready.
+            self._hmb_verified_prompt_inputs = None
             result = reconcile_shot_routing(self)
         finally:
             self._hmb_shared_routing_in_progress = False
         if isinstance(result, dict) and bool(result.get("ok", True)):
-            if result.get("code") == "ready":
-                self._hmb_prompt_input_topology_ready = any(source is not None
-                    for source in getattr(self, "_hmb_connected_source_nodes", {}).values())
             return result
         if not isinstance(result, dict):
             return
-        self._hmb_prompt_input_topology_ready = False
+        self._hmb_verified_prompt_inputs = None
         node_prefix = _clean_string(getattr(self, "name", "")) + ":"
         failures = result.get("failures")
         own_failures = [
@@ -14756,13 +14803,18 @@ class HMBPromptLibrary(DataNode):
                 and not getattr(self, "_hmb_compact_route_syncing", False)
                 and self._hmb_apply_manual_rebind(value)):
             return
+        # Routing inspection and baseline admission read the same saved wire.
+        # Keep its decoded document private to this one synchronous setter.
+        hydrated = None
         if is_widget_write and initial_setup:
-            self._hmb_prompt_input_topology_ready = False
+            self._hmb_verified_prompt_inputs = None
             self._hmb_refresh_media_preview_sources()
             self._hmb_initial_shot_autoclaim_pending = False
             self._hmb_initial_shot_preferred_uuid = ""
             self._hmb_initial_shot_exact_refresh_pending = False
-            self._arm_routing_hydration_rebase(value)
+            if type(value) is str:
+                hydrated = _parse_state(value)
+            self._arm_routing_hydration_rebase(hydrated if hydrated is not None else value)
             # Constructor-time caches describe the default dashboard, not the
             # state the host is about to hydrate. Invalidate the pair here so a
             # same-looking visible document can never reuse an older private
@@ -14836,8 +14888,10 @@ class HMBPromptLibrary(DataNode):
             and (_prompt_page_only_write(previous_widget_state, value, read=read)
                  or _prompt_same_authoring_write(previous_widget_state, value)))
         if is_widget_write:
-            self._accept_widget_state_baseline(value,
-                normalized=filtered_state if self._hmb_ui_only_widget_write else None)
+            baseline = filtered_state if self._hmb_ui_only_widget_write else None
+            if hydrated:
+                baseline = _normalize_state(hydrated)
+            self._accept_widget_state_baseline(value, normalized=baseline)
             self._hmb_widget_write_in_progress = True
         try:
             if ParameterMode is None:
@@ -15028,7 +15082,7 @@ class HMBPromptLibrary(DataNode):
         return merged if isinstance(value, dict) else _json_dumps(merged)
 
     def _accept_widget_state_baseline(self, value: Any, *, normalized=None) -> None:
-        # The filtered UI-only document is private to this setter invocation.
+        # The filtered UI or decoded hydration document belongs to this setter.
         if not isinstance(normalized, dict):
             state = value if isinstance(value, dict) else _parse_state(value)
             if not isinstance(state, dict) or not state:
@@ -15484,7 +15538,7 @@ class HMBPromptLibrary(DataNode):
         with collect_prompt_source_reads(self) as reads:
             if allow_picker_hydration_pending:
                 # Wire callbacks and workflow hydration unset the topology check.
-                if not getattr(self, "_hmb_prompt_input_topology_ready", False):
+                if not self._hmb_prompt_inputs_match(getattr(self, "_hmb_verified_prompt_inputs", None)):
                     self._reconcile_shared_shot_edges()
                 state = self._write_dashboard_state(allow_picker_hydration_pending=True)
                 if not self._hmb_has_verified_execution_shot(state):
@@ -16468,7 +16522,7 @@ class HMBPromptLibrary(DataNode):
                     self._hmb_image_asset_connected = True
                 previous = self._hmb_connected_source_nodes.get(target_name)
                 if previous is not source_node:
-                    self._hmb_prompt_input_topology_ready = False
+                    self._hmb_verified_prompt_inputs = None
                 if previous is not None and previous is not source_node:
                     self._hmb_release_picker_receipts(previous, target_name)
                 self._hmb_connected_source_nodes[target_name] = source_node
@@ -16555,7 +16609,7 @@ class HMBPromptLibrary(DataNode):
                 }:
                     self._hmb_image_asset_connected = False
                 self._hmb_connected_source_nodes.pop(target_name, None)
-                self._hmb_prompt_input_topology_ready = False
+                self._hmb_verified_prompt_inputs = None
                 self._hmb_media_preview_source_ports.pop(target_name, None)
                 self._hmb_refresh_media_preview_sources()
                 try:
@@ -16580,6 +16634,7 @@ class HMBPromptLibrary(DataNode):
 
         def invalidate() -> None:
             self._hmb_node_deleted = True
+            self._hmb_verified_prompt_inputs = None
             self._hmb_prompt_shot_views = {}
             self._hmb_initial_source_hydration_pending = False
             self._hmb_compiled_prompt_pairs = {}

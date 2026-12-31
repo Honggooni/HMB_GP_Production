@@ -1455,7 +1455,10 @@ function hmbAgentShotRowWidget(container, initialProps) {
     const text=canonical.render_locked ? "로동중... 수정불가" : canonical.routing_pending ? "샷 연결 확인 중…" : own ? (recovering ? "응답 확인 필요" : switching ? "전환 중…" : "전달 중…") : lastError ? (lastRejected ? "요청 거절됨" : "응답 확인 필요") : hmbAgentProgressLabel(current, ({preparing:"소스 준비 중…",running:"Agent 실행 중…",succeeded:current.stage_completed?(resultAvailable?"완료 · 결과 보기":"완료"):"",failed:"실패",cancelled:"취소"})[current.status] || "");
     const running=["preparing","running"].includes(current.status),runText=recovering ? "↻" : running ? "■" : "▷";
     const title=recovering?"현재 상태만 확인합니다. Agent/Run은 다시 실행하지 않습니다.":lastError || (running?"이 샷 Agent만 취소":"이 샷 Agent만 실행");
-    const disabled=Boolean(ticket) || Boolean(canonical.routing_pending) || !shot.shot_uuid,runDisabled=canonical.render_locked || (disabled && (!recovering || Boolean(canonical.routing_pending)));
+    const unavailable=Boolean(canonical.routing_pending) || !shot.shot_uuid;
+    const disabled=Boolean(ticket) || unavailable;
+    // The owning row must still be able to query a failed switch during a render.
+    const runDisabled=unavailable || (!recovering && (Boolean(ticket) || canonical.render_locked));
     // The host may update geometry independently of the authored value.
     for(const [key,value] of [["height","42px"],["min-height","42px"],["max-height","42px"],["flex","0 0 42px"],["overflow","hidden"]])if(container.style?.getPropertyValue?.(key)!==value)container.style?.setProperty?.(key,value,"important");
     const resultTitle=resultAvailable ? "클릭하여 저장된 FINAL TEXT를 확인합니다.\n"+savedResult.slice(0,600)

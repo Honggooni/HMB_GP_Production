@@ -35,6 +35,7 @@ COLOR_PROFILE = "hmb_blender_workbench_flat_markers_v1"
 PATTERN_PROFILE = "hmb_blender_eevee_world_patterns_v1"
 ORIGINAL_PROFILE = "hmb_blender_workbench_midgray_v1"
 ORIGINAL_COLOR_PROFILE = "hmb_blender_workbench_original_colors_v1"
+ORIGINAL_PATTERN_PROFILE = "hmb_blender_eevee_original_patterns_v1"
 RENDER_TYPES = frozenset({"MESH", "CURVE", "SURFACE", "META", "FONT"})
 MAX_DIMENSION = 8192
 MAX_FRAMES = 1000001
@@ -416,8 +417,6 @@ def _bindings(job, objects, markers, *, original=False):
         if color not in markers:
             raise ValueError("Unsupported Blender marker color on row {}: {}".format(index, color))
         kind = markers[color].get("kind")
-        if original and kind != "solid":
-            raise ValueError("Blender Original accepts only solid colors: {}".format(color))
         if kind not in {"solid", "pattern"}:
             raise RuntimeError("Unsupported Blender marker kind for '{}'.".format(color))
         obj = objects.get(path)
@@ -480,8 +479,8 @@ def _set_frame(scene, value):
 def _visible_geometry(bindings, objects, *, whole_scene, hidden=()):
     """Resolve the most specific assignment per visible object without hiding unassigned siblings."""
     marker_by_path = {row["full_dag_path"]: row for row in bindings}
-    # A pattern boundary is neutral in Original, while a deeper solid
-    # binding still wins by the same longest-path rule as Mask.
+    # Older queued jobs carried neutral subtrees instead of pattern bindings.
+    # Keep those boundaries unless a newer job supplied an explicit marker.
     for row in bindings:
         for path in row.get("excluded_pattern_paths", ()):
             marker_by_path.setdefault(path, {})
@@ -518,6 +517,16 @@ def _visible_scope(job, bindings, objects, *, whole_scene=False):
     return active, sorted(hidden)
 
 
+def _original_gray(obj):
+    """Retain the unassigned object's grayscale separation even in a mixed pattern pass."""
+    authored = next((item for item in getattr(obj.data, "materials", ()) if item is not None), None)
+    if authored is None:
+        return 0.55
+    red, green, blue = authored.diffuse_color[:3]
+    luminance = 0.2126 * red + 0.7152 * green + 0.0722 * blue
+    return min(0.88, max(0.16, 0.12 + 0.95 * luminance))
+
+
 def _configure_workbench(scene, marker_mode, active):
     scene.render.engine = "BLENDER_WORKBENCH"
     shading = scene.display.shading
@@ -542,18 +551,7 @@ def _configure_workbench(scene, marker_mode, active):
         if "rgb" in row:
             obj.color = (*row["rgb"], 1.0)
         else:
-            # Unlike Maya VP2's shaded Lambert override, Workbench's uniform
-            # single gray erases a product on an equally gray studio floor.
-            # Retain texture-free, neutral grayscale separation from authored
-            # material luminance while changing only this unsaved process.
-            materials = getattr(obj.data, "materials", ())
-            authored = next((item for item in materials if item is not None), None)
-            if authored is None:
-                gray = 0.55
-            else:
-                red, green, blue = authored.diffuse_color[:3]
-                luminance = 0.2126 * red + 0.7152 * green + 0.0722 * blue
-                gray = min(0.88, max(0.16, 0.12 + 0.95 * luminance))
+            gray = _original_gray(obj)
             obj.color = (gray, gray, gray, 1.0)
 
 
@@ -572,6 +570,21 @@ def _pattern_material(marker):
         return material
 
     position = nodes.new("ShaderNodeNewGeometry")
+    if marker["kind"] == "neutral":
+        # Workbench cannot evaluate the world-space shader graph. Keep unpicked
+        # geometry readable in Eevee without exposing authored textures or lights.
+        normal = nodes.new("ShaderNodeVectorMath")
+        normal.operation = "DOT_PRODUCT"
+        normal.inputs[1].default_value = (0.36, -0.48, 0.8)
+        links.new(position.outputs["Normal"], normal.inputs[0])
+        shade = nodes.new("ShaderNodeMath")
+        shade.operation = "MULTIPLY_ADD"
+        shade.inputs[1].default_value = marker["gray"] * 0.35
+        shade.inputs[2].default_value = marker["gray"] * 0.65
+        links.new(normal.outputs["Value"], shade.inputs[0])
+        links.new(shade.outputs[0], emission.inputs["Color"])
+        return material
+
     pattern = marker["pattern"]
     if pattern in {"direction_checker", "contrast_checker"}:
         checker = nodes.new("ShaderNodeTexChecker")
@@ -642,12 +655,14 @@ def _configure_pattern_eevee(scene, active, objects):
     scene.use_nodes = False
     cache = {}
     for path, marker in active.items():
-        key = marker["color"]
+        obj = objects[path]
+        if not marker:
+            marker = {"kind": "neutral", "color": "Original", "gray": _original_gray(obj)}
+        key = (marker["color"], marker.get("gray"))
         material = cache.get(key)
         if material is None:
             material = _pattern_material(marker)
             cache[key] = material
-        obj = objects[path]
         if not hasattr(obj.data, "materials"):
             raise RuntimeError("Blender object cannot receive the selected pattern material: {}".format(path))
         # Mesh data can be shared across instances.  Copy only in this unsaved
@@ -908,11 +923,14 @@ def _render(job, scene_path):
     catalog, markers = _catalog(job)
     bindings = _bindings(job, objects, markers) if marker_mode else []
     original_colors = []
+    original_hidden = []
     uses_patterns = False
     scene_depth = job.get("operation") == "snapshot" and capture_pass == "depth" and not marker_mode
     if marker_mode:
         active, hidden = _visible_scope(job, bindings, objects)
-        uses_patterns = any(row["kind"] == "pattern" for row in active.values())
+        # Color validation uses the requested bindings, even when a child
+        # override or explicit visibility leaves no active pattern geometry.
+        uses_patterns = any(row["kind"] == "pattern" for row in (active.values() if auxiliary_only else bindings))
         if uses_patterns and not auxiliary_only:
             _configure_pattern_eevee(scene, active, objects)
         elif not auxiliary_only:
@@ -920,14 +938,27 @@ def _render(job, scene_path):
     elif scene_depth:
         active, hidden = _visible_scope(job, [], objects, whole_scene=True)
     else:
-        hidden = []
-        # Original keeps studio shading and the whole scene. Only explicit
-        # solid overrides supply a color; Mask visibility and patterns stay local to Mask.
+        # Original never inherits Mask scope. A user opt-in supplies only the
+        # explicit bindings and hide list, including parent/child overrides.
         original_colors = _bindings(job, objects, markers, original=True)
-        active = _visible_geometry(original_colors, objects, whole_scene=True)
+        original_hidden = job.get("original_hidden_paths", [])
+        if not isinstance(original_hidden, list) or any(
+            not isinstance(path, str) or path not in objects for path in original_hidden
+        ):
+            raise ValueError("Invalid or missing Blender Original hiding target.")
+        hidden = sorted(set(original_hidden))
+        active = _visible_geometry(original_colors, objects, whole_scene=True, hidden=hidden)
         if not active:
             raise RuntimeError("Blender scene has no visible renderable geometry.")
-        _configure_workbench(scene, False, active)
+        uses_patterns = any(row["kind"] == "pattern" for row in original_colors)
+        if hidden or uses_patterns:
+            for path, obj in objects.items():
+                if obj.type in RENDER_TYPES and path not in active:
+                    obj.hide_render = True
+        if uses_patterns:
+            _configure_pattern_eevee(scene, active, objects)
+        else:
+            _configure_workbench(scene, False, active)
     if depth_requested and not (marker_mode or scene_depth):
         raise RuntimeError("Blender Depth must accompany an assigned Mask render.")
     if motion_requested and not marker_mode:
@@ -939,6 +970,7 @@ def _render(job, scene_path):
     dependencies, dependency_warnings = _dependencies()
     warnings = list(dependency_warnings)
     profile = (PATTERN_PROFILE if uses_patterns else COLOR_PROFILE) if marker_mode else (
+        ORIGINAL_PATTERN_PROFILE if uses_patterns else
         ORIGINAL_COLOR_PROFILE if original_colors else ORIGINAL_PROFILE
     )
     result = {
@@ -969,6 +1001,7 @@ def _render(job, scene_path):
         "blender_version": bpy.app.version_string,
         "render_method": "Blender Eevee emission-marker camera render" if uses_patterns else "Blender Workbench camera render",
         "assignment_mode": (
+            "blender_original_world_patterns" if uses_patterns and not marker_mode else
             "blender_object_world_pattern_marker" if uses_patterns else
             "blender_object_solid_marker" if marker_mode else
             "blender_original_solid_colors" if original_colors else
@@ -985,6 +1018,7 @@ def _render(job, scene_path):
         "frame_map": frame_map,
         "markers": bindings,
         **({"original_color_bindings": job["original_color_bindings"]} if original_colors else {}),
+        **({"original_hidden_paths": original_hidden} if original_hidden else {}),
         "hidden_paths": hidden,
         "warnings": warnings,
         "scene_dependency_paths": dependencies,
@@ -1090,15 +1124,15 @@ class _SnapshotIsolationError(RuntimeError):
 
 
 def _snapshot_attributes(scene):
-    # Pattern materials are installed only in the last (Mask) pass. Original
-    # and Depth mutate the attributes below and a private copy of the world.
+    # Mixed Original patterns also allocate private object data. Restore
+    # authored data pointers before the next Depth or Mask snapshot.
     def fields(owner, names):
         for name in names.split():
             value = getattr(owner, name)
             if name in ("color", "single_color", "background_color"):
                 value = tuple(value)
             yield owner, name, value
-    yield from fields(scene, "world camera")
+    yield from fields(scene, "world camera use_nodes")
     yield from fields(scene.render, "engine film_transparent resolution_x resolution_y resolution_percentage filepath")
     yield from fields(scene.render.image_settings, "file_format color_mode")
     yield from fields(scene.view_settings, "view_transform")
@@ -1109,7 +1143,7 @@ def _snapshot_attributes(scene):
         yield from fields(layer, "material_override")
     for obj in scene.objects:
         if obj.type in RENDER_TYPES:
-            yield from fields(obj, "hide_render color")
+            yield from fields(obj, "hide_render color data")
 
 
 def _render_snapshot_batch(job, scene_path):

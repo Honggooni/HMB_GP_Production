@@ -33,6 +33,41 @@ try{
  receipt.cases.push('Twelve actual footer factory mount/teardown cycles preserve live body and sibling styles');
  await page.evaluate(()=>live.cleanup());assert.deepEqual(await page.evaluate(()=>styleSnapshot()),await page.evaluate(()=>liveBaseline));
 
+ // Offscreen rows must remain connected to the editor but never receive
+ // keyboard focus, including controls created after initial concealment.
+ await page.evaluate(()=>{
+  const node=document.createElement('div');
+  node.className='react-flow__node';
+  node.id='asset-tab-fixture';
+  node.innerHTML='<button id="previous-action">Previous</button>'+
+    '<div data-parameter-name="PROJECT_ROOT"><input value="D:/fixture"><button>Browse</button></div>'+
+    '<div data-parameter-name="HMB_SITE_FOLDER_DRAFT"><input></div>'+
+    '<button id="rename-asset" aria-label="Rename node">Rename</button><div id="asset-focus-widget"></div>';
+  document.body.prepend(node);
+  window.focusMount=w.default(node.lastElementChild,{value:{assets:[]},onChange:()=>{throw Error('unexpected publication');}});
+  node.querySelector('[data-parameter-name="HMB_SITE_FOLDER_DRAFT"]').append(document.createElement('button'));
+ });
+ await page.locator('#rename-asset').focus();
+ for(let n=0;n<3;n++){
+  await page.keyboard.press('Shift+Tab');
+  assert.equal(await page.evaluate(()=>document.activeElement.id),'previous-action');
+  await page.keyboard.press('Tab');
+  assert.equal(await page.evaluate(()=>document.activeElement.id),'rename-asset');
+ }
+ assert.deepEqual(await page.evaluate(()=>{
+  const node=document.querySelector('#asset-tab-fixture');
+  const input=node.querySelector('input');
+  let requests=0;
+  input.nextElementSibling.onclick=()=>requests++;
+  input.nextElementSibling.click();
+  input.focus();
+  const result=[input.value,input.disabled,requests,document.activeElement.id];
+  focusMount.cleanup();
+  node.remove();
+  return result;
+ }),['D:/fixture',false,1,'rename-asset']);
+ receipt.cases.push('Tab and Shift+Tab skip concealed folder rows and late controls, retaining browse dispatch and the native value');
+
  const refreshes=await page.evaluate(()=>{
   const node=document.createElement('div');
   node.className='react-flow__node';
@@ -86,6 +121,7 @@ try{
    // A native layout update can remove accessibility or style declarations
    // without replacing the element. Hidden copies still must not repair it.
    row.removeAttribute('aria-hidden');
+   directRow.removeAttribute('inert');
    wrapper.style.setProperty('height','0px');
    directRow.style.setProperty('left','0px');
    container.hidden=true;
@@ -96,6 +132,7 @@ try{
    container.hidden=false;
    reads={style:0,rect:0};
    const whileVisible=refresh();
+   if(!directRow.inert)throw Error('Visible refresh must restore keyboard exclusion on editor-restyled rows');
    const restyledRow={...reads,updated:whileVisible,aria:row.getAttribute('aria-hidden'),height:wrapper.style.height,
     heightPriority:wrapper.style.getPropertyPriority('height'),left:directRow.style.left};
 

@@ -18,6 +18,7 @@ import subprocess
 import sys
 import textwrap
 import threading
+from time import monotonic
 import types
 import weakref
 from typing import Any
@@ -242,6 +243,22 @@ def _hmb_native_editor_sources(engine: Any, library_data: Any) -> tuple[Path, Pa
 # Active HTML and JavaScript pairs accepted from reviewed wheel adapters.
 # Older overlays are upgrade inputs validated by the patcher.
 _HMB_EDITOR_0130_OUTPUTS = {
+    ("983400a3dea1093b133393409ad356c407bd59da5765b5a41881236588fb3314",
+     "67226f0006e177ec2f32900efb981d214d1e9222f5d31628405cbf7efb9fff24"),  # 0.136.0
+    ("b2e572b12e3d34632ce174db9d4bcea8ffab6c5997621c9bfe3c7b3fae23bdb5",
+     "c44cc1d277fa93d4a7ce61f0d262db58e18d2f1468ed5fe7ba3d2799efcc0c79"),  # 0.135.0
+    ("82042edc8299fc2c35dd459a221e9f92dd24fe20dab22081019c981b3bcdeea3",
+     "fc9df4be833cd9ebc61ded9d191b158a8312869689a8beb599591650005f1bbe"),  # 0.136.0
+    ("832700757b3d34f42ee2f19ab8dd679d18e0a27cb78388bae056794f889fc665",
+     "0c97d14ae0000595cc027216125fa68ec38bd5bd95f52a211a19ca87e5344baf"),  # 0.135.0
+    ("01ee374c6324867b6b126f41897e101c75e5b5da747544ffac4b54a385c17089",
+     "1a3e0b3866eb53e6b57f603a0bedad09ad1e83481418b49f10f012a4faf93fac"),  # 0.136.0
+    ("6be8485ae58a1a5e29f491b5fa06e286cac25891541724eb0dfa4abbdca3068f",
+     "2d4b31551d82c0157d534470a663f1166bbbd756dfd67cffca9f9ff1ed663e3a"),  # 0.136.0
+    ("486b91c119fabfd56d700ed4865f521eba4c4d150267e1b7de123868a9230701",
+     "07496ba13d0e8e6b0e6287542e4f8f366ef480d57ad3b9b6228b7cde23840730"),  # 0.136.0
+    ("910d9eee0e57007eb4c35385ee4e87cc6cdb4f075f80bc2ae04fe930cb9edce1",
+     "e9eea55f58f5e7fafd4a6a90a575c99487a55fe6404b9886ca3d0697e6620b45"),  # 0.136.0
     ("d5a435317c52f2eac0dfc1f080dbff7d7aa2d0eddf333c8b388d50243b77a6bd",
      "e8b066fa68b3103c891fc023def5c548c8dc208546b71446ca0a2ce159a9dcf0"),  # 0.136.0
     ("ef3b6c2e44105724ee2888200350e86be54c4efa826b2d89be88edbfea01e17c",
@@ -1909,6 +1926,39 @@ _CONTEXT_SNAPSHOT_BUSY_MESSAGE = (
 )
 
 
+def _picker_file_value(state: Any) -> str | None:
+    """Use the picker's existing JSON reader for large Maya snapshots.
+
+    The SDK generates Python syntax for each nested object. A single literal
+    avoids building that syntax tree twice, on save and again on open. Leave
+    non-JSON values to the SDK's normal codecs without coercing them.
+    """
+    if type(state) is not dict or not (
+        (type(state.get("outliner_nodes")) is list and state["outliner_nodes"])
+        or (type(state.get("picker_scene_states")) is dict and state["picker_scene_states"])
+    ):
+        return None
+
+    def plain(item: Any) -> bool:
+        kind = type(item)
+        if kind is dict:
+            return all(type(k) is str and plain(v) for k, v in item.items())
+        if kind is list:
+            return all(plain(v) for v in item)
+        return item is None or kind in (str, int, float, bool)
+
+    try:
+        if not plain(state):
+            return None
+        raw = json.dumps(state, allow_nan=False, ensure_ascii=False, separators=(",", ":"))
+        if len(raw) >= 64 * 1024:
+            raw.encode("utf-8", "strict")  # Reject unpaired surrogates before saving.
+            return raw
+    except (TypeError, ValueError, RuntimeError, OverflowError):
+        pass
+    return None
+
+
 def _context_snapshot_owner() -> tuple[int, int]:
     try:
         task = asyncio.current_task()
@@ -2495,9 +2545,9 @@ class _Registration:
                     and _kind_metadata(node) == "HMBImageAssetLibrary"):
                 with self.lock:
                     self.loaded_image_nodes.add(node)
-                from _hmb_legacy_shared_media import capture_saved_image_dimensions
+                from _hmb_legacy_shared_media import stage_saved_image_dimensions
 
-                capture_saved_image_dimensions(node, request.value)
+                stage_saved_image_dimensions(node, request.value)
             if (request.parameter_name == "bash_image"
                     and "fields" in getattr(type(request), "__dataclass_fields__", {}) and request.fields is None
                     and is_loading_workflow() is True and _kind_metadata(node) == _BASH_NODE_TYPE
@@ -2566,6 +2616,12 @@ class _Registration:
                 self.load_outcomes.clear()
             loaded_images = tuple(self.loaded_image_nodes)
             self.loaded_image_nodes.clear()
+        # An SDK may have substituted the input or skipped the setter.
+        # Resolve any remaining originals even for a refused/closed workflow.
+        if loaded_images:
+            from _hmb_legacy_shared_media import finish_saved_image_dimensions
+            for node in loaded_images:
+                finish_saved_image_dimensions(node)
         if scoped and not outcomes:
             return  # Nothing in this batch still belongs to an open workflow.
         migration = _migration_module()
@@ -2591,6 +2647,34 @@ class _Registration:
                 if isinstance(exc, _CLOSED_WORKFLOW_ERRORS) and getattr(owner, "closed", False) is True:
                     continue
                 logging.getLogger(__name__).warning("[HMB_IMAGE_CATALOG_RESTORE] %s", exc)
+
+    def _picker_snapshot_override(self, engine: Any, request: Any) -> None:
+        """Only the SDK's per-node request nested in a complete flow save."""
+        if (getattr(request, "include_existing_subflow_in_group", False) is not True
+                or getattr(request, "node_name", "") is not None
+                or getattr(request, "parameter_value_overrides", False) is not None):
+            return
+        try:
+            workflow = engine.current_workflow_or_none()
+            node = workflow.context.get_current_node()
+            kind = "HMBVideoPickerLibrary"
+            if (type(node).__name__ != kind or node.metadata.get("library") != _LIBRARY_NAME
+                    or node.metadata.get("node_type") != kind):
+                return
+            library = LibraryRegistry.get_library_for_node_type(kind, _LIBRARY_NAME)
+            with self.lock:
+                owned = any(reference() is library for reference in self.owners.values())
+            if not owned or library.get_node_class(kind) is not type(node):
+                return
+            field = "HMB_PICKER_STATE"
+            raw = _picker_file_value(node.parameter_values.get(field))
+            if raw is not None:
+                # The SDK creates this child request once per node. Nothing is
+                # written to live parameters, clipboard or the parent request.
+                request.parameter_value_overrides = {field: raw}
+        except (AttributeError, LookupError, TypeError, ValueError, RuntimeError):
+            # Hosts without the optional override API keep native storage.
+            return
 
     def _guard_context_snapshot_request(self, request: Any) -> Any:
         """Refuse overlapping SDK scopes without repairing or guessing a Flow.
@@ -2636,6 +2720,15 @@ class _Registration:
                 # owner are balanced native scopes, as are sequential requests
                 # whose detached completion notifications have not run yet.
                 self.snapshot_requests[id(request)] = (weakref.ref(request), owner)
+            nested_picker_candidate = (
+                not internal
+                and request_type in self.snapshot_post_types
+                and request_type is getattr(node_events, "SerializeNodeToCommandsRequest", None)
+                and any(other == owner and type(ref()) is getattr(flow_events, "SerializeFlowToCommandsRequest", None)
+                        for ref, other in self.snapshot_requests.values())
+            )
+        if nested_picker_candidate:
+            self._picker_snapshot_override(engine, request)
         return None
 
     async def after_context_snapshot(self, request: Any, _result: Any) -> None:
@@ -2837,6 +2930,33 @@ class HMBProductionLibrary(AdvancedNodeLibrary):
             start_sound_catalog_warmup(stop)
         except Exception as exc:
             logging.getLogger(__name__).warning("[HMB_SOUND_CATALOG_STARTUP] %s", exc)
+
+        # During hidden sign-in only, resolve common shot classes on the
+        # registry's owner thread. Do not construct nodes or load any save.
+        hint = os.environ.pop("HMB_TRAY_PREPARE_UNTIL", None)
+        if not hint:
+            return
+        try:
+            deadline = float(hint)
+        except ValueError:
+            return
+        for name in ("HMBPromptLibrary", "HMBVideoPickerLibrary", "HMBAgentLibrary",
+                     "HMBSeedanceGeneration", "HMBColorLUTLibrary", "HMBSoundLibrary", "HMBAnalysisAgent"):
+            if stop.is_set() or not 0 < deadline - monotonic() <= 60:
+                break
+            try:
+                library.get_node_class(name)
+            except Exception as exc:
+                logging.getLogger(__name__).warning("[HMB_TRAY_PREPARE] %s %s", name, type(exc).__name__)
+        if stop.is_set() or not 0 < deadline - monotonic() <= 60:
+            return
+        try:
+            # Resolve the SDK's common serialization types once. No artifact,
+            # media, provider, or user workflow is opened here.
+            from griptape.artifacts import TextArtifact
+            TextArtifact.get_schema()
+        except Exception as exc:
+            logging.getLogger(__name__).warning("[HMB_TRAY_SCHEMA] %s", type(exc).__name__)
 
     def before_library_unregistered(self, _library_data: Any, _library: Any) -> None:
         stop = getattr(self, "_hmb_image_warmup_stop", None)

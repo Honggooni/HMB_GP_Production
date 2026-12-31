@@ -11,6 +11,27 @@ if str(ROOT) not in sys.path:
 import HMBVideoPickerLibrary as picker  # noqa: E402
 
 
+# Every native save and rollback gets its own copy of the editable outliner.
+# Aliases inside that copy, nested typed fields and cyclic data stay coherent.
+class SceneField(dict):
+    pass
+
+
+shared = [{"children": ["mesh"]}]
+snapshot = {"outliner_nodes": shared, "picker_scene_states": [shared],
+            "other": SceneField(rows=shared), "legacy": (shared, 1, None, 2.5, False)}
+snapshot["cycle"] = snapshot
+detached = picker._copy_picker_snapshot(snapshot)
+assert detached is not snapshot and detached["cycle"] is detached
+assert detached["outliner_nodes"] is detached["picker_scene_states"][0]
+assert type(detached["other"]) is SceneField and detached["other"]["rows"] is detached["outliner_nodes"]
+assert type(detached["legacy"]) is tuple and detached["legacy"][0] is detached["outliner_nodes"]
+detached["outliner_nodes"][0]["children"].append("other")
+assert shared == [{"children": ["mesh"]}]
+shared[0]["children"].clear()
+assert detached["other"]["rows"][0]["children"] == ["mesh", "other"]
+
+
 binding_node = object.__new__(picker.HMBVideoPickerLibrary)
 assert binding_node._selected_slot_job_bindings({
     "active_slot_count": 1,

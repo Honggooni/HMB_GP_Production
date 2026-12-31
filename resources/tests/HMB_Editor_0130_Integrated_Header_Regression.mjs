@@ -18,6 +18,88 @@ const editor135 = editor136 || editorSourceHash === '0d0dd0eb02ca48cc097a401338f
 const editor133 = editor135 || editorSourceHash === 'c06b426316c86a235f8e5408f7383422b1c87bc0c6fefb987c530a01917c93a9';
 assert.ok(editor133 || editor132 || patch3 || patch2 || editorSourceHash === '841b879c94cd6bb18601f5b360daf094508bdfbfa0ec88b830a1caaf0df5871e');
 const candidate = candidateBytes.toString('utf8');
+// Execute the actual WidgetLoader effect. The lock release arrives with the
+// same value and no synced-field change when an independent render finishes.
+if (editor132 || editor133) {
+  const start = candidate.indexOf(editor136 ? '(0,x.useEffect)(()=>{c.status===`loaded`&&P()},[i.value,N,'
+    : '(0,Y.useEffect)(()=>{c.status===`loaded`&&D()},[i.value,E,');
+  const end = candidate.indexOf(',c.status===`loading`', start);
+  assert.ok(start >= 0 && end > start);
+  const render = Function('x','Y','t','i','a','c','N','E','P','D',candidate.slice(start,end));
+  const picker='HMBVideoPickerLibraryWidget';
+  function updates(widget,parameterName) {
+    let last, calls=0;
+    const hooks={useEffect(callback, deps) {
+      if(!last||deps.some((v,i)=>!Object.is(v,last[i])))callback();
+      last=deps;
+    }};
+    const commit=()=>{calls++;};
+    const value={}, synced=[], status={status:'loaded'};
+    const apply=(packet,disabled=false)=>{
+      const props={value,parameterName,disabled,ui_options:{picker_shot_status:packet}};
+      render(hooks,hooks,widget,props,props,status,synced,synced,commit,commit);
+    };
+    const locked={shot_edit_locks:[1],picker_shot_status_revision:1};
+    apply(locked);
+    apply(locked);
+    const unlocked={shot_edit_locks:[],picker_shot_status_revision:2};
+    apply(unlocked);
+    const before=calls;
+    apply(unlocked,true);
+    apply(unlocked,true);
+    apply(unlocked,false);
+    assert.equal(calls-before,editor135&&widget.startsWith('HMB')?2:0,widget+' lock and unlock');
+
+    return before;
+  }
+  assert.equal(updates(picker,'HMB_PICKER_STATE'),2);
+  assert.equal(updates(picker,'other'),1);
+  assert.equal(updates('OtherWidget','HMB_PICKER_STATE'),1);
+  assert.equal(updates('HMBAgentLibraryWidget','HMB_AGENT_SHOT_ROW_1'),1);
+  if(editor136){
+    const gate=candidate.match(/L=(T\.length>0&&[^,]+),R=!p&&a\.height/);
+    assert.ok(gate);
+    const enlarge=Function('T','t','a','return '+gate[1]);
+    assert.equal(enlarge([1],'HMBImageBashWidget',{parameterName:'bash_image'}),false);
+    assert.equal(enlarge([1],'HMBImageBashWidget',{parameterName:'other'}),true);
+    assert.equal(enlarge([1],'OtherWidget',{parameterName:'bash_image'}),true);
+    for(let i=1;i<=5;i++)assert.equal(enlarge([1],'HMBAgentLibraryWidget',{parameterName:'HMB_AGENT_SHOT_ROW_'+i}),false);
+  }
+}
+// Run the assembled footer against plain, searchable and connected rows.
+// Native subscriptions and handles are required even in an invisible wrapper.
+if (editor136 && candidate.includes('hmbFooterField')) {
+  const start = candidate.indexOf('var btn=({hmbFooter,');
+  const stop = candidate.indexOf('},`hid', start);
+  assert.ok(start >= 0 && stop > start);
+  const mapStart = candidate.indexOf('n.map((n,s)=>', start);
+  assert.ok(mapStart > start && mapStart < stop);
+  const jsx = (component, props) => ({component, props});
+  const rows = new Function('Y','zU','e','t','r','i','a','o','hmbFooter','n',
+    'return ' + candidate.slice(mapStart, stop) + '}) : null})');
+  function render({modes = ['property'], ui = {}, inputs = [], outputs = [], hmb = true, badge} = {}) {
+    const [row] = rows({jsx},'native','node',false,null,null,inputs,outputs,hmb,
+      [{parameter_name:'p',modes,badge,ui_options:{hide:true,...ui}}]);
+    assert.equal(row.props['data-handle-param'],'p');
+    return row.props.children;
+  }
+  assert.equal(render().props['data-parameter-name'],'p');
+  for (const modes of [['property'], ['input'], ['output'], ['input','property']]) {
+    if (modes[0] !== 'property') {
+      const hidden = render({modes});
+      assert.equal(hidden.component,'native');
+      assert.equal(hidden.props.hmbFooterField,true);
+    }
+    for (const option of [{hmb:false},{inputs:['p']},{outputs:['p']},{badge:'active'},
+        {ui:{hide:false}},{ui:{hide:undefined}},
+        ...['widget','date_picker','list_header','list_entry','badge','ghost','grid_item','collapsed_ghost']
+          .map(key => ({ui:{[key]:true}}))]) {
+      const control = render({modes,...option});
+      assert.equal(control.component,'native');
+      assert.ok(!control.props.hmbFooterField);
+    }
+  }
+}
 // Exercise the exact compiled drop handlers, replacing only native upload and
 // ID/name callbacks. A real HTML image and DataTransfer provide the pixels.
 async function verifyImageDrops(page) {

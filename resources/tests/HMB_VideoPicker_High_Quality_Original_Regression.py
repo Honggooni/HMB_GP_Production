@@ -357,7 +357,7 @@ with tempfile.TemporaryDirectory(prefix="HMB_HQ_Original_Cache_") as cache_dir:
                            {"full_dag_path": "|Wing", "color": "Blue", "enabled": False},
                        ]}])
     colors = picker._original_color_fields(colored)
-    assert [b["full_dag_path"] for b in colors["original_color_bindings"]] == ["|FX"]
+    assert [b["full_dag_path"] for b in colors["original_color_bindings"]] == ["|FX", "|Floor"]
     neutral = dict(colored, original_use_mask_colors=False)
     assert picker._original_color_fields(neutral) == {}
     assert picker._original_preview_cache_is_valid(scene_path, neutral, video_path, sidecar_path)
@@ -376,15 +376,27 @@ with tempfile.TemporaryDirectory(prefix="HMB_HQ_Original_Cache_") as cache_dir:
     ])
     restored = picker._parse_state(json.loads(json.dumps(nested)))
     nested_colors = picker._original_color_fields(restored)
-    parent, tip = nested_colors["original_color_bindings"]
-    assert parent["excluded_pattern_paths"] == ["|FX|Grid"]
-    assert tip["color"] == "Green" and "excluded_pattern_paths" not in tip
+    authored = {b["full_dag_path"]: b["color"] for b in nested_colors["original_color_bindings"]}
+    assert authored == {"|FX": "Pink", "|Floor": "Floor Grid", "|FX|Grid": "Floor Grid",
+                        "|FX|Grid|Tip": "Green", "|FX2|Grid": "Floor Grid"}
+    hidden = dict(nested, slot_visibility=[{"video_slot": 1, "hidden_paths": ["|FX|Grid", "|PR"]}])
+    assert picker._original_color_fields(hidden)["original_hidden_paths"] == ["|FX|Grid", "|PR"]
+    only_hidden = dict(hidden, slot_assignments=[])
+    assert picker._original_color_fields(only_hidden) == {"original_hidden_paths": ["|FX|Grid", "|PR"]}
+    assert picker._original_color_fields(dict(hidden,original_use_mask_colors=False)) == {}
+    assert not picker._original_selections_confirmed(nested_colors, picker._original_color_fields(hidden))
+    for item in picker.MARKER_CATALOG["background"]:
+        if item["kind"] == "pattern":
+            one = dict(colored, slot_assignments=[{"video_slot":1,"bindings":[
+                {"full_dag_path":"|Floor","color":item["name"]}]}])
+            assert picker._original_color_fields(one)["original_color_bindings"][0]["color"] == item["name"]
     assert nested_colors == picker._original_color_fields(dict(nested, mask_enabled=True))
     without_grid = copy.deepcopy(nested)
     without_grid["slot_assignments"][0]["bindings"][3]["enabled"] = False
     for extension in (".mb", ".blend"):
         def preview_digest(source):
             return picker._operation_input_digest("render_original_preview", scene_path.with_suffix(extension), source)
+        assert preview_digest(nested) != preview_digest(hidden)
         assert preview_digest(nested) != preview_digest(without_grid)
         assert preview_digest(nested) == preview_digest(restored)
         assert preview_digest(dict(nested, original_use_mask_colors=False)) == preview_digest(neutral)

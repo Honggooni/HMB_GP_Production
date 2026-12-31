@@ -22,6 +22,23 @@ def _kind(node, library="HMB_GP_Production"):
     return metadata.get("node_type") if metadata.get("library") == library else None
 
 
+def stage_saved_image_dimensions(node, value):
+    """Let the initial setter share its decode of a large immutable catalog."""
+    finish_saved_image_dimensions(node)
+    if type(value) is str and len(value) >= 65536:
+        node._hmb_pending_image_dimensions_wire = value
+    else:
+        capture_saved_image_dimensions(node, value)
+
+
+def finish_saved_image_dimensions(node, wire=None, parsed=None):
+    """Keep only dimensions. Never use a parsed value from a different assignment."""
+    pending = getattr(node, "_hmb_pending_image_dimensions_wire", None)
+    if pending is not None:
+        node._hmb_pending_image_dimensions_wire = None
+        capture_saved_image_dimensions(node, parsed if pending is wire and parsed else pending)
+
+
 def capture_saved_image_dimensions(node, value):
     """Keep the authored image facts before a missing file clears its local thumbnail."""
     if isinstance(value, str):
@@ -29,7 +46,7 @@ def capture_saved_image_dimensions(node, value):
             value = json.loads(value)
         except ValueError:
             return
-    if not isinstance(value, dict):
+    if not isinstance(value, dict) or not isinstance(value.get("assets", ()), (list, tuple)):
         return
     node._hmb_legacy_saved_image_dimensions = {
         (item["source_uid"], PureWindowsPath(item["path"]).as_posix().casefold()):
@@ -680,6 +697,7 @@ async def restore_shared_shot_media(engine, flow, prompt):
             continue
         if path.is_absolute():
             import_roots[macro] = path
+    finish_saved_image_dimensions(image)
     saved_dimensions = getattr(image, "_hmb_legacy_saved_image_dimensions", None)
     def read_sources():
         resolved_root = root.resolve(strict=True)

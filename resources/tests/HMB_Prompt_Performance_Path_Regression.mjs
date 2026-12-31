@@ -225,13 +225,19 @@ assert.match(
 );
 assert.match(
   source,
-  /if \(!dashboardMounted \|\| !hmbPatchPromptDashboard\(container, render\(state, false, colorMarkup\), replaceEditor\)\) \{/,
+  /if \(!dashboardMounted \|\| !hmbPatchPromptDashboard\(container, render\(state, false, colorMarkup, deferVideos\), replaceEditor\)\) \{/,
   "Retained remounts must render and parse only dynamic dashboard markup.",
 );
 assert.doesNotMatch(
   source,
   /hmbPatchPromptDashboard\(container, hmbScopeWidgetStyleMarkup\(/,
   "Retained remounts must not scope or parse the fixed Prompt stylesheet.",
+);
+
+assert.match(
+  source,
+  /const deferVideos = coldShotVisit && Boolean\(colorMarkup\) && activeVideoSlotChoices\(state\)\.length > 1;/,
+  "Only a cold shot visit with dense bindings and multiple active videos should defer video options.",
 );
 
 console.log("HMB Prompt five-node performance-path regression: PASS");

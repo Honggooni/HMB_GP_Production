@@ -11010,6 +11010,33 @@ def _add_picker_widget(node: Any) -> None:
     _configure_picker_widget_parameter(parameter)
     _migrate_picker_widget_value(node, parameter)
 
+def _copy_picker_snapshot(value: Any) -> Any:
+    """Detach nested outliner data without visiting every scalar via deepcopy."""
+    memo: dict[int, Any] = {}
+
+    def clone(item: Any) -> Any:
+        kind = type(item)
+        if kind is str or kind is int or kind is bool or kind is float or item is None:
+            return item
+        identity = id(item)
+        if identity in memo:
+            return memo[identity]
+        if kind is dict:
+            result = {}
+            memo[identity] = result
+            for key, field in item.items():
+                result[key if type(key) is str else clone(key)] = clone(field)
+            return result
+        if kind is list:
+            rows = []
+            memo[identity] = rows
+            rows.extend(clone(field) for field in item)
+            return rows
+        return copy.deepcopy(item, memo)
+
+    return clone(value)
+
+
 def _raw_parameter_value(node: Any, name: str) -> Any:
     try:
         return node.get_parameter_value(name)
@@ -12149,6 +12176,38 @@ def _find_blender() -> Optional[Path]:
     if not found_paths:
         return None
     return sorted(found_paths.values(), key=lambda item: str(item).casefold(), reverse=True)[0]
+
+
+_PICKER_BOOT_PROBE = threading.local()
+
+
+def _picker_boot_executables(node: Any) -> tuple[Optional[Path], Optional[Path]]:
+    """Share display-only DCC discovery within a burst of restored Pickers."""
+    try:
+        from griptape_nodes.retained_mode.managers.workflow.loading import is_loading_workflow
+
+        # The SDK binds the workflow around deserialization, but does not set
+        # node.workflow until the constructor returns. Never retain the graph.
+        workflow = node.engine.current_workflow_or_none() if is_loading_workflow() else None
+        scope = getattr(workflow, "workflow_id", None)
+        if scope:
+            key = (
+                scope, os.getcwd(), _find_mayabatch, _find_blender,
+                tuple(os.path.expandvars(os.path.expanduser(os.environ.get(name, "")))
+                      for name in ("PATH", "PATHEXT", "MAYA_LOCATION", "BLENDER_PATH",
+                                   "BLENDER_EXECUTABLE", "BLENDER_LOCATION", "ProgramFiles",
+                                   "ProgramW6432", "ProgramFiles(x86)", "NoDefaultCurrentDirectoryInExePath")),
+            )
+    except (ImportError, AttributeError, OSError, RuntimeError, ValueError):
+        scope = None
+    if not scope:
+        return _find_mayabatch(), _find_blender()
+    previous = getattr(_PICKER_BOOT_PROBE, "last", None)
+    if previous and previous[0] == key and time.monotonic() < previous[1]:
+        return previous[2]
+    result = _find_mayabatch(), _find_blender()
+    _PICKER_BOOT_PROBE.last = key, time.monotonic() + 2.0, result
+    return result
 
 
 def _blender_long_path(path: Path) -> bool:
@@ -13706,39 +13765,31 @@ def _snapshot_original_preview_asset(
 
 
 def _original_color_fields(state: Dict[str, Any]) -> Dict[str, Any]:
-    """Share only explicit solid picks. Never import Mask visibility or scope."""
+    """Use the authored Mask slot even for Original-only capture. Keep unassigned surfaces."""
     if state.get("original_use_mask_colors") is not True:
         return {}
     slot = _mask_authoring_slot(state)
-    solids = {
-        row["name"]: row["rgb"]
-        for group in ("character", "background") for row in MARKER_CATALOG[group]
-        if row.get("kind") == "solid"
-    }
-    rows = _slot_assignment_bindings(state, slot)
-    picks = [row for row in rows if row["color"] in solids]
-    bindings = HMBVideoPickerLibrary._validated_job_bindings(picks, slot)
-    if not bindings:
-        return {}
-    # A pattern keeps Original's normal shading at that branch. Include only
-    # its exact subtree in the solid binding used by both jobs and caches.
-    patterns = {
-        row["name"] for group in ("character", "background") for row in MARKER_CATALOG[group]
-        if row.get("kind") == "pattern"
-    }
-    pattern_paths = sorted({
-        row["full_dag_path"] or row["group_name"] for row in rows
-        if row["enabled"] and row["color"] in patterns
-    })
-    for binding in bindings:
-        root = binding["full_dag_path"] or binding["group_name"]
-        excluded = [path for path in pattern_paths if path.startswith(root + "|")]
-        if excluded:
-            binding["excluded_pattern_paths"] = excluded
-    return {
-        "original_color_bindings": bindings,
-        "original_palette_sha256": _sha256_canonical({b["color"]: solids[b["color"]] for b in bindings}),
-    }
+    bindings = HMBVideoPickerLibrary._validated_job_bindings(_slot_assignment_bindings(state, slot), slot)
+    hidden = sorted(set(HMBVideoPickerLibrary._selected_slot_hidden_paths(state, slot)))
+    fields: Dict[str, Any] = {}
+    if hidden:
+        fields["original_hidden_paths"] = hidden
+    if bindings:
+        # Keep the solid-only palette key stable. Include the pattern projection
+        # and density so a previously cached neutral background cannot be reused.
+        palette = {r["name"]: r for group in ("character", "background") for r in MARKER_CATALOG[group]}
+        selected = {b["color"]: palette[b["color"]] for b in bindings}
+        fields["original_color_bindings"] = bindings
+        fields["original_palette_sha256"] = _sha256_canonical({
+            name: [row["pattern"], MAYA_WORLD_PATTERN_PROFILE, WORLD_PATTERN_DEFAULT_CELL_WORLD_UNITS,
+                   WORLD_PATTERN_DENSITY_MULTIPLIER] if row["kind"] == "pattern" else row["rgb"]
+            for name, row in selected.items()
+        })
+    return fields
+
+
+def _original_selections_confirmed(sidecar: Dict[str, Any], request: Dict[str, Any]) -> bool:
+    return all(sidecar.get(k, []) == request.get(k, []) for k in ("original_color_bindings", "original_hidden_paths"))
 
 
 def _original_preview_cache_fields(scene_path: Path, state: Dict[str, Any]) -> Dict[str, Any]:
@@ -14081,14 +14132,18 @@ def _material_pass_report_is_valid(
             or abs(float(diffuse) - 0.45) > 1e-6
         ):
             return False
+    pattern_shapes = source.get("original_pattern_shape_count", 0)
+    if type(pattern_shapes) is not int or pattern_shapes < 0 or (is_mask and pattern_shapes):
+        return False
+    textured = is_mask or counts["preserved_eye_shading_engine_count"] > 0 or pattern_shapes > 0
     return bool(
         source.get("requested") is True
         and _clean(source.get("status")) == "restored"
         and source.get("restore_ok") is True
         and source.get("shading_group_membership_preserved") is True
         and source.get("default_lighting_verified") is True
-        and source.get("solid_render_mode_verified") is (False if is_mask else counts["preserved_eye_shading_engine_count"] == 0)
-        and source.get("textured_render_mode_verified") is (True if is_mask else counts["preserved_eye_shading_engine_count"] > 0)
+        and source.get("solid_render_mode_verified") is (not textured)
+        and source.get("textured_render_mode_verified") is textured
         and source.get("eye_textures_enabled") is (counts["preserved_eye_shading_engine_count"] > 0)
         and source.get("eye_materials_preserved") is True
         and source.get("eye_assignments_preserved") is True
@@ -14182,7 +14237,7 @@ def _original_preview_cache_is_valid(
         if _clean(metadata.get("schema")) != "hmb-original-playblast":
             return False
         if any(metadata.get(key) != expected.get(key)
-               for key in ("original_color_bindings", "original_palette_sha256")):
+               for key in ("original_color_bindings", "original_palette_sha256", "original_hidden_paths")):
             return False
         if _scene_path_key(metadata.get("scene_path")) != _scene_path_key(expected["scene_path"]):
             return False
@@ -15369,7 +15424,7 @@ class HMBVideoPickerLibrary(DataNode):
     def _store_initial_parameter_value(self, name: str, value: Any) -> None:
         """Store one construction/deserialize value without lifecycle echoes."""
 
-        stored_value = copy.deepcopy(value)
+        stored_value = _copy_picker_snapshot(value)
         parameter_values = getattr(self, "parameter_values", None)
         if isinstance(parameter_values, dict):
             parameter_values[name] = stored_value
@@ -15426,7 +15481,7 @@ class HMBVideoPickerLibrary(DataNode):
             reference = LibraryRegistry.is_constructing_throwaway_node() is True
         except (ImportError, AttributeError):
             reference = False
-        mayabatch = None if reference else _find_mayabatch()
+        mayabatch, blender = (None, None) if reference else _picker_boot_executables(self)
         if mayabatch is not None:
             state["maya_executable"] = str(mayabatch).replace("\\", "/")
             state["maya_version"] = _maya_display_version(mayabatch)
@@ -15445,7 +15500,6 @@ class HMBVideoPickerLibrary(DataNode):
                 "WARNING",
                 "No mayabatch was detected at node startup. READ remains disabled until Maya is available.",
             )
-        blender = None if reference else _find_blender()
         if blender is not None:
             state["blender_executable"] = str(blender).replace("\\", "/")
             state["blender_version"] = _blender_display_version(blender)
@@ -15839,7 +15893,7 @@ class HMBVideoPickerLibrary(DataNode):
                 isinstance(parameter_values, dict)
                 and WIDGET_STATE_PARAMETER in parameter_values
             )
-            previous_serialized_value = copy.deepcopy(
+            previous_serialized_value = _copy_picker_snapshot(
                 parameter_values[WIDGET_STATE_PARAMETER] if had_serialized_value
                 else _raw_parameter_value(self, WIDGET_STATE_PARAMETER)
             )
@@ -20997,6 +21051,8 @@ class HMBVideoPickerLibrary(DataNode):
             if (not acknowledge and previous.get("operation_action_id") != action_id):
                 return
             entry = dict(previous)
+            if acknowledge or status not in {"queued", "running"}:
+                entry.pop("cancel_requested", None)
             entry.update({"action_id": action_id if acknowledge else previous.get("action_id", action_id),
                           "operation_action_id": action_id, "status": status,
                           "scene_path": job["scene_path"], "message": message,
@@ -21245,28 +21301,42 @@ class HMBVideoPickerLibrary(DataNode):
     def _cancel_queued_picker_read(self, payload: Dict[str, Any], action_id: str) -> bool:
         workspace_uuid = _uuid_text(payload.get("picker_shot_uuid") or payload.get("workspace_uuid"))
         if not workspace_uuid:
-            return False
-        with self._hmb_read_queue_lock:
-            target_action = _clean(payload.get("target_action_id"))
-            own_receipt = self._hmb_read_requests.get(workspace_uuid, {})
-            wrong_action = bool(target_action and target_action not in {
-                _clean(own_receipt.get("action_id")), _clean(own_receipt.get("operation_action_id"))})
-            queued = next((job for job in self._hmb_read_queue if job["workspace_uuid"] == workspace_uuid), None)
-            running_workspace = next((key for key, entry in self._hmb_read_requests.items()
-                                      if entry.get("status") == "running"), "")
-            if wrong_action or (queued is None and running_workspace and running_workspace != workspace_uuid):
-                state = self._picker_state()
-                state["backend_ack_action_id"] = action_id
-                self._write_state(state)
+            # Never fall back to an unscoped stop for a malformed scoped request.
+            return "picker_shot_uuid" in payload or "workspace_uuid" in payload
+        target_action = _clean(payload.get("target_action_id"))
+        process = None
+        try:
+            with self._hmb_read_queue_lock:
+                receipt = self._hmb_read_requests.get(workspace_uuid, {})
+                read_id = _clean(receipt.get("operation_action_id"))
+                matches = not target_action or target_action in {_clean(receipt.get("action_id")), read_id}
+                queued = next((job for job in self._hmb_read_queue if job["workspace_uuid"] == workspace_uuid), None)
+                if matches and queued is not None:
+                    self._hmb_read_queue.remove(queued)
+                    self._publish_picker_read_receipt(queued, "cancelled", "This Shot's queued READ was cancelled; existing outputs were preserved.")
+                elif (matches and read_id and receipt.get("status") in {"queued", "running"}
+                      and not receipt.get("cancel_requested")):
+                    # A dequeued job may still be validating its scene before
+                    # reservation. Keep its stop request across that gap.
+                    with self._hmb_operation_control_lock:
+                        self._hmb_read_requests = {**self._hmb_read_requests, workspace_uuid:
+                            {**receipt, "cancel_requested": True}}
+                        if self._hmb_pending_operation_id == read_id:
+                            self._hmb_cancel_requested.set()
+                            process = self._hmb_active_process
+                elif not target_action and not self._hmb_read_queue_running:
+                    return False
+                # Never let a late scoped READ stop reach the generic cancellation
+                # path, which could terminate an unrelated operation or tool.
+                with self._hmb_catalog_state_commit():
+                    state = self._picker_state()
+                    state["backend_ack_action_id"] = action_id
+                    self._write_state(state)
                 return True
-            if queued is None:
-                return False
-            self._hmb_read_queue.remove(queued)
-            self._publish_picker_read_receipt(queued, "cancelled", "This Shot's queued READ was cancelled; existing outputs were preserved.")
-            state = self._picker_state()
-            state["backend_ack_action_id"] = action_id
-            self._write_state(state)
-            return True
+        finally:
+            if process is not None:
+                # Waiting on a native process cannot block other Shots' ACKs.
+                _terminate_process(process)
 
     def _canvas_drop_context(self, payload: dict) -> tuple[dict, dict, Optional[tuple[str, str]]]:
         state = self._picker_state()
@@ -21908,7 +21978,11 @@ class HMBVideoPickerLibrary(DataNode):
             reserved = False
             with self._hmb_operation_control_lock:
                 if not self._hmb_pending_operation_id and not self._hmb_process_lock.locked():
-                    self._hmb_cancel_requested.clear()
+                    receipt = self._hmb_read_requests.get(payload.get("picker_shot_uuid"), {}) if _read_dispatched else {}
+                    if receipt.get("operation_action_id") == action_id and receipt.get("cancel_requested"):
+                        self._hmb_cancel_requested.set()
+                    else:
+                        self._hmb_cancel_requested.clear()
                     self._hmb_pending_operation_id = action_id
                     reserved = True
             if not reserved:
@@ -23926,8 +24000,8 @@ class HMBVideoPickerLibrary(DataNode):
             "apply_marker_shaders": False,
             "apply_original_lambert_override": True,
             **(_job_marker_catalog_fields() if cache_fields.get("original_color_bindings") else {}),
-            **({"original_color_bindings": cache_fields["original_color_bindings"]}
-               if cache_fields.get("original_color_bindings") else {}),
+            **{k: cache_fields[k] for k in ("original_color_bindings", "original_hidden_paths") if k in cache_fields},
+            **({"hidden_mesh_identities": _picker_hidden_mesh_identities(state)} if cache_fields.get("original_hidden_paths") else {}),
             "original_material_pass_sources": list(ORIGINAL_MATERIAL_PASS_SOURCES),
             "original_material_override_profile": (
                 ORIGINAL_MATERIAL_OVERRIDE_PROFILE
@@ -24081,8 +24155,8 @@ class HMBVideoPickerLibrary(DataNode):
             validation_errors.append("Original body/eye material profile")
         if _clean(runner_sidecar.get("original_contact_shadow_profile")) != ORIGINAL_CONTACT_SHADOW_PROFILE:
             validation_errors.append("Original contact shadow profile")
-        if runner_sidecar.get("original_color_bindings", []) != cache_fields.get("original_color_bindings", []):
-            validation_errors.append("Original solid color assignments")
+        if not _original_selections_confirmed(runner_sidecar, cache_fields):
+            validation_errors.append("Original color, pattern or visibility assignments")
         runner_material_report = (
             dict(runner_sidecar.get("original_material_override_report"))
             if isinstance(
@@ -24777,6 +24851,8 @@ class HMBVideoPickerLibrary(DataNode):
         }
         if role == "original":
             job.update(_original_color_fields(state))
+            if job.get("original_hidden_paths"):
+                job["hidden_mesh_identities"] = _picker_hidden_mesh_identities(state)
             job.update(apply_original_lambert_override=True,
                        original_material_override_profile=ORIGINAL_MATERIAL_OVERRIDE_PROFILE,
                        original_contact_shadow_profile=ORIGINAL_CONTACT_SHADOW_PROFILE,
@@ -24800,6 +24876,25 @@ class HMBVideoPickerLibrary(DataNode):
     ) -> Dict[str, tuple[Path, Dict[str, Any]]]:
         self._assert_operation_current(context, "Maya Snapshot launch")
         batch = len(jobs) > 1
+
+        def capture_separately(*, retry: bool) -> Dict[str, tuple[Path, Dict[str, Any]]]:
+            isolated = {}
+            for role, row in jobs.items():
+                # A retry cannot share even apparently successful batch artifacts.
+                single = _rebase_capture_payload(row, job_folder, job_folder / "isolated") if retry else row
+                isolated.update(self._run_maya_snapshot_jobs(
+                    {role: single}, scene_path, state, job_folder, log_path, mayabatch, context))
+            return isolated
+
+        original = jobs.get("original", {})
+        if batch and (original.get("original_hidden_paths")
+                      or _world_pattern_preflight(original.get("original_color_bindings", []))):
+            # Maya 2027 VP2 can crash on a later pass even after the scene's
+            # material and visibility undo checks succeed. Keep one atomic
+            # publication but give these passes independent viewport state.
+            with log_path.open("a", encoding="utf-8") as log:
+                log.write("Isolating Maya Snapshot passes for Original patterns or visibility.\n")
+            return capture_separately(retry=False)
         if batch:
             job = {
                 "operation": "snapshot_batch", "scene_path": str(scene_path),
@@ -24843,13 +24938,7 @@ class HMBVideoPickerLibrary(DataNode):
             retry_isolated = True
         self._assert_operation_current(context, "Maya Snapshot completion")
         if batch and (retry_isolated or _maya_native_crash(return_code)):
-            # Discard every batch artifact, including apparently successful siblings.
-            isolated = {}
-            for role, row in jobs.items():
-                single = _rebase_capture_payload(row, job_folder, job_folder / "isolated")
-                isolated.update(self._run_maya_snapshot_jobs(
-                    {role: single}, scene_path, state, job_folder, log_path, mayabatch, context))
-            return isolated
+            return capture_separately(retry=True)
         result = _read_json(result_path) if result_path.is_file() else {}
         if return_code not in (0, None) or not result.get("ok"):
             raise _maya_native_result_error(result, f"Maya did not complete the requested Snapshot. See {log_path}")
@@ -24912,8 +25001,8 @@ class HMBVideoPickerLibrary(DataNode):
             if len(sidecar.get("markers") or []) != len(bindings):
                 raise RuntimeError("Mask Snapshot did not retain the requested Color Assignment.")
         elif role == "original":
-            if sidecar.get("original_color_bindings", []) != job.get("original_color_bindings", []):
-                raise RuntimeError("Original Snapshot did not confirm the requested solid colors.")
+            if not _original_selections_confirmed(sidecar, job):
+                raise RuntimeError("Original Snapshot did not confirm the requested colors, patterns and visibility.")
             if _clean(sidecar.get("original_material_override_profile")) != ORIGINAL_MATERIAL_OVERRIDE_PROFILE or not _original_material_report_is_valid(sidecar.get("original_material_override_report"), allow_legacy=False):
                 raise RuntimeError("Original Snapshot did not verify neutral body, usable AIPicker_SET and AIPickerM_SET materials, and original shader restoration.")
             if _clean(sidecar.get("original_contact_shadow_profile")) != ORIGINAL_CONTACT_SHADOW_PROFILE:
@@ -27400,8 +27489,8 @@ class HMBVideoPickerLibrary(DataNode):
         ):
             raise RuntimeError(f"Blender {prefix or 'color'} sidecar disagrees with READ or the accepted job.")
         if not prefix:
-            if sidecar.get("original_color_bindings", []) != job.get("original_color_bindings", []):
-                raise RuntimeError("Blender did not confirm the requested Original solid colors.")
+            if not _original_selections_confirmed(sidecar, job):
+                raise RuntimeError("Blender did not confirm the requested Original colors, patterns and visibility.")
             requested_pattern = marker_mode and any(
                 _clean(binding.get("color")) in {
                     _clean(item.get("name")) for item in MARKER_CATALOG["background"]
@@ -27409,14 +27498,18 @@ class HMBVideoPickerLibrary(DataNode):
                 }
                 for binding in job.get("bindings", []) if isinstance(binding, dict)
             )
+            original_patterns = not marker_mode and bool(_screen_space.active_patterns_from_bindings(
+                job.get("original_color_bindings", []), MARKER_CATALOG))
             expected_profile = (
-                "hmb_blender_eevee_world_patterns_v1" if requested_pattern
+                "hmb_blender_eevee_original_patterns_v1" if original_patterns
+                else "hmb_blender_eevee_world_patterns_v1" if requested_pattern
                 else "hmb_blender_workbench_flat_markers_v1" if marker_mode
                 else "hmb_blender_workbench_original_colors_v1" if job.get("original_color_bindings")
                 else "hmb_blender_workbench_midgray_v1"
             )
             expected_assignment = (
-                "blender_object_world_pattern_marker" if requested_pattern
+                "blender_original_world_patterns" if original_patterns
+                else "blender_object_world_pattern_marker" if requested_pattern
                 else "blender_object_solid_marker" if marker_mode
                 else "blender_original_solid_colors" if job.get("original_color_bindings")
                 else "blender_original_neutral_grayscale"
@@ -27539,7 +27632,7 @@ class HMBVideoPickerLibrary(DataNode):
                 cache_valid = (
                     _clean(cached.get("schema")) == "hmb-blender-original-cache-v1"
                     and _clean(cached.get("cache_identity_sha256")) == identity_hash
-                    and cached.get("original_color_bindings", []) == original_colors.get("original_color_bindings", [])
+                    and _original_selections_confirmed(cached, original_colors)
                     and _scene_path_key(cached.get("video_path")) == _scene_path_key(target_video)
                     and _is_structurally_valid_mp4(target_video)
                 )

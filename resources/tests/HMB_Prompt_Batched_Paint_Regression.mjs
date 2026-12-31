@@ -33,7 +33,7 @@ try{
  globalThis.window={getComputedStyle(){events.push('computed:shell');return {paddingBottom:'8px',borderBottomWidth:'2px'};}};
  const measured=widget.hmbMeasurePromptHostHeights(host);
  assert.deepEqual([...measured.heights].map(([el,height])=>[el.name,height]),[['host',1102],['inner',1132],['outer',1162]]);
- assert.equal(events.filter(value=>value==='read:shell').length,2,'One scale/rect read pair for all wrappers.');
+ assert.equal(events.filter(value=>value==='read:shell').length,1,'Share one shell rectangle for scale and all wrapper heights.');
  assert.equal(events.filter(value=>value==='computed:shell').length,1);
  events.length=0;assert.equal(widget.hmbApplyDashboardHostSizing(host,{multi_shot_enabled:true}),true);
  const firstWrite=events.findIndex(value=>value.startsWith('write:'));
