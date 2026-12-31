@@ -142,13 +142,19 @@ try{
    return {rows,clicks};
  }),{rows:[0,0],clicks:['readback','folder-draft']});
  const layoutHeader=scopedPage.locator('#widget [data-sound-toggle-surface="header"]');
+ const activeCompactHostRules=()=>scopedPage.evaluate(()=>Array.from(document.styleSheets)
+   .flatMap(sheet=>Array.from(sheet.cssRules))
+   .filter(rule=>rule.selectorText?.includes('.react-flow__node')&&rule.selectorText.includes('[data-sound-view="compact"]')).length);
+ assert.equal(await activeCompactHostRules(),0,'Expanded Sound does not leave compact ancestor selectors active across the canvas.');
  await layoutHeader.dblclick({position:{x:45,y:20}});
  const compact=await allocation();
+ assert.equal(await activeCompactHostRules(),1,'Only the compact panel publishes its host sizing rule.');
  assert.equal(await scopedPage.locator('#widget .hmb-sound').getAttribute('data-sound-view'),'compact');
  assert.ok(compact['.react-flow__node']<expanded['.react-flow__node']-200);
  assert.equal(compact['#sibling'],34);assert.equal(compact['#measure'],40);
  await layoutHeader.dblclick({position:{x:45,y:20}});
  assert.deepEqual(await allocation(),expanded,'Reopening restores the saved node height without a black spacer.');
+ assert.equal(await activeCompactHostRules(),0,'Returning to expanded mode releases its compact host sizing rule.');
  // The native scroll layout can put the same row inside a fixed group or a scrolling body.
  for (const mode of ['fixed','scroll']) {
    await scopedPage.evaluate(mode=>{

@@ -167,16 +167,22 @@ try{
         el.querySelector('[data-picker-shot-load]').disabled, !!el.querySelector('[data-hmb-shot-check="true"]')];
     };
     const count=publications.length;
+    const observer=new MutationObserver(()=>{});
+    observer.observe(row(other),{attributes:true,attributeFilter:['data-render-locked']});
     send(5,[firstScope,other]);
+    const transitions=[observer.takeRecords().length];
     send(6,[other]);
     send(5,[firstScope,other]); // Late update from the running phase.
     const result=[snapshot(firstScope),snapshot(other)];
+    transitions.push(observer.takeRecords().length);
     send(7,[]);
-    result.push(snapshot(other),publications.length-count);
+    transitions.push(observer.takeRecords().length);
+    observer.disconnect();
+    result.push(snapshot(other),publications.length-count,transitions);
     send(8,[firstScope]);
     return result;
   });
-  assert.deepEqual(finish,[[ "false",false,false,true ],[ "true",true,true,false ],[ "false",false,false,false ],0]);
+  assert.deepEqual(finish,[[ "false",false,false,true ],[ "true",true,true,false ],[ "false",false,false,false ],0,[1,0,1]],"Apply each other-shot lock transition once");
   await page.evaluate(()=>controller.update(props({...initialPickerState,state_revision:10})));
   assert.match(await firstRow.innerText(),/로동중\.\.\. 수정불가/);
   await assertCheckedNumber('compact');
