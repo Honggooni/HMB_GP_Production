@@ -356,13 +356,22 @@ try {
   await dismiss();
   await setState({ ...bound, upload_projects:mybox.upload_projects }, 155);
   await open();
+  // A selected ImageAsset project is visible text. A legacy entry point with
+  // no manual edit intent can still use its original My Box copy contract.
+  assert.ok(await project.isHidden());
+  assert.equal(await picker.locator("[data-fixed-project]").textContent(),bound.project_display_name);
+  await dismiss();
+  await page.evaluate(async value=>{
+    const widget=await import("/widget.js");
+    const state=widget.hmbColorLUTState(value);
+    widget.hmbOpenLutShotPicker({container:document.getElementById("widget"),state,shots:[state.shot],
+      onUpload:selection=>{window.legacyCopy=selection.destination;}});
+  },{...bound,upload_projects:mybox.upload_projects});
   assert.equal(await project.locator('option[value="my-box"]').textContent(), "마이박스");
   await project.selectOption("my-box");
   assert.ok(await episode.isHidden());
-  const boundCopy = await submit("e201s001c001");
-  assert.equal(boundCopy.cut_destination, "my-box");
-  assert.deepEqual([boundCopy.state.project_id, boundCopy.state.shot.shot_uuid], [bound.project_id, bound.shot.shot_uuid],
-    "Private export does not detach the working shot");
+  await send.click();
+  assert.equal(await page.evaluate(()=>window.legacyCopy.cut_destination), "my-box");
   const admin = {...manual, upload_group_selectable:true, upload_group_status:'unassigned',
     upload_groups:[{id:'ungrouped',name:''},{id:'grp-seoul',name:'서울'},{id:'grp-gwangju',name:'광주'}], upload_group:{id:'ungrouped',name:''}};
   const owner = 'a'.repeat(64);
@@ -482,7 +491,9 @@ try {
   await send.dispatchEvent("click");
   assert.equal(await picker.locator("output").textContent(), draftName);
   assert.equal(await writes(), beforeProbe);
-  await setState(bound, 236);
+  const verifiedProject = {...bound,upload_picker_manual:true,manual_project:manual.manual_project,
+    upload_group:manual.upload_group,manual_episode:"e201",upload_episodes:["e201"]};
+  await setState(verifiedProject, 236);
   assert.equal(await probeNotice.textContent(), "");
   assert.equal(await picker.locator("[role=status]").textContent(), "");
   assert.ok(await send.isEnabled());
@@ -542,7 +553,7 @@ try {
   await dismiss();
   await open();
   assert.ok(await send.isDisabled(), "Reopening is allowed, but sign-in is still required");
-  await setState(bound, 262);
+  await setState(verifiedProject, 262);
   assert.ok(await send.isEnabled());
   await dismiss();
   assert.equal(await writes(),beforeDenied);
@@ -602,7 +613,11 @@ try {
   await setState(linked,300);
   await open();
   const pickerId = (await last("refresh_upload_projects")).picker_id;
-  const reply = {...linked,cgt_shots_picker_id:pickerId,cgt_shots_status:"ready",cgt_shots:jobs,
+  assert.ok(await send.isDisabled(),"Do not use previously verified source rights before the edit target is ready");
+  assert.ok(await episode.isDisabled(),"Do not discard a premature choice during host preparation");
+  const confirmed = {...linked,upload_picker_manual:true,manual_project:manual.manual_project,
+    upload_group:manual.upload_group,manual_episode:"e210",upload_episodes:["e208","e210"],upload_episodes_status:"partial"};
+  const reply = {...confirmed,cgt_shots_picker_id:pickerId,cgt_shots_status:"ready",cgt_shots:jobs,
     cgt_episodes:["e209","e210","e211"],upload_episodes:["e208","e210"]};
   assert.equal(await actionCount("refresh_cut_jobs"),oldReads,"Opening a bound picker already starts the CGT query");
   assert.equal(await shotDraft(),group210);
@@ -610,9 +625,9 @@ try {
   assert.equal(await picker.locator("footer b").textContent(),"1개 대표 · 3개 하위");
   assert.deepEqual((await shown()).sort(),singles);
   assert.ok(await grouped.first().locator("button").isEnabled(),"The parent can be removed without deleting its children");
-  await setState({...linked,cgt_shots_picker_id:pickerId,cgt_shots_status:"loading"},301);
+  await setState({...confirmed,cgt_shots_picker_id:pickerId,cgt_shots_status:"loading"},301);
   assert.match(await picker.locator("[data-jobs-status]").textContent(),/조회 중/);
-  await setState({...linked,cgt_shots_picker_id:pickerId,cgt_shots_status:"unavailable",cgt_shots:[]},302);
+  await setState({...confirmed,cgt_shots_picker_id:pickerId,cgt_shots_status:"unavailable",cgt_shots:[]},302);
   assert.match(await picker.locator("[data-jobs-status]").textContent(),/연결 실패/);
   assert.ok(await send.isEnabled(),"An unavailable display catalog does not invalidate a verified upload");
   await reload.click();
@@ -634,13 +649,14 @@ try {
   assert.ok(await send.isDisabled(),"Manual aggregate cannot hide duplicate constituents");
   await grouped.first().locator("input").fill("e210s223c001");
   await episode.selectOption("");
-  await setState({...reply,cgt_shots_status:"truncated"},304);
+  await setState({...reply,manual_episode:"",cgt_shots_status:"truncated"},306);
   assert.equal(await episode.inputValue(),"","Keep an explicit All filter on late updates");
   assert.equal(await grouped.first().locator("input").inputValue(),"e210s223c001","Preserve in-progress input before blur");
   assert.match(await picker.locator("[data-jobs-status]").textContent(),/일부/);
   await pick("e211s004c001__").click();
   assert.ok(await send.isDisabled(),"All does not permit mixed-episode submission");
   await episode.selectOption("e211");
+  await setState({...reply,manual_episode:"e211"},310);
   assert.deepEqual(await shown(),["e211s004c001__"]);
   assert.ok(await send.isDisabled(),"Selecting an episode does not silently rename another episode's draft");
   await clearAll.click();
@@ -650,17 +666,17 @@ try {
   assert.equal(await shotDraft(),"e211_custom","An unnumbered name carries the selected episode");
   await clearAll.click();
   await pick("e211s004c001__").click();
-  await setState(reply,305);
+  await setState({...reply,manual_episode:"e211"},311);
   assert.equal(await episode.inputValue(),"e211");
   assert.equal(await writes(),beforeEdit);
   const renamed = await submit("e211s004c001");
   assert.equal(renamed.state.shot.shot_uuid,shot2.shot_uuid);
   assert.equal(renamed.state.shot.name,group210);
-  assert.equal(renamed.expected_upload_target,undefined);
+  assert.deepEqual(renamed.expected_upload_target,{group_id:"grp-fixture",project_id:"superwings12",episode:"e211"});
   assert.equal(renamed.state.cgt_shots,undefined,"Transient CGT data must never enter persisted state or export commands");
-  await setState(linked,310);
+  await setState(linked,315);
   await open();
-  await setState({...linked,cgt_shots_picker_id:pickerId,cgt_shots:jobs,cgt_shots_status:"ready"},311);
+  await setState({...linked,cgt_shots_picker_id:pickerId,cgt_shots:jobs,cgt_shots_status:"ready"},316);
   assert.equal(await episode.locator('option[value="e211"]').count(),0,"Ignore replies for the previous dialog");
   assert.equal(await shotDraft(),group210);
   await dismiss();
@@ -741,34 +757,85 @@ try {
   const first = await last("refresh_upload_projects");
   assert.deepEqual([first.manual_edit,first.cut_scope,first.cut_index],[true,"all",0]);
   assert.ok(await send.isDisabled(),"Wait for authorization before sending");
+  const currentProject = picker.locator("[data-fixed-project]");
+  const measure = () => picker.evaluate(el=>[".heading",".filters","[data-episode]","thead","footer"].map(selector=>{
+    const box = el.querySelector(selector).getBoundingClientRect();
+    return [box.left,box.top,box.width,box.height];
+  }));
+  const initialLayout = await measure();
+  assert.ok(await currentProject.isVisible());
+  assert.equal(await currentProject.textContent(),linked.project_display_name);
+  assert.ok(await project.isHidden());
+  assert.ok(await groups.isHidden());
   const openedEdit = {...editUpload,upload_picker_manual:true,manual_project:manual.manual_project,
-    manual_episode:"e210",upload_episodes:["e210","e211"],upload_group_selectable:true,upload_groups:admin.upload_groups,
+    manual_episode:"e210",upload_episodes:["e210","e211","e212"],upload_episodes_status:"partial",
+    upload_group_selectable:true,upload_groups:admin.upload_groups,
     upload_group:seoul.upload_group,upload_group_status:"confirmed",web_upload:{enabled:true,phase:"ready"}};
-  await setState({...openedEdit,cgt_shots_picker_id:first.picker_id,cgt_shots:jobs,cgt_shots_status:"ready"},363);
-  assert.equal(await actionCount("refresh_cut_jobs"),readsBeforePicker,"Bound to Only handoff reuses the opening query");
+  const hydrated = {...openedEdit,cgt_shots_picker_id:first.picker_id,cgt_shots:jobs,cgt_shots_status:"ready",
+    cgt_episodes:["e210","e211"]};
+  await setState(hydrated,363);
+  assert.equal(await actionCount("refresh_cut_jobs"),readsBeforePicker,"No duplicate initial query");
   assert.ok(await send.isEnabled());
-  assert.ok(await project.isEnabled());
-  assert.ok(await groups.isVisible());
+  assert.ok(await project.isHidden());
+  assert.ok(await groups.isHidden());
+  assert.equal(await currentProject.textContent(),linked.project_display_name);
   assert.equal(await episode.inputValue(),"e210");
   assert.equal(await shotDraft(),group210);
-  await groups.selectOption("grp-gwangju");
-  assert.equal((await last("select_upload_group")).group_id,"grp-gwangju");
-  assert.ok(await send.isDisabled());
-  const changedGroup = {...openedEdit,upload_group:{id:"grp-gwangju",name:"광주"},
-    manual_project:{},manual_episode:"",upload_episodes:[]};
-  await setState(changedGroup,366);
-  await project.selectOption("katuri8");
-  assert.equal((await last("select_upload_project")).project_id,"katuri8");
-  const changedProject = {...changedGroup,manual_project:katuri.manual_project,upload_episodes:["e211"]};
-  await setState(changedProject,369);
+  assert.deepEqual(await measure(),initialLayout,"Project, filter and header positions are fixed from the first frame");
+  const episodeRefreshes = await actionCount("refresh_upload_episodes");
+  const readsBeforeEcho = await page.evaluate(()=>window.commands.length);
+  await episode.focus();
+  const echoes = await picker.evaluate(async el=>{
+    const q = selector=>el.querySelector(selector);
+    const active = q("[data-episode]"), firstRow = q("tbody tr"), firstOption = active.options[1];
+    const full = window.state, compact = {...full};
+    for (const key of ["upload_picker_manual","cgt_shots_picker_id","cgt_shots","cgt_shots_status","cgt_episodes"])
+      delete compact[key];
+    const mutations = [];
+    const observer = new MutationObserver(records=>mutations.push(...records));
+    observer.observe(el,{childList:true,subtree:true,attributes:true,characterData:true});
+    const geometry = () => [el,q(".heading"),q(".filters"),active,q("thead"),q("footer")].map(item=>{
+      const r=item.getBoundingClientRect();
+      return [r.top,r.left,r.width,r.height];
+    });
+    const baseline = JSON.stringify(geometry());
+    let shifts=0,focusLosses=0;
+    for(let i=0;i<50;i++){
+      window.state=i%2 ? full : compact;
+      window.controller.update(window.props());
+      await Promise.resolve();
+      if (document.activeElement!==active) focusLosses++;
+      if (JSON.stringify(geometry())!==baseline) shifts++;
+    }
+    observer.disconnect();
+    return {mutations:mutations.length,shifts,focusLosses,
+      retained:active.options[1]===firstOption && q("tbody tr")===firstRow};
+  });
+  assert.deepEqual(echoes,{mutations:0,shifts:0,focusLosses:0,retained:true});
+  assert.equal(await page.evaluate(()=>window.commands.length),readsBeforeEcho,"Focus and host echoes do not restart CGT");
+  await reload.click();
+  assert.equal(await actionCount("refresh_cut_jobs"),readsBeforePicker+1);
+  assert.equal((await last("refresh_cut_jobs")).manual_refresh,true);
+  assert.equal(await actionCount("refresh_upload_episodes"),episodeRefreshes+1);
+  await setState({...hydrated,cgt_shots_status:"loading",cgt_shots:[]},364);
+  assert.deepEqual(await measure(),initialLayout);
+  await setState(hydrated,365);
+  const episodesBefore = await actionCount("select_upload_episode");
+  await episode.selectOption("e212");
+  await episode.selectOption("e210");
   await episode.selectOption("e211");
-  const chooseEpisode = await last("select_upload_episode");
-  assert.deepEqual([chooseEpisode.project_id,chooseEpisode.group_id,chooseEpisode.episode],["katuri8","grp-gwangju","e211"]);
+  assert.equal(await actionCount("select_upload_episode"),episodesBefore+1);
   assert.ok(await send.isDisabled());
-  const changedEpisode = {...changedProject,manual_episode:"e211",cgt_shots_picker_id:first.picker_id,
-    cgt_shots:jobs.filter(j=>j.episode==="e211"),cgt_shots_status:"ready"};
+  await setState({...hydrated,manual_episode:"e212"},368);
+  assert.equal(await episode.inputValue(),"e211","A late reply cannot restore an earlier episode");
+  assert.equal(await actionCount("select_upload_episode"),episodesBefore+2);
+  const chooseEpisode = await last("select_upload_episode");
+  assert.deepEqual([chooseEpisode.project_id,chooseEpisode.group_id,chooseEpisode.episode],["superwings12","grp-seoul","e211"]);
+  const changedEpisode = {...hydrated,manual_episode:"e211"};
   await setState(changedEpisode,372);
-  assert.equal(await shotDraft(),group210,"Keep the editable draft through target changes");
+  assert.equal(await shotDraft(),group210,"Keep the editable draft through episode changes");
+  assert.equal(await actionCount("refresh_cut_jobs"),readsBeforePicker+1);
+  assert.deepEqual(await measure(),initialLayout);
   assert.ok(await send.isDisabled(),"Do not send the old e210 name to e211");
   await clearAll.click();
   await pick("e211s004c001__").click();
@@ -777,7 +844,7 @@ try {
   await send.evaluate(btn=>{btn.click();btn.click()});
   assert.equal(await writes(),uploadCount+1);
   const editRequest = await last("export_upload");
-  assert.deepEqual(editRequest.expected_upload_target,{group_id:"grp-gwangju",project_id:"katuri8",episode:"e211"});
+  assert.deepEqual(editRequest.expected_upload_target,{group_id:"grp-seoul",project_id:"superwings12",episode:"e211"});
   assert.deepEqual([editRequest.picker_id,editRequest.manual_edit,editRequest.cut_scope,editRequest.cut_name],
     [first.picker_id,true,"all","e211s004c001__"]);
   assert.deepEqual([editRequest.state.shot.shot_uuid,editRequest.state.shot.name,editRequest.state.project_id],
@@ -786,7 +853,7 @@ try {
   assert.equal(await picker.count(),0);
   assert.deepEqual(errors,[]);
   console.log(JSON.stringify({result:"PASS",uploadCancelStages:phases,singleUpload:true,boundPrivateCopy:true,onlyExplicitProject:true,filenamePreserved:true,
-    boundOnlyDestinationParity:true,manualEditTarget:true,uploadTimelineWithoutPrimary:true,
+    linkedProjectFixed:true,echoes,rapidEpisodeChange:true,manualEditTarget:true,uploadTimelineWithoutPrimary:true,
     localTimelineWithoutPrimary:true,localClipNoBroker:true,localFeedback:true,
     editableBoundAndOnlyGroups:true,cgtEpisodeUnion:true,cgtRetry:true,pickerScopedCGT:true,noMixedEpisodes:true,
     oneClickOneCommand:true,staleConfirmationRejected:true,immediateCodecSwitchWithoutHostEcho:true,

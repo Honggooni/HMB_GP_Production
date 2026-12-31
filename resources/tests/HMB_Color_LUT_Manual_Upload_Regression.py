@@ -316,7 +316,9 @@ class ManualLUTRegression(unittest.TestCase):
         self.enterContext(mock.patch.object(self.node, "_upload_graph_context",
                                             side_effect=AssertionError("No Generator task required for an edit")))
         self.send_edit("refresh_upload_projects", picker_open=True, manual_edit=True, cut_scope="all")
-        self.assertTrue(self.node.publish_update_to_parameter.call_args.args[1]["upload_picker_manual"])
+        for view in (self.node.get_parameter_value(target.UI), self.node.publish_update_to_parameter.call_args.args[1]):
+            self.assertTrue(view["upload_picker_manual"])
+            self.assertFalse(view["upload_group_selectable"])
         self.assertEqual(state["manual_project"], PROJECTS[0])
         self.assertEqual(self.node.get_parameter_value(target.UI)["upload_episodes"], ["e209", "e210"])
         self.assertFalse(self.node._upload_projection().get("source_blocked"))
@@ -330,26 +332,29 @@ class ManualLUTRegression(unittest.TestCase):
     def test_linked_timeline_only_upload_uses_chosen_only_destination_not_generator(self):
         state = self._open_linked_edit(timeline_only=True)
         original = copy.deepcopy(state)
-        dest = dict(group_id=self.gwangju, project_id="katuri8", episode="e202")
+        dest = dict(group_id=self.seoul, project_id="superwings12", episode="e209")
         self.send_edit("select_upload_group", group_id=self.gwangju)
+        self.assertEqual(self.node.get_parameter_value(target.UI)["upload_group"]["id"], self.seoul)
         self.send_edit("select_upload_project", group_id=self.gwangju, project_id="katuri8")
+        self.send_edit("select_upload_project", group_id=self.seoul, project_id="")
+        self.assertEqual(state["manual_project"], PROJECTS[0])
         self.send_edit("select_upload_episode", **dest)
-        self.assertEqual(state["manual_episode"], "e202")
-        self.assertEqual(state["manual_project"], PROJECTS[1])
+        self.assertEqual(state["manual_episode"], "e209")
+        self.assertEqual(state["manual_project"], PROJECTS[0])
         self.assertTrue(self.node._upload_projection()["enabled"], self.node._upload_projection())
         def export(clips, destination, **options):
             return self.fixture.successful_export(clips[0]["path"], destination, state["settings"], **options)
         def receive(context, **kwargs):
-            return {**self.ack(context), "group_id": self.gwangju, "episode": "e202"}
+            return {**self.ack(context), "group_id": self.seoul, "episode": "e209"}
         with mock.patch("_hmb_color_lut.export_timeline", side_effect=export) as encode, \
              mock.patch.object(self.node, "_upload_request", side_effect=receive) as send:
-            self.send_edit("export_upload", cut_scope="all", cut_name="e202_s219c001-s221c001__",
+            self.send_edit("export_upload", cut_scope="all", cut_name="e209_s219c001-s221c001__",
                            manual_edit=True, expected_upload_target=dest)
             self.assertEqual(send.call_count, 1, (state["status"], self.node._upload_projection()))
             encode.assert_called_once()
             context = send.call_args.args[0]
             self.assertTrue(context["manual"])
-            self.assertEqual(context["file_name"], "e202_s219c001-s221c001__.mov")
+            self.assertEqual(context["file_name"], "e209_s219c001-s221c001__.mov")
             self.assertEqual(context["artifact"], "export")
             self.assertFalse({"source_task_id", "channel_uuid", "shot_uuid"} & set(context))
             self.assertEqual({k: context[k] for k in dest}, dest)
@@ -357,6 +362,50 @@ class ManualLUTRegression(unittest.TestCase):
         for key in ("shot", "source", "project", "project_id", "settings"):
             self.assertEqual(state[key], original[key])
         self.assertFalse(any("/tasks/" in path for path in self.group_requests))
+
+    def test_linked_edit_cgt_only_refreshes_on_explicit_request(self):
+        with mock.patch("_hmb_cgt.catalog", return_value=BoundPickerCGTRegression.snapshot()) as catalog:
+            self._open_linked_edit()
+            catalog.assert_called_once_with("superwings12", cancel=mock.ANY)
+            self.send_edit("refresh_cut_jobs")
+            self.send_edit("select_upload_episode", group_id=self.seoul, project_id="superwings12", episode="e209")
+            self.send_edit("refresh_cut_jobs", manual_refresh=False)
+            self.send_edit("refresh_cut_jobs")
+            catalog.assert_called_once()
+            self.send_edit("refresh_cut_jobs", manual_refresh=True)
+            self.send_edit("refresh_cut_jobs")
+            self.assertEqual(catalog.call_args_list, [mock.call("superwings12", cancel=mock.ANY)] * 2)
+
+    def test_linked_edit_closes_on_image_asset_project_change(self):
+        state = self._open_linked_edit()
+        dest = dict(group_id=self.seoul, project_id="superwings12", episode="e209")
+        self.send_edit("select_upload_episode", **dest)
+        self.node._command(dict(id="pending-cgt", action="refresh_cut_jobs", picker_id="edit", manual_refresh=True))
+        with mock.patch.object(target, "_lut_cgt_shots") as cgt, mock.patch.object(self.node, "_run_command") as encode:
+            self.node._hmb_follow_image_asset_project(PROJECTS[1])
+            self.fixture.drain()
+            self.send_edit("refresh_upload_projects", picker_open=True, manual_edit=True, cut_scope="all")
+            self.send_edit("export_upload", cut_scope="all", manual_edit=True,
+                           cut_name="e209s219c001__", expected_upload_target=dest)
+            cgt.assert_not_called()
+            encode.assert_not_called()
+        self.assertFalse(self.node._upload_picker_open)
+        self.assertIsNone(self.node._picker_edit)
+        self.assertFalse(self.node.get_parameter_value(target.UI).get("upload_picker_manual"))
+        self.assertEqual(state["project_id"], "katuri8")
+
+    def test_only_picker_keeps_group_project_and_episode_selection(self):
+        self.enable_company_groups(destination=True)
+        self.send_edit("refresh_upload_projects", picker_open=True)
+        self.assertTrue(self.node.get_parameter_value(target.UI)["upload_group_selectable"])
+        self.send_edit("select_upload_group", group_id=self.gwangju)
+        self.send_edit("select_upload_project", group_id=self.gwangju, project_id="katuri8")
+        self.send_edit("select_upload_episode", group_id=self.gwangju, project_id="katuri8", episode="e202")
+        view = self.node.get_parameter_value(target.UI)
+        self.assertEqual(view["upload_group"]["id"], self.gwangju)
+        self.assertEqual(view["manual_project"], PROJECTS[1])
+        self.assertEqual(view["manual_episode"], "e202")
+        self.assertTrue(view["web_upload"]["enabled"])
 
     def test_linked_same_title_reuses_only_route_and_rechecks_grants(self):
         state = self._open_linked_edit()
