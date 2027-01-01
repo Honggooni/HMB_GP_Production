@@ -278,7 +278,7 @@ def validate_shot_hierarchy_routing(binding: Any, routing: Mapping[str, Any]) ->
         raise ValueError("다른 라이브러리의 샷 구성을 적용할 수 없습니다.")
     for slot, name in hierarchy_derived_names(binding).items():
         if slot not in rows or rows[slot].get("name") != name:
-            raise ValueError("묶음에 연결된 샷은 연필의 샷 구성에서 수정·해제하세요.")
+            raise ValueError("묶음에 연결된 샷은 ± Shot에서 수정·해제하세요.")
     return binding
 
 
@@ -303,9 +303,13 @@ def rebase_shot_hierarchy_edit(state: Mapping[str, Any], request: Any) -> dict[s
     name, slot, group, project, publisher, account or source identity.
     """
     fields = {"schema", "version", "expected_generation", "expected_binding_revision", "removed_member_ids", "binding"}
-    if (not isinstance(request, dict) or set(request) not in (fields, fields | {"expected_structure"})
+    optional = "expected_structure"
+    if isinstance(request, dict) and request.get("version") == 2:
+        fields.update({"expected_structure", "removed_shot_uuids", "removed_shot_revisions"})
+        optional = "ordered_shot_uuids"
+    if (not isinstance(request, dict) or set(request) not in (fields, fields | {optional})
             or request.get("schema") != SHOT_HIERARCHY_REQUEST_SCHEMA
-            or type(request.get("version")) is not int or request["version"] != 1):
+            or type(request.get("version")) is not int or request["version"] not in (1, 2)):
         raise ValueError("샷 구성 요청이 올바르지 않습니다.")
     if "expected_structure" not in request:
         return request
@@ -330,8 +334,52 @@ def rebase_shot_hierarchy_edit(state: Mapping[str, Any], request: Any) -> dict[s
     return command
 
 
+def _redistribute_shots(result, request, old_members, binding):
+    """Retire only explicitly confirmed owners. Never infer deletion from absence."""
+    routing = result["shot_routing"]
+    original = routing["shots"]
+    available = {shot["shot_uuid"]: shot for shot in original}
+    removed = request["removed_shot_uuids"]
+    revisions = request["removed_shot_revisions"]
+    if (not isinstance(removed, list) or not all(isinstance(uid, str) for uid in removed)
+            or len(set(removed)) != len(removed) or not isinstance(revisions, dict)
+            or set(removed) != set(revisions) or not set(removed) <= available.keys()
+            or any(type(revisions[uid]) is not int or revisions[uid] != available[uid].get("revision", 0)
+                   for uid in removed)):
+        raise ValueError("삭제할 샷이 변경되었습니다. 샷 구성을 다시 확인하세요.")
+    deleted = set(removed)
+    slots = {m["gp_shot_uuid"] for m in binding["members"]}
+    detached = {old_members[key]["gp_shot_uuid"] for key in request["removed_member_ids"]}
+    if not detached <= deleted or slots & deleted:
+        raise ValueError("선택 해제한 샷과 삭제할 샷이 다릅니다.")
+    rows = [shot for shot in original if shot["shot_uuid"] not in deleted]
+    if not rows and not slots:
+        raise ValueError("마지막 샷은 선택 해제할 수 없습니다.")
+    active = routing.get("active_shot_uuid")
+    if active in deleted:
+        index = original.index(available[active])
+        following = next((s for s in original[index + 1:] if s["shot_uuid"] not in deleted), None)
+        routing["active_shot_uuid"] = ((following or rows[-1])["shot_uuid"] if rows
+                                       else binding["members"][0]["gp_shot_uuid"])
+    routing["shots"] = rows
+    # Shared selections and Image Bash instances have independent owners.
+    orphaned = {uid for key in deleted for uid in available[key].get("selected_source_uids", [])}
+    orphaned.difference_update(uid for row in rows for uid in row.get("selected_source_uids", []))
+    orphaned.difference_update(item["source_uid"] for item in (result.get("image_bash_workspace") or {}).get("instances", []))
+    if orphaned:
+        assets = result.get("assets", [])
+        for asset in assets:
+            if asset.get("source_uid") in orphaned:
+                asset.update(selected=False, selection_order=0)
+        selected = sorted((a for a in assets if a.get("selected")), key=lambda a: a.get("selection_order") or float("inf"))
+        for order, asset in enumerate(selected, 1):
+            asset["selection_order"] = order
+        if isinstance(result.get("status"), dict):
+            result["status"]["selected_count"] = len(selected)
+
+
 def apply_shot_hierarchy_edit(state: Mapping[str, Any], request: Any) -> dict[str, Any]:
-    """Pure, atomic transaction. Existing native slots and their media survive."""
+    """Legacy edits detach. A confirmed manager edit also compacts execution slots."""
     request = rebase_shot_hierarchy_edit(state, request)
     routing = state.get("shot_routing") or {}
     prior = validate_shot_hierarchy_routing(state.get("shot_hierarchy"), routing)
@@ -350,7 +398,7 @@ def apply_shot_hierarchy_edit(state: Mapping[str, Any], request: Any) -> dict[st
     removed = request["removed_member_ids"]
     if (not isinstance(removed, list) or any(not isinstance(key, str) for key in removed)
             or len(set(removed)) != len(removed) or set(removed) != set(old_members) - set(new_members)):
-        raise ValueError("연결 해제 항목을 명시적으로 확인하세요. 기존 실행 샷은 삭제되지 않습니다.")
+        raise ValueError("연결 해제 목록이 일치하지 않아 샷을 변경하지 않았습니다. 구성을 다시 확인하세요.")
     if prior and prior["project_identity"] != binding["project_identity"] and set(old_members) & set(new_members):
         raise ValueError("이전 프로젝트의 연결을 먼저 모두 해제하세요. 수동 ID는 다른 프로젝트로 옮기지 않습니다.")
     for key, old in old_members.items():
@@ -363,29 +411,55 @@ def apply_shot_hierarchy_edit(state: Mapping[str, Any], request: Any) -> dict[st
             if any(old.get(field) != new_members[key].get(field)
                    for field in ("source_name", "canonical_name")):
                 raise ValueError("CGT에서 선택한 샷 이름은 직접 수정할 수 없습니다. 기존 이름을 유지하세요.")
-        # The complete final forest plus the explicit removal list proves
-        # every detach. Children are never silently removed with their parent;
-        # even explicitly unlinked rows retain their native execution slots.
     result = copy.deepcopy(dict(state))
+    redistribute = request["version"] == 2
+    if redistribute:
+        _redistribute_shots(result, request, old_members, binding)
     rows = result["shot_routing"]["shots"]
     by_slot = {row["shot_uuid"]: row for row in rows}
-    # Retain removed slots; only undo their derived group name. No execution
-    # owner, selected media, Prompt/Agent state or Task record is deleted.
+    positions = {}
+    if "ordered_shot_uuids" in request:
+        # Include unbound legacy slots and newly allocated members. Neither a
+        # missing UUID nor a duplicate may implicitly remove an existing owner.
+        ordered = request["ordered_shot_uuids"]
+        expected = by_slot.keys() | {row["gp_shot_uuid"] for row in binding["members"]}
+        if (not isinstance(ordered, list) or len(ordered) != len(expected)
+                or not all(isinstance(uid, str) for uid in ordered) or set(ordered) != expected):
+            raise ValueError("샷 순서는 변경 후 모든 샷을 한 번씩 포함해야 합니다.")
+        positions = {uid: number for number, uid in enumerate(ordered, 1)}
+        binding["members"].sort(key=lambda row: positions[row["gp_shot_uuid"]])
+        for index, member in enumerate(binding["members"], 1):
+            member["selection_order"] = index
+        if not rows:
+            result["shot_routing"]["active_shot_uuid"] = ordered[0]
+    # Old v1 clients still retain any unlinked rows with their canonical names.
     names = {row["gp_shot_uuid"]: row["canonical_name"] for row in prior.get("members", [])}
     names.update(hierarchy_derived_names(binding))
     additions = [row for row in binding["members"] if row["gp_shot_uuid"] not in by_slot]
     if len(rows) + len(additions) > MAX_SHOTS:
         raise ValueError("기존 샷을 포함해 최대 5개입니다. 기존 샷 슬롯을 명시적으로 선택하세요.")
     for item in additions:
-        row = {"shot_uuid": item["gp_shot_uuid"], "number": len(rows) + 1,
+        row = {"shot_uuid": item["gp_shot_uuid"], "number": positions.get(item["gp_shot_uuid"], len(rows) + 1),
                "name": names[item["gp_shot_uuid"]], "name_is_custom": True, "revision": 0,
                "selected_source_uids": [], "media_count": 0, "metadata_sha256": "", "media_sha256": ""}
         rows.append(row); by_slot[row["shot_uuid"]] = row
-    for slot, name in names.items():
-        if slot in by_slot and (by_slot[slot]["name"] != name or not by_slot[slot].get("name_is_custom")):
-            by_slot[slot].update(name=name, name_is_custom=True, revision=int(by_slot[slot].get("revision", 0)) + 1)
-    # Reconfirmation of an unchanged forest is a no-op, including revisions.
-    same = prior and all(binding.get(key) == prior.get(key) for key in binding if key != "revision")
+    if positions:
+        rows[:] = [by_slot[uid] for uid in request["ordered_shot_uuids"]]
+    for number, row in enumerate(rows, 1):
+        slot = row["shot_uuid"]
+        moved = redistribute and row.get("number") != number
+        renamed = slot in names and (row["name"] != names[slot] or not row.get("name_is_custom"))
+        if moved:
+            row.update(number=number, media_count=0, metadata_sha256="", media_sha256="")
+            if not row.get("name_is_custom"):
+                row["name"] = f"Shot {number}"
+        if renamed:
+            row.update(name=names[slot], name_is_custom=True)
+        if moved or renamed:
+            row["revision"] = int(row.get("revision", 0)) + 1
+    # The hierarchy alone omits unbound legacy rows, which may also move.
+    same = (prior and all(binding.get(key) == prior.get(key) for key in binding if key != "revision")
+            and [row["shot_uuid"] for row in rows] == [row["shot_uuid"] for row in routing["shots"]])
     if same:
         return copy.deepcopy(dict(state))
     result["shot_routing"]["generation"] += 1
@@ -564,11 +638,28 @@ def _claim_routing_flow(flow_name: str) -> Iterator[bool]:
 class _ReconcileResult(dict[str, Any]):
     """Publicly dict-compatible result with private scheduler coverage."""
 
-    __slots__ = ("_covered_node_ids",)
+    __slots__ = ("_covered_node_ids", "_catalog_delivered")
 
-    def __init__(self, *args: Any, covered_node_ids: Iterable[int] = (), **kwargs: Any) -> None:
+    def __init__(self, *args: Any, covered_node_ids: Iterable[int] = (), catalog_delivered=False, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._covered_node_ids = frozenset(covered_node_ids)
+        self._catalog_delivered = catalog_delivered
+
+
+def _accepted_redistribution(recipient: ShotSubscription, snapshot: dict[str, Any]) -> bool:
+    """A callback can decline an older generation without raising."""
+    target = recipient.node
+    if recipient.kind == KIND_PROMPT:
+        # Prompt stores a filtered choice list and the full publisher watermark.
+        asset = target._hmb_prompt_selector_state().get("image_asset") or {}
+        stamp = asset.get("shot_catalog_routing") or {}
+        return all(stamp.get(key) == snapshot[key] for key in (
+            "publisher_instance_uuid", "channel_uuid", "generation", "metadata_sha256"))
+    if recipient.kind == KIND_SOUND:
+        return target._state_sound.get("shot_catalog") == snapshot
+    if recipient.kind == KIND_COLOR_LUT:
+        return target._hmb_color_lut_state.get("shot_catalog") == snapshot
+    return getattr(target, "_hmb_shot_catalog_snapshot", None) == snapshot
 
 
 def _clean(value: Any, limit: int = 512) -> str:
@@ -864,6 +955,21 @@ def shot_edit_locks(node: Any, *, prompt_document: bool = False) -> list[dict[st
 def assert_shot_editable(node: Any, channel_uuid: str, shot_uuid: str) -> None:
     if channel_uuid and shot_uuid and {"channel_uuid": channel_uuid, "shot_uuid": shot_uuid} in shot_edit_locks(node):
         raise ValueError("이 샷은 Generator에서 작업 중입니다. 작업 결과가 확인되면 수정할 수 있습니다.")
+
+
+def assert_shots_retirable(publisher: Any, channel_uuid: str, shot_uuids: frozenset[str]) -> None:
+    """Preflight the complete affected set (including renumbered survivors)."""
+    if not shot_uuids:
+        return
+    with _shot_edit_workflow(publisher):
+        _, nodes = _same_flow_nodes(publisher)
+        if any(item["channel_uuid"] == channel_uuid and item["shot_uuid"] in shot_uuids
+               for item in shot_edit_locks(publisher)):
+            raise ValueError("로동중... 수정불가")
+        for node in nodes:
+            check = getattr(node, "_hmb_assert_shots_retirable", None)
+            if callable(check) and not getattr(node, "_hmb_node_deleted", False):
+                check(channel_uuid, shot_uuids)
 
 
 def set_shot_edit_lock(
@@ -1551,7 +1657,9 @@ def _schedule_post_reconcile(node: Any, *, phase: str, after_load: bool = False)
             else:
                 clear_pending(current, code=f"{result_code}_retry_exhausted")
             return
-        if (
+        catalog_only = (pending.owner_token and result_code == "incomplete"
+                        and isinstance(result, _ReconcileResult) and result._catalog_delivered)
+        if not catalog_only and (
             not isinstance(result, dict)
             or not result.get("ok", False)
             or result_code != "ready"
@@ -1575,7 +1683,10 @@ def _schedule_post_reconcile(node: Any, *, phase: str, after_load: bool = False)
         except Exception:
             clear_pending(current)
             return
-        clear_pending(current, completed=True, code="ready")
+        if catalog_only:
+            clear_pending(current, code="catalog_delivered")
+        else:
+            clear_pending(current, completed=True, code="ready")
 
     # Inside the completed load coordinator the graph belongs to the current
     # loop. Resolve its first projection before a UI replay or save can publish
@@ -2759,6 +2870,7 @@ def reconcile_shot_routing(
             changed = 0
             failures: list[str] = []
             catalog_rejected_node_ids: set[int] = set()
+            missing_manager_prompts = 0
             duplicate_prompt_conflict = False
 
             # Workflow files create every node first and replay serialized
@@ -3031,6 +3143,12 @@ def reconcile_shot_routing(
                     item.node_name,
                 ),
             )
+            pending_catalogs = {
+                id(owner) for owner in nodes if not getattr(owner, "_hmb_node_deleted", False)
+                and (getattr(owner, "_hmb_shot_retirement", None)
+                     or getattr(owner, "_hmb_redistribution_token", None) is not None)
+            }
+            redistributing = node is media_publisher and not _allow_unready_cleanup and id(node) in pending_catalogs
             for source in unique_image_sources:
                 snapshot_getter = getattr(source.node, "_hmb_shot_routing_catalog", None)
                 if not callable(snapshot_getter):
@@ -3045,6 +3163,27 @@ def reconcile_shot_routing(
                     != source.channel_uuid
                 ):
                     continue
+                retirement = getattr(source.node, "_hmb_shot_retirement", None)
+                verifying = id(source.node) in pending_catalogs
+                if verifying and not source.node._hmb_redistribution_matches(snapshot):
+                    failures.append("Shot redistribution received a stale ImageAsset catalog.")
+                    continue
+                retired = frozenset()
+                if retirement:
+                    # Never retire a live owner during an old or rolled-back publication.
+                    shots = snapshot.get("shots")
+                    if (retirement[0] != source.channel_uuid or not isinstance(shots, list) or not shots
+                            or any(not isinstance(s, dict) or not s.get("shot_uuid")
+                                   or s["shot_uuid"] in retirement[1] for s in shots)):
+                        continue
+                    retired = retirement[1]
+                    # A rejected consumer can still own the old page on retry.
+                    try:
+                        assert_shots_retirable(source.node, source.channel_uuid, retired)
+                    except Exception as exc:
+                        failures.append(f"{source.node_name}: retirement_blocked: {_clean(exc, 256)}")
+                        continue
+                pending_catalogs.discard(id(source.node))
                 if source.node is media_publisher:
                     media_catalog = snapshot
                 for recipient in catalog_recipients:
@@ -3052,6 +3191,16 @@ def reconcile_shot_routing(
                         continue
                     if relationship_suspended(source.node, recipient.node):
                         continue
+                    retire = getattr(recipient.node, "_hmb_retire_shots", None) if retired else None
+                    if callable(retire) and recipient.kind == KIND_SEEDANCE:
+                        # A Generator waiting for an exact removed UUID would
+                        # otherwise never accept a catalog without that UUID.
+                        try:
+                            retire(source.channel_uuid, retired, catalog=snapshot)
+                        except Exception as exc:
+                            catalog_rejected_node_ids.add(id(recipient.node))
+                            failures.append(f"{recipient.node_name}: retirement_failed: {_clean(exc, 256)}")
+                            continue
                     if (recipient.kind == KIND_SEEDANCE
                             and not _seedance_catalog_allowed(recipient.node, snapshot)):
                         continue
@@ -3233,6 +3382,9 @@ def reconcile_shot_routing(
                         ),
                         None,
                     )
+                    if verifying and not callable(callback):
+                        failures.append(f"{recipient.node_name}: catalog callback unavailable")
+                        continue
                     if callable(callback):
                         try:
                             basket_callback = (
@@ -3241,6 +3393,10 @@ def reconcile_shot_routing(
                             )
                             if not callable(basket_callback) or not basket_callback(source.node, snapshot):
                                 callback(snapshot)
+                            if verifying and not _accepted_redistribution(recipient, snapshot):
+                                raise ValueError("Shot recipient did not accept the current catalog.")
+                            if callable(retire) and recipient.kind != KIND_SEEDANCE:
+                                retire(source.channel_uuid, retired)
                             _mark_authoritative(recipient.node)
                         except Exception as exc:
                             # Stale generations and same-generation hash
@@ -3250,7 +3406,7 @@ def reconcile_shot_routing(
                             # ready or receive a newly managed edge.
                             detail = _clean(exc, 256) or exc.__class__.__name__
                             catalog_rejected_node_ids.add(id(recipient.node))
-                            if recipient.kind != KIND_COLOR_LUT:
+                            if recipient.kind != KIND_COLOR_LUT or verifying:
                                 failures.append(
                                     f"{recipient.node_name}: catalog_rejected: {detail}"
                                 )
@@ -3260,6 +3416,23 @@ def reconcile_shot_routing(
                                 code="catalog_rejected",
                                 details=detail,
                             )
+
+                # Analysis reads the catalog directly, without a routing subscription.
+                if retired:
+                    for node_owner in nodes:
+                        if (not callable(getattr(node_owner, "_hmb_analysis_delivery_token", None))
+                                or getattr(node_owner, "_hmb_node_deleted", False)
+                                or relationship_suspended(source.node, node_owner)):
+                            continue
+                        retire = getattr(node_owner, "_hmb_retire_shots", None)
+                        if callable(retire):
+                            try:
+                                retire(source.channel_uuid, retired)
+                            except Exception as exc:
+                                failures.append(f"Analysis: retirement_failed: {_clean(exc, 256)}")
+
+            if pending_catalogs:
+                failures.append("Shot redistribution did not receive the current ImageAsset catalog.")
 
             # With no ImageAsset, one standalone VideoPicker is a bounded Shot
             # publisher for Seedance only. Prompt/Agent continue to use
@@ -3784,6 +3957,9 @@ def reconcile_shot_routing(
                     )
                 if duplicate or prompt is None:
                     code = "duplicate_prompt" if duplicate else "prompt_unavailable"
+                    if (redistributing and not duplicate and _is_shot_manager(agent.node)
+                            and media_catalog and agent.channel_uuid == media_catalog["channel_uuid"]):
+                        missing_manager_prompts += 1
                     failures.append(f"{agent.node_name}: {code}")
                     removed, detail = _clear_hmb_route(
                         agent.node,
@@ -4345,6 +4521,10 @@ def reconcile_shot_routing(
                     "changed": changed,
                     "failures": tuple(failures),
                 },
+                # The Agent must stay blocked until its Prompt is restored. A
+                # verified catalog edit has already reached all participants.
+                catalog_delivered=bool(missing_manager_prompts and len(failures) == missing_manager_prompts
+                                       and not catalog_rejected_node_ids),
                 covered_node_ids=(id(value) for value in nodes),
             )
         finally:

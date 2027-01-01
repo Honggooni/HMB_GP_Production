@@ -154,6 +154,44 @@ def auto_reads(root: Path) -> None:
         expect(tuple(ids), [1, 2])  # Two independent representatives, one command each.
         command, = expect((ids[0], ids[2]), [2])
         assert "_auto_source" not in picker._parse_picker_command(command)
+
+        def check_read_notifications(outcome, fail_at_start):
+            # Exercise the real auto-READ queue. Only the native Maya boundary
+            # and the two ImageAsset callbacks are simulated here.
+            received = []
+            peer_error = RuntimeError("detached ImageAsset fixture")
+
+            def notify_peer():
+                if node._hmb_picker_read_busy(channel) == fail_at_start:
+                    raise peer_error
+
+            def finish_read(command, *, _read_dispatched):
+                assert _read_dispatched and node._hmb_picker_read_busy(channel)
+                if outcome == "failed":
+                    raise OSError("fixture READ failure")
+                state.update(active_picker_shot_uuid=workspaces[2], picker_scene_owner_uuid=workspaces[2],
+                             scene_stage="CANCELLED" if outcome == "cancelled" else "OUTLINER_READY",
+                             native_read_ready=outcome == "complete", scene_path=files[2].as_posix())
+
+            peer = SimpleNamespace(_hmb_picker_read_busy_changed=notify_peer)
+            queue = picker.HMBVideoPickerLibrary._queue_picker_read.__get__(node)
+            with patch.dict(state), patch.object(node, "_hmb_authoritative_state", state), \
+                    patch.object(node, "_queue_picker_read", queue), \
+                    patch.object(node, "_handle_picker_command", side_effect=finish_read) as dispatch, \
+                    patch.object(picker, "_diagnostic_exception") as diagnostic, \
+                    patch.object(publisher, "_hmb_picker_read_busy_changed",
+                                 lambda: received.append(node._hmb_picker_read_busy(channel)), create=True), \
+                    patch.object(routing, "_same_flow_nodes", return_value=(object(), [peer, publisher, node])):
+                node._hmb_auto_read_named_shots(channel, (ids[2],))
+                dispatch.assert_called_once()
+                assert node._hmb_read_requests[workspaces[2]]["status"] == outcome
+                assert any(call.args[1] is peer_error for call in diagnostic.call_args_list)
+                assert received == [True, False], (outcome, received)
+                assert not node._hmb_picker_read_busy(channel)
+
+        check_read_notifications("complete", fail_at_start=False)
+        check_read_notifications("failed", fail_at_start=True)
+        check_read_notifications("cancelled", fail_at_start=False)
         choose = picker._picker_auto_maya_source
 
         def select_during_scan(source, name):

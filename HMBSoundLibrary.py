@@ -1364,6 +1364,26 @@ class HMBSoundLibrary(DataNode):
             state["revision"] += 1
             self._publish(edited_shot=edited_shot)
 
+    def _hmb_assert_shots_retirable(self, channel_uuid, shot_uuids):
+        with self._lock:
+            scope = self._sound_pending_scope
+            if self._sound_preparing and scope and scope[0] == channel_uuid and scope[1] in shot_uuids:
+                raise ValueError("사운드 작업이 끝난 뒤 샷을 변경하세요.")
+
+    def _hmb_retire_shots(self, channel_uuid, shot_uuids):
+        # Remove assignments only. The project inventory and source audio stay intact.
+        with self._lock:
+            state = self._state_sound
+            if state["channel_uuid"] != channel_uuid:
+                return
+            tracks = [t for t in state["tracks"] if t["channel_uuid"] != channel_uuid or t["shot_uuid"] not in shot_uuids]
+            if len(tracks) == len(state["tracks"]):
+                return
+            state["tracks"] = tracks
+            state["revision"] += 1
+            state["project_states"].pop(self._project_key(state), None)
+        self._publish(notify=False)
+
     def _hmb_reconcile_shot_routing(self, snapshot: Any) -> None:
         catalog = _normalize_shot_catalog(snapshot, strict=True, allow_sparse=True)
         context = self._registered_image_context(expected_catalog=catalog)

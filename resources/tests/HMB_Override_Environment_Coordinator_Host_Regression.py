@@ -124,7 +124,8 @@ async def exercise(engine,phase,out):
 
 
 def main():
-    parser=argparse.ArgumentParser();parser.add_argument('--out',type=Path,default=ROOT/'reports/release811-local812-20261019/override-sdk/coordinator-r1')
+    parser=argparse.ArgumentParser();parser.add_argument('--out',type=Path,default=(Path(os.environ["HMB_RUN_TEMP"]) / "coordinator" if os.environ.get("HMB_RUN_TEMP")
+            else ROOT/'reports/release811-local812-20261019/override-sdk/coordinator-r1'))
     parser.add_argument('--loaded-dependency',action='store_true')
     args=parser.parse_args();out=args.out.resolve();out.mkdir(parents=True,exist_ok=True)
     if args.loaded_dependency:

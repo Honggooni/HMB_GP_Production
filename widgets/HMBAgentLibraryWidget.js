@@ -506,10 +506,10 @@ function hmbAgentDisplayShotNumber(container, state) {
   const entry = hmbAgentChannels(container,host).get(channel);
   if (!entry) return fallback;
   const pending = entry.pending;
-  if (pending?.kind === "select" && !pending.recovering && hmbAgentNodeRoot(pending.owner) === host) return pending.shotNumber;
-  const confirmed = entry.theme;
-  return confirmed && (state.shot_catalog?.shots || []).some(shot => shot.shot_uuid === confirmed.shotUuid)
-    ? confirmed.number : fallback;
+  // A new catalog can reach this header before the five row widgets.
+  const uuid = pending?.kind === "select" && !pending.recovering && hmbAgentNodeRoot(pending.owner) === host
+    ? pending.shotUuid : entry.theme?.shotUuid;
+  return state.shot_catalog?.shots?.find(shot => shot.shot_uuid === uuid)?.number || fallback;
 }
 
 function hmbAgentNodeRoot(container) {
@@ -1475,7 +1475,7 @@ function hmbAgentShotRowWidget(container, initialProps) {
     const pending=entry.pending;
     const acknowledged=pending?.owner===container && pending.acceptedIds.has(state.request_id);
     const sameShot=confirmed?.shotUuid===state.shot.shot_uuid;
-    const theme={owner,shotUuid:state.shot.shot_uuid,number:state.shot.number,
+    const theme={owner,shotUuid:state.shot.shot_uuid,
       acknowledged:acknowledged || (sameShot && confirmed.acknowledged)};
     if(!sameShot && confirmed?.acknowledged && !acknowledged &&
         (!previous || previous.request_id===state.request_id)){
@@ -1585,7 +1585,8 @@ function hmbAgentShotRowWidget(container, initialProps) {
     while(acceptedIds.size>256)acceptedIds.delete(acceptedIds.values().next().value);
     const mutationIds=new Set(previous?.mutationIds || []),rejectedIds=new Set(previous?.rejectedIds || []);
     if(kind!=="refresh")mutationIds.add(requestId);
-    const ticket={owner:container,kind,requestId,acceptedIds,mutationIds,rejectedIds,shotNumber:current.shot.number,expanded:true,frames:[],dispatched:false};
+    const ticket={owner:container,kind,requestId,acceptedIds,mutationIds,rejectedIds,
+      shotUuid:current.shot.shot_uuid,shotNumber:current.shot.number,expanded:true,frames:[],dispatched:false};
     const {rejected_request_id:_rejectedRequest,error_code:_errorCode,display_page:_displayPage,...commandState}=current;
     const next={...commandState,action:{kind,request_id:requestId,...(kind==="select" ? {expanded:ticket.expanded} : {})}};
     lastError="";lastRejected=false;

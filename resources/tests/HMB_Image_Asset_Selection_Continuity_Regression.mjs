@@ -341,6 +341,14 @@ try {
       const panel=()=>f.container.querySelector(".shot-panel.active");
       const sibling=f.container.querySelector(".shot-panel:not(.active)");
       if (!sibling || !panel().querySelector("[data-selected-key]")) throw Error("Two shots and selected cards are required.");
+      const checkManager=compact=>{
+        const buttons=f.container.querySelectorAll("[data-shot-add]");
+        if (buttons.length!==1 || buttons[0].textContent.trim()!=="± Shot" || buttons[0].disabled
+            || buttons[0].hasAttribute("data-compact-shot-add")!==compact
+            || f.container.querySelector("[data-shot-rename],[data-shot-rename-input],[data-shot-delete]"))
+          throw Error("Expected one ± Shot manager and no individual Shot edit controls.");
+      };
+      checkManager(false);
       const watch=element=>{
         const observer=new MutationObserver(()=>{});
         observer.observe(element,{attributes:true,childList:true,subtree:true});
@@ -360,7 +368,7 @@ try {
       if (activeChanges.takeRecords().length || siblingChanges.takeRecords().length) throw Error("Repeated status rewrote a shot.");
       update(true);
       if (!panel().querySelector("[data-shot-lock]") || !panel().querySelector('[data-hmb-shot-check="true"]')
-          || !panel().querySelector("[data-shot-rename]").disabled || panel().querySelector("[data-shot-tab]").disabled
+          || !panel().querySelector("[data-remove-selected]").disabled || panel().querySelector("[data-shot-tab]").disabled
           || panel().querySelector('[data-selected-key][draggable="true"]') || siblingChanges.takeRecords().length)
         throw Error("Locked Shot still allows edits or hides navigation/verified status");
       activeChanges.disconnect();
@@ -377,6 +385,7 @@ try {
       };
       checkHeader();
       f.widget.hmbSetImageAssetLibraryCompact(f.container,true,{geometry:false});
+      checkManager(true);
       checkHeader();
       const compact = f.container.querySelector('[data-compact-shot-row]');
       const number=compact.querySelector('[data-hmb-shot-check="true"]');
@@ -385,7 +394,8 @@ try {
       update(false);
       if (compact.querySelector("[data-shot-lock]")) throw Error("Compact status did not update before any mode toggle");
       f.widget.hmbSetImageAssetLibraryCompact(f.container,false,{geometry:false});
-      if (panel().querySelector("[data-shot-lock]") || panel().querySelector("[data-shot-rename]").disabled
+      checkManager(false);
+      if (panel().querySelector("[data-shot-lock]") || panel().querySelector("[data-remove-selected]").disabled
           || !panel().querySelector('[data-hmb-shot-check="true"]')) throw Error("Release failed to restore Shot editing");
       update(true,false);
       if (!panel().querySelector("[data-shot-lock]") || !panel().querySelector('[data-hmb-shot-check="false"]')

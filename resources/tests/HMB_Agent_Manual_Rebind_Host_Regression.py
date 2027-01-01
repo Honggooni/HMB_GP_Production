@@ -11,6 +11,7 @@ from contextlib import ExitStack
 from copy import deepcopy
 import importlib
 import json
+import os
 from pathlib import Path
 import sys
 from unittest import mock
@@ -248,7 +249,8 @@ async def exercise(engine,_phase,out):
 
 
 def main():
-    parser=argparse.ArgumentParser();parser.add_argument("--out",type=Path,default=ROOT/"reports/critical-agent-isolation-20261020/manual-api")
+    parser=argparse.ArgumentParser();parser.add_argument("--out",type=Path,default=(Path(os.environ["HMB_RUN_TEMP"]) / "manual-api" if os.environ.get("HMB_RUN_TEMP")
+            else ROOT/"reports/critical-agent-isolation-20261020/manual-api"))
     args=parser.parse_args();args.out.mkdir(parents=True,exist_ok=True)
     harness.PRODUCTS=("HMBAgentLibrary.py","widgets/HMBAgentLibraryWidget.js","_hmb_workflow_migration.py")
     harness.exercise = exercise

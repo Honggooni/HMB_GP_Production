@@ -379,7 +379,8 @@ def agent_pages(engine):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--out", type=Path,
-        default=ROOT / "reports/page-switch-optimization-20261020/page-only-host")
+        default=(Path(os.environ["HMB_RUN_TEMP"]) / "page-only-host" if os.environ.get("HMB_RUN_TEMP")
+            else ROOT / "reports/page-switch-optimization-20261020/page-only-host"))
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     private = args.out.resolve() / "private-profile"

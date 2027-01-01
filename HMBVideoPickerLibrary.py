@@ -21033,12 +21033,17 @@ class HMBVideoPickerLibrary(DataNode):
                 _diagnostic_exception("Picker READ status publication failed", exc)
         try:
             _, nodes = _shot_routing._same_flow_nodes(self)
-            for node in nodes:
+        except Exception as exc:
+            _diagnostic_exception("ImageAsset READ receiver lookup failed", exc)
+            return
+        # A detached receiver must not suppress the READ release for its peers.
+        for node in nodes:
+            try:
                 changed = getattr(node, "_hmb_picker_read_busy_changed", None)
                 if callable(changed):
                     changed()
-        except Exception as exc:
-            _diagnostic_exception("ImageAsset READ status publication failed", exc)
+            except Exception as exc:
+                _diagnostic_exception("ImageAsset READ status publication failed", exc)
 
     def _publish_picker_read_receipt(
         self, job: Dict[str, Any], status: str, message: str, *, acknowledge: bool = False,

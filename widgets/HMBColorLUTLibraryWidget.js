@@ -2817,7 +2817,8 @@ function hmbMountCutEditor(root, options) {
   // Seeking to an exact fractional PTS can round down to the previous picture.
   // Seek just inside the sample. Keep the edit clock and frame 1 at exact time.
   const seekSeconds = (s, f) => f <= 1 ? 0 : frameSeconds(s,f) + Math.min(.001, .1/s.fps);
-  const accent = s => HMB_COLOR_LUT_SHOT_PALETTE[s.number] || "#8e99b0";
+  let shotNumbers = new Map();
+  const accent = s => HMB_COLOR_LUT_SHOT_PALETTE[shotNumbers.get(s.shot_uuid) || s.fallbackNumber] || "#8e99b0";
   const label = s => {
     const full = s.shot_name || s.name || "영상";
     return full.match(/\be\d{3,}s\d{3,}c\d{3,}/i)?.[0] || full;
@@ -3921,8 +3922,23 @@ function hmbMountCutEditor(root, options) {
     scrollState();
     return true;
   }
+  // Renumbering can leave the media and edit byte-for-byte unchanged.
+  // Repaint retained cards and every occurrence of a clip in place.
+  function syncShotColors(shots){
+    if (shots.length===shotNumbers.size && shots.every(s=>shotNumbers.get(s.shot_uuid)===s.number)) return;
+    shotNumbers=new Map(shots.map(s=>[s.shot_uuid,s.number]));
+    for(const [id,button] of sourceButtons){
+      const s=sources.get(id);
+      if(s) button.style.setProperty("--ct-color",accent(s));
+    }
+    rail.querySelectorAll(".ct-item").forEach((item,i)=>{
+      const s=source(clips[i]);
+      if(s) item.style.setProperty("--ct-color",accent(s));
+    });
+  }
   function sync(state,disabled=false,removalBlocked=false){
     if (disposed)return;
+    syncShotColors(state.shot_catalog?.shots || []);
     const rows=state.gallery||[], edits=normalizedClips(state.timeline||[]);
     const nextScope=JSON.stringify([state.project_id,state.shot?.channel_uuid,state.shot?.shot_uuid]);
     const nextGallery=JSON.stringify(rows), nextEdit=JSON.stringify(edits);
@@ -3950,10 +3966,9 @@ function hmbMountCutEditor(root, options) {
         if (!row?.id || sources.has(row.id))continue;
         const fps=row.fps>0?row.fps:24,frames=Math.round(row.frames||row.duration*fps);
         if (!Number.isSafeInteger(frames)||frames<1)continue;
-        const number=state.shot_catalog?.shots?.find(item=>item.shot_uuid===row.shot_uuid)?.number || (n%5)+1;
         const url=sourceUrl(row), cached=old.get(row.id);
         const peaks=row.peaks?.length ? row.peaks : !changed && url===cached?.url ? cached?.peaks : null;
-        sources.set(row.id,{...row,fps,frames,url,number,peaks});
+        sources.set(row.id,{...row,fps,frames,url,fallbackNumber:(n%5)+1,peaks});
       }
       galleryUI(appendFrom);
       scope=nextScope;galleryKey=nextGallery;

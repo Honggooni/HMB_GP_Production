@@ -1479,6 +1479,16 @@ class HMBFinishLookLibrary(DataNode):
         return {**normalized, "metadata_sha256": metadata_sha256, "shots": shots}
 
     @hmb_binding_mutation
+    def _hmb_retire_shots(self, channel_uuid, shot_uuids):
+        with self._state_lock:
+            keys = {self._hmb_finish_key(channel_uuid, uid) for uid in shot_uuids}
+            removed = keys.intersection(self._hmb_finish_documents)
+            if removed:
+                for key in removed:
+                    self._hmb_finish_archives["retired:" + key] = self._hmb_finish_documents.pop(key)
+                self._hmb_finish_persist_store()
+
+    @hmb_binding_mutation
     def _hmb_reconcile_shot_routing(self, snapshot: Any) -> None:
         """Adopt one UUID-backed Shot without changing authored look values."""
 

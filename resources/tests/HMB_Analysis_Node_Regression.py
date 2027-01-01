@@ -104,6 +104,7 @@ class AnalysisNodeRegression(unittest.TestCase):
         node._lock = threading.RLock()
         node._active = ("", "")
         node._slots = {}
+        node._retired_slots = {}
         node._hmb_analysis_receipts = {}
         node._revision = 0
         node._job = None

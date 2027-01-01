@@ -186,7 +186,7 @@ try{
  assert.match(await page.locator('[data-hier-message]').innerText(),/프로젝트/);
  assert.equal(await page.evaluate(()=>window.pending),null);
  assert.equal(await page.evaluate(()=>window.requests.filter(r=>r.operation==='cgt_confirm').length),0,'An unverified project cannot commit');
- await page.locator('[data-hier-remove]').click();checks+=5;
+ await page.locator('[data-hier-member] [data-hier-remove]').click();checks+=5;
  await page.locator('[data-hier-manual-name]').fill('Manual only');
  await page.locator('[data-hier-slot]').selectOption(noProjectSlot);
  await page.locator('[data-hier-add]').click();
@@ -198,8 +198,14 @@ try{
    window.controller.update({...window.props(),value:JSON.stringify({schema:'hmb-image-shot-status',widget_runtime_lease,
      channel_uuid,shot_edit_locks:[],verified_shots:[],picker_read_busy:busy,picker_read_revision:revision})});
  },{revision,busy});
+ const readNotice=page.locator('.hmb-image-assets > .top [data-picker-read-status]');
+ assert.equal(await readNotice.count(),1);
+ assert.ok(await readNotice.isHidden());
  await pickerRead(1,true);
  await pickerRead(0,false);
+ assert.ok(await readNotice.isVisible(),'A stale release cannot hide the active Picker read');
+ assert.match(await readNotice.innerText(),/피커.*읽는 중/);
+ assert.match(await readNotice.getAttribute('title'),/샷을 변경/);
  for(const target of ['[data-shot-add]','[data-shot-tab]','[data-hier-name]','[data-hier-confirm]']){
    assert.ok(await page.locator(target).first().isDisabled(),target+' locked during read');
  }
@@ -209,6 +215,7 @@ try{
  assert.equal(await page.evaluate(()=>window.localWrites.length),0);
  await pickerRead(2,false);
  await pickerRead(1,true);
+ assert.ok(await readNotice.isHidden(),'The notice clears on completion, even if old busy packets arrive later');
  assert.ok(await page.locator('[data-hier-confirm]').isEnabled());
  assert.equal(await page.locator('[data-hier-name]').inputValue(),'Manual only');
  checks+=9;
@@ -225,27 +232,34 @@ try{
   {scan:17,manifest:'canonical-sync-scan',hostScan:17},'Synchronous canonical host scan is never overwritten by optimistic UI state');
  await page.evaluate(()=>{window.syncEcho=false;});
  checks+=2;
- // The pencil edits a manually authored shot inline, never opens selection.
- await page.locator('[data-shot-rename]').first().click();
- await page.locator('[data-shot-rename-input]').fill('Do not commit on READ');
+ // Both READ protection and editing now use the sole manager button.
+ assert.equal(await page.locator('[data-shot-rename],[data-shot-delete]').count(),0);
+ assert.equal(await page.locator('[data-shot-add]').innerText(),'± Shot');
  await pickerRead(3,true);
+ assert.ok(await readNotice.isVisible());
+ assert.ok(await page.locator('[data-project-select]').first().isEnabled(),'Picker READ should not disable the project controls');
  assert.equal(await page.evaluate(()=>window.localWrites.length),1);
- assert.ok(await page.locator('[data-shot-rename]').first().isDisabled());
+ assert.ok(await page.locator('[data-shot-add]').isDisabled());
  await page.evaluate(()=>window.controller.update(window.props()));
  assert.ok(await page.locator('[data-shot-add]').isDisabled(),'A stale full page cannot release a newer READ lock');
+ assert.ok(await readNotice.isVisible());
  await pickerRead(4,false);
- assert.ok(await page.locator('[data-shot-rename]').first().isEnabled());
- checks+=4;
- await page.locator('[data-shot-rename]').first().click();
- assert.equal(await page.locator('[data-shot-hierarchy-dialog]').count(),0);
- await page.locator('[data-shot-rename-input]').fill('Manual renamed');
- await page.locator('[data-shot-rename-input]').press('Enter');
+ assert.ok(await page.locator('[data-shot-add]').isEnabled());
+ assert.ok(await readNotice.isHidden());
+ checks+=14;
+ await page.locator('[data-shot-add]').click();await page.evaluate(()=>window.finish());
+ assert.ok(await page.locator('[data-hier-remove]').isDisabled());
+ await page.locator('[data-hier-name]').fill('Manual renamed');
+ await page.locator('[data-hier-confirm]').click();
+ await page.locator('[data-redistribute-yes]').click();
+ assert.equal(await page.evaluate(()=>window.pending.hierarchy_request.version),2);
+ await page.evaluate(()=>{window.finish();window.commits=[];});
  await page.waitForFunction(()=>window.host.shot_routing.shots[0].name==='Manual renamed');
  assert.equal(await page.locator('[data-shot-name]').first().innerText(),'Manual renamed');
  const manualSaved=await page.evaluate(()=>JSON.stringify(window.host));
  await page.evaluate(value=>window.openGraph(JSON.parse(value)),manualSaved);
  assert.equal(await page.locator('[data-shot-name]').first().innerText(),'Manual renamed');
- assert.equal(await page.locator('[data-shot-rename]').first().isEnabled(),true);
+ assert.equal(await page.locator('[data-shot-rename],[data-shot-delete]').count(),0);
  checks+=20;
  // The actual product dialog is a viewport portal. A panned/scaled node and
  // browser CSS zoom cannot anchor it to the node's top-left corner.
@@ -476,7 +490,7 @@ try{
  await page.locator('[data-hier-confirm]').click();
  assert.match(await page.locator('[data-hier-message]').innerText(),/프로젝트/);
  assert.equal(await page.evaluate(()=>window.pending),null);
- await page.locator('[data-hier-remove]').click();
+ await page.locator('[data-hier-member] [data-hier-remove]').click();
  assert.equal(await page.locator('[data-hier-member]').count(),0);
  await page.locator('[data-hier-manual-name]').fill('Preserved typing');
  await page.locator('[data-hier-cgt-project]').selectOption(projectId);await page.evaluate(()=>window.finish());
@@ -664,14 +678,14 @@ try{
  await page.keyboard.press('Escape');
  assert.equal(await page.evaluate(()=>JSON.stringify(window.host)),saved,'Viewing and cancelling a grouped save does not rewrite its parent relationships');checks+=5;
  assert.equal(JSON.parse(saved).shot_hierarchy.version,2);
- assert.equal(await page.locator('[data-shot-rename]:disabled').count(),5,'CGT-derived names cannot be edited with the pencil');
+ assert.equal(await page.locator('[data-shot-rename],[data-shot-delete]').count(),0,'No individual editing routes for CGT shots');
  assert.equal(await page.locator('[data-shot-add]').isEnabled(),true,'Full slot list still opens shot management');
  if(report)await page.locator('[data-shot-stack]').screenshot({path:path.join(report,'cgt-locked-names-header-synthetic.png')});
  const controls=await page.locator('[data-shot-panel]').first().locator('[data-shot-tab],[data-shot-rename],[data-shot-delete],[data-shot-add]').evaluateAll(nodes=>nodes.map(node=>{const r=node.getBoundingClientRect();return {left:r.left,top:r.top,right:r.right,bottom:r.bottom};}));
  for(let a=0;a<controls.length;a++)for(let b=a+1;b<controls.length;b++){
   const x=Math.min(controls[a].right,controls[b].right)-Math.max(controls[a].left,controls[b].left);
   const y=Math.min(controls[a].bottom,controls[b].bottom)-Math.max(controls[a].top,controls[b].top);
-  assert.ok(x<=0.5||y<=0.5,'Shot selector, pencil, delete, and add hit regions never overlap');
+  assert.ok(x<=0.5||y<=0.5,'Shot selector and manager hit regions never overlap');
  }
  for(const width of [650,900]){
   await page.locator('#widget').evaluate((node,value)=>{node.style.width=value+'px';},width);
@@ -682,7 +696,7 @@ try{
     contents:[...toggle.children].map(node=>{const r=node.getBoundingClientRect();return {left:r.left,right:r.right};}),toggle:{left:box.left,right:box.right}};
   });
   assert.ok(layout.controls.every(r=>r.left>=layout.header.left-1&&r.right<=layout.header.right+1),'Every shot control remains inside its header');
-  assert.ok(layout.contents.every(r=>r.left>=layout.toggle.left-1&&r.right<=layout.toggle.right+1),'Shot title/status never spill over pencil/delete/add');
+  assert.ok(layout.contents.every(r=>r.left>=layout.toggle.left-1&&r.right<=layout.toggle.right+1),'Shot title/status never spill over the manager');
  }
  await page.locator('#widget').evaluate(node=>{node.style.width='';});
  checks+=12;
@@ -702,11 +716,171 @@ try{
  assert.ok(await taskButton(2).isEnabled(),'Removing a child returns it to the available CGT list');
  assert.equal(await taskButton(3).count(),0,'Removing a sibling leaves the other child assigned');
  await page.locator('[data-hier-confirm]').click();
+ const redistribute=page.locator('[data-hier-redistribute]');
+ assert.equal(await redistribute.count(),1);
+ assert.match(await redistribute.innerText(),/03 삭제/);
+ assert.match(await redistribute.innerText(),/04 → 03/);
+ assert.match(await redistribute.innerText(),/05 → 04/);
+ await redistribute.locator('[data-redistribute-no]').click();
+ assert.equal(await page.locator('[data-hier-member]').count(),4);
+ assert.equal(await page.evaluate(()=>JSON.stringify(window.host)),saved);
+ await page.locator('[data-hier-confirm]').click();
+ await redistribute.locator('[data-redistribute-yes]').click();
+ assert.match(await redistribute.innerText(),/재분배중\.\.\./);
+ await page.keyboard.press('Escape');
+ assert.equal(await redistribute.count(),1);
+ assert.equal(await page.evaluate(()=>window.pending.hierarchy_request.version),2);
+ assert.deepEqual(await page.evaluate(()=>window.pending.hierarchy_request.removed_shot_uuids),[sentMembers[2].gp_shot_uuid]);
  await page.evaluate(()=>window.finish());assert.match(await page.locator('[data-hier-message]').innerText(),/샷 구성이 변경/);
+ assert.equal(await redistribute.count(),0);checks+=11;
  assert.ok(await page.locator('[data-hier-cgt-project]').inputValue());
  assert.equal(await page.locator('[data-hier-member]').count(),4);
  assert.equal(await page.evaluate(()=>JSON.stringify(window.host)),saved);
+ // The Picker may finish before the rejection for an overlapping edit arrives.
+ await page.evaluate(()=>{window.rejected='PICKER_READ_BUSY';});
+ await page.locator('[data-hier-confirm]').click();
+ await redistribute.locator('[data-redistribute-yes]').click();
+ await pickerRead(5,true);
+ await pickerRead(6,false);
+ await page.evaluate(()=>window.finish());
+ assert.match(await page.locator('[data-hier-message]').innerText(),/다시 확인/);
+ assert.ok(await readNotice.isHidden());
+ assert.ok(await page.locator('[data-hier-confirm]').isEnabled());
+ assert.equal(await page.locator('[data-hier-member]').count(),4);
+ assert.equal(await page.evaluate(()=>JSON.stringify(window.host)),saved);
+ checks+=5;
  assert.equal(await page.evaluate(()=>window.commits.length),1);await page.keyboard.press('Escape');checks+=3;
+ // Real dialog and bridge, five independent CGT lines. Re-selecting before
+ // confirmation preserves the original task/UUID, unlike a subsequent addition.
+ const five=await page.evaluate(value=>{
+  const base=JSON.parse(value),binding=structuredClone(base.shot_hierarchy);
+  binding.revision++;
+  for(const m of binding.members)m.parent_id=null;
+  return window.w.hmbApplyShotHierarchyEdit(base,{schema:'hmb-shot-hierarchy-edit',version:1,
+   expected_generation:base.shot_routing.generation,expected_binding_revision:base.shot_hierarchy.revision,binding,removed_member_ids:[]});
+ },saved);
+ await page.evaluate(value=>{window.rejected=false;window.openGraph(value);},five);
+ await openShots();await page.evaluate(()=>window.finish());
+ await page.locator(`[data-hier-remove="${keys[2]}"]`).click();
+ await taskButton(2).click();
+ assert.equal(await page.locator(`[data-hier-member="${keys[2]}"] .hier-row-head b`).innerText(),'03 · 대표');
+ assert.deepEqual(await page.locator('[data-hier-name-values] .hier-output').allTextContents(),
+  five.shot_routing.shots.map(row=>row.name),'Reselecting a line restores the original naming order');
+ checks++;
+ for(const index of [2,4])await page.locator(`[data-hier-remove="${keys[index]}"]`).click();
+ assert.deepEqual(await page.locator('[data-hier-member] .hier-row-head b').allTextContents(),['01 · 대표','02 · 대표','03 · 대표']);
+ await page.locator('[data-hier-confirm]').click();
+ assert.equal(await page.evaluate(()=>window.pending),null);
+ assert.match(await redistribute.innerText(),/05 삭제/);
+ await redistribute.locator('[data-redistribute-yes]').click();
+ assert.equal(await page.locator('[data-shot-hierarchy-dialog]').count(),1);
+ assert.deepEqual(await page.evaluate(()=>window.pending.hierarchy_request.removed_shot_uuids),[2,4].map(i=>sentMembers[i].gp_shot_uuid));
+ assert.equal(await page.locator('[data-shot-panel]').count(),5);
+ await page.evaluate(()=>window.finish());
+ assert.equal(await redistribute.count(),0);
+ assert.equal(await page.locator('[data-shot-hierarchy-dialog]').count(),0);
+ const packed=await page.evaluate(()=>structuredClone(window.host));
+ assert.deepEqual(packed.shot_routing.shots.map(row=>row.shot_uuid),[0,1,3].map(i=>sentMembers[i].gp_shot_uuid));
+ assert.deepEqual(packed.shot_hierarchy.members.map(row=>row.cgt_task_id),[0,1,3].map(i=>sentMembers[i].cgt_task_id));
+ await page.evaluate(value=>window.openGraph(value),packed);
+ assert.equal(await page.locator('[data-shot-panel]').count(),3);
+ await openShots();await page.evaluate(()=>window.finish());
+ await taskButton(2).click();await taskButton(4).click();
+ await page.locator('[data-hier-confirm]').click();
+ await page.evaluate(()=>window.finish());
+ const added=await page.evaluate(()=>window.host.shot_routing.shots);
+ assert.deepEqual(added.slice(0,3).map(row=>row.shot_uuid),packed.shot_routing.shots.map(row=>row.shot_uuid));
+ assert.equal(added.length,5);
+ for(const row of added.slice(3)){
+  assert.ok(!five.shot_routing.shots.some(old=>old.shot_uuid===row.shot_uuid));
+  assert.deepEqual(row.selected_source_uids,[]);
+ }
+ // Pointer drags must retain the assigned task, account, parent and source
+ // identity even when entire groups move. Indexes refer to the original rows.
+ const uuidOrder=(...indices)=>indices.map(i=>sentMembers[i].gp_shot_uuid);
+ const draftOrder=()=>page.locator('[data-hier-selected-scroll] b[data-hier-reorder]')
+  .evaluateAll(nodes=>nodes.map(n=>n.dataset.hierReorder));
+ const dragNumber=async(index,target,after=null)=>{
+  const handle=page.locator(`b[data-hier-reorder="${sentMembers[index].gp_shot_uuid}"]`);
+  const box=i=>page.locator(`[data-hier-member="${keys[i]}"]`).boundingBox();
+  const start=await handle.boundingBox(),end=await box(target);
+  const prior=after===null?null:await box(after);
+  const y=prior?(prior.y+prior.height+end.y)/2:end.y+end.height*.2;
+  await page.mouse.move(start.x+start.width/2,start.y+start.height/2);
+  await page.mouse.down();
+  try{await page.mouse.move(end.x+end.width*.12,y,{steps:12});}
+  finally{await page.mouse.up();}
+ };
+ const commitOrder=async desired=>{
+  const before=await page.evaluate(()=>JSON.stringify(window.host));
+  assert.deepEqual(await draftOrder(),desired);
+  await page.locator('[data-hier-confirm]').click();
+  assert.equal(await page.evaluate(()=>window.pending),null);
+  await redistribute.locator('[data-redistribute-yes]').click();
+  const request=await page.evaluate(()=>window.pending);
+  assert.equal(request.operation,'cgt_confirm');
+  assert.equal(request.hierarchy_request.version,2);
+  assert.deepEqual(request.hierarchy_request.ordered_shot_uuids,desired);
+  assert.deepEqual(request.hierarchy_request.removed_shot_uuids,[]);
+  assert.equal(await page.evaluate(()=>JSON.stringify(window.host)),before);
+  await page.evaluate(()=>window.finish());
+  const accepted=await page.evaluate(()=>window.host);
+  assert.deepEqual(accepted.shot_routing.shots.map(row=>row.shot_uuid),desired);
+  assert.deepEqual(accepted.shot_hierarchy.cgt_scope,confirmed.shot_hierarchy.cgt_scope);
+  for(const m of accepted.shot_hierarchy.members){
+   const original=sentMembers.find(item=>item.gp_shot_uuid===m.gp_shot_uuid);
+   assert.deepEqual(m.cgt_identity,original.cgt_identity);
+   assert.equal(m.source_name,original.source_name);
+  }
+  await page.evaluate(value=>window.openGraph(value),accepted);
+  await openShots();await page.evaluate(()=>window.finish());
+  assert.deepEqual(await draftOrder(),desired);
+  await page.keyboard.press('Escape');
+  checks+=20;
+  return accepted;
+ };
+ await page.evaluate(value=>window.openGraph(value),five);
+ await openShots();
+ await page.evaluate(()=>{
+  const previous=window.catalog;
+  window.catalog={status:'SDK_UNAVAILABLE',tasks:[]};
+  window.finish();window.catalog=previous;
+ });
+ assert.match(await page.locator('[data-hier-cgt-status]').innerText(),/SDK/);
+ await dragNumber(3,1,0);
+ await commitOrder(uuidOrder(0,3,1,2,4));
+ await page.evaluate(value=>window.openGraph(JSON.parse(value)),saved);
+ await openShots();await page.evaluate(()=>window.finish());
+ // Give the other representative a child and try to move 03 into that group.
+ await parentSelector(keys[4]).selectOption(taskKey(0));
+ const paired=await draftOrder();
+ await dragNumber(2,4);
+ assert.deepEqual(await draftOrder(),paired,'Dropping a child into another group must not change draft order');
+ assert.equal(await parentSelector(keys[2]).inputValue(),taskKey(1));
+ assert.equal(await parentSelector(keys[4]).inputValue(),taskKey(0));
+ await page.keyboard.press('Escape');
+ assert.equal(await page.evaluate(()=>JSON.stringify(window.host)),saved);
+ await openShots();await page.evaluate(()=>window.finish());
+ // A folded group still owns its hidden children. Reopening the disclosure
+ // after a move must reveal the original identities and sibling order.
+ const fold=page.locator(`details[data-hier-children="${keys[1]}"]`);
+ await fold.locator('summary').click();
+ await dragNumber(1,0);
+ assert.deepEqual(await draftOrder(),uuidOrder(1,2,3,0,4));
+ assert.equal(await fold.evaluate(node=>node.open),false);
+ await fold.locator('summary').click();
+ assert.deepEqual(await fold.locator('[data-hier-reorder]').allTextContents(),['02 · 하위','03 · 하위']);
+ await page.locator(`[data-hier-reorder="${sentMembers[1].gp_shot_uuid}"]`).press('ArrowDown');
+ assert.deepEqual(await draftOrder(),uuidOrder(0,1,2,3,4));
+ checks+=4;
+ await dragNumber(3,2);
+ assert.deepEqual(await draftOrder(),uuidOrder(0,1,3,2,4),'A child can move before its sibling');
+ await dragNumber(1,0);
+ const regrouped=await commitOrder(uuidOrder(1,3,2,0,4));
+ assert.equal(regrouped.shot_routing.shots[0].name,'e201_s070c001-s072c001-s071c001__');
+ assert.deepEqual(regrouped.shot_hierarchy.members.filter(m=>m.parent_id===taskKey(1)).map(m=>m.gp_shot_uuid),uuidOrder(3,2));
+ checks+=7;
+ await page.evaluate(value=>window.openGraph(JSON.parse(value)),saved);checks+=18;
  // Real empty list is visible as empty; TLS/auth failure cannot preserve a
  // different account's selectable rows. Closing retires the pending request.
  await openShots();await page.evaluate(()=>{window.catalog.tasks=[];window.finish();});
@@ -806,18 +980,19 @@ try{
  const retainedCgt=JSON.stringify(mixed.shot_hierarchy.members.slice(0,4));
  await page.evaluate(value=>{window.catalog=value;window.rejected=false;},snapshot);
  await page.evaluate(value=>window.openGraph(value),mixed);
- assert.equal(await page.locator('[data-shot-rename]:disabled').count(),4);
- await page.locator(`[data-shot-rename="${manualSlot}"]`).click();
- assert.equal(await page.locator('[data-shot-hierarchy-dialog]').count(),0);
- await page.locator('[data-shot-rename-input]').fill('Manual mixed renamed');
- await page.locator('[data-shot-rename-input]').press('Enter');
+ assert.equal(await page.locator('[data-shot-rename],[data-shot-delete]').count(),0);
+ await openShots();await page.evaluate(()=>window.finish());
+ assert.equal(await page.locator('[data-hier-name][readonly]').count(),4);
+ await page.locator('[data-hier-name]:not([readonly])').fill('Manual mixed renamed');
+ await page.locator('[data-hier-confirm]').click();
+ await page.locator('[data-redistribute-yes]').click();
  await page.evaluate(()=>{if(window.pending?.operation==='cgt_confirm')window.finish();});
  await page.waitForFunction(slot=>window.host.shot_routing.shots.find(row=>row.shot_uuid===slot)?.name==='Manual mixed renamed',manualSlot);
  assert.equal(await page.evaluate(()=>JSON.stringify(window.host.shot_hierarchy.members.slice(0,4))),retainedCgt);
  const mixedSaved=await page.evaluate(()=>JSON.stringify(window.host));
  await page.evaluate(value=>window.openGraph(JSON.parse(value)),mixedSaved);
  assert.equal(await page.locator('[data-shot-name]').last().innerText(),'Manual mixed renamed');
- assert.equal(await page.locator('[data-shot-rename]:disabled').count(),4);checks+=6;
+ assert.equal(await page.locator('[data-shot-rename],[data-shot-delete]').count(),0);checks+=6;
  // A dialog keeps its edit base while source/status notifications advance.
  const rebased = await page.evaluate(value => {
   const base=window.w.hmbNormalizeImageAssetState(value), binding=structuredClone(base.shot_hierarchy);

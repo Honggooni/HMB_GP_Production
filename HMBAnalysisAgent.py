@@ -540,6 +540,7 @@ class HMBAnalysisAgent(DataNode):
         self._lock = threading.RLock()
         self._role: str | None = None
         self._slots: dict[str, dict] = {}
+        self._retired_slots = {}
         self._hmb_analysis_receipts = {}
         self._active = ("", "")
         self._revision = 0
@@ -914,6 +915,26 @@ class HMBAnalysisAgent(DataNode):
         except RuntimeError:
             coroutine.close()
 
+    def _hmb_assert_shots_retirable(self, channel_uuid, shot_uuids):
+        with self._lock:
+            if self._job and self._job[0] in {_scope(channel_uuid, uid) for uid in shot_uuids}:
+                raise ValueError("분석 작업이 끝난 뒤 샷을 변경하세요.")
+
+    def _hmb_retire_shots(self, channel_uuid, shot_uuids):
+        keys = {_scope(channel_uuid, uid) for uid in shot_uuids}
+        with self._lock:
+            removed = keys.intersection(self._slots)
+            if not removed and _scope(*self._active) not in keys:
+                return
+            # Retired analyses must not consume the 32 live restore slots.
+            for key in removed:
+                self._retired_slots[key] = self._slots.pop(key)
+                for role in _ROLES:
+                    self._hmb_analysis_receipts.pop((role, key), None)
+            self._revision += 1
+        self._refresh_sources()
+        self._publish()
+
     def _hmb_shot_edit_locks_changed(self) -> None:
         with self._lock:
             current = self.get_parameter_value(UI)
@@ -990,6 +1011,8 @@ class HMBAnalysisAgent(DataNode):
                     for row in self._catalog.get("shots", [])]
             state = {"schema": _SCHEMA, "version": 1, "role": role, "active": list(self._active),
                      "slots": copy.deepcopy(self._slots)}
+            if self._retired_slots:
+                state["retired_slots"] = copy.deepcopy(self._retired_slots)
             widget = {"revision": self._revision, "ack": self._ack, "shot_edit_locks": shot_edit_locks(self),
                 "role": role, "available_roles": available_roles, "role_conflict": role_conflict,
                 "channel_uuid": channel if rows else "", "shot_uuid": shot if rows else "",
@@ -1047,6 +1070,8 @@ class HMBAnalysisAgent(DataNode):
                         self._active = tuple(_text(part, 128) for part in active)
                     if isinstance(supplied, dict):
                         self._hmb_analysis_receipts.clear()
+                        retired = value.get("retired_slots")
+                        self._retired_slots = copy.deepcopy(retired) if isinstance(retired, dict) else {}
                         self._slots = {key: _normalize_slot(slot) for key, slot in list(supplied.items())[:32]
                             if isinstance(key, str) and len(key) <= 257 and key.count("\x1f") == 1}
         return super().set_parameter_value(name, value, *args, **kwargs)

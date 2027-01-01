@@ -11,6 +11,7 @@ import builtins
 from copy import deepcopy
 import hashlib
 import json
+import os
 from pathlib import Path
 import sys
 from unittest import mock
@@ -123,7 +124,8 @@ class OfflineOrderProbeNode(DataNode):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--out', type=Path, default=ROOT/'reports/release811-local812-20261019/override-sdk/order')
+    parser.add_argument('--out', type=Path, default=(Path(os.environ["HMB_RUN_TEMP"]) / "hook-order" if os.environ.get("HMB_RUN_TEMP")
+            else ROOT/'reports/release811-local812-20261019/override-sdk/order'))
     args = parser.parse_args()
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)

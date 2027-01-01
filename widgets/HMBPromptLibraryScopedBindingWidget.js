@@ -7394,17 +7394,9 @@ export function hmbPromptShotAccent(state) {
 export function hmbPromptPaletteShotNumber(state) {
   const current = normalizeShotSelection(state?.shot);
   if (!current.shot_uuid || !current.channel_uuid) return 1;
-  const routing = normalizeShotCatalogRouting(state?.image_asset?.shot_catalog_routing);
-  if (
-    !routing.publisher_instance_uuid
-    || routing.channel_uuid !== current.channel_uuid
-    || routing.generation < 1
-    || !/^[0-9a-f]{64}$/i.test(routing.metadata_sha256)
-  ) return 1;
-  const exact = normalizeShotCatalog(state?.image_asset?.shot_catalog).find((item) => (
-    item.shot_uuid === current.shot_uuid
-    && item.channel_uuid === current.channel_uuid
-    && item.number === current.number
+  // The new catalog may arrive before the selected document's label.
+  const exact = hmbPromptVerifiedShotCatalog(state).find((item) => (
+    item.shot_uuid === current.shot_uuid && item.channel_uuid === current.channel_uuid
   ));
   return exact ? exact.number : 1;
 }

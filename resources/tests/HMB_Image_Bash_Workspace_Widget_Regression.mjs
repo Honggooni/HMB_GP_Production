@@ -424,7 +424,13 @@ try{
  const unbound=structuredClone(initial);unbound.shot_hierarchy={};unbound.image_bash_workspace={};unbound.image_bash_active=false;
  await page.evaluate(value=>window.openGraph(value),unbound);
  await page.locator('[data-shot-add]').first().click();
- assert.match(await page.locator('[data-hier-selected-pane] h3').first().innerText(),/\(0\/5\)/);
+ // Existing lines without a CGT binding are now visible in the manager.
+ // They still consume all five positions and never become CGT members.
+ assert.match(await page.locator('[data-hier-selected-pane] h3').first().innerText(),/\(5\/5\)/);
+ assert.equal(await page.locator('[data-hier-member]').count(),0);
+ assert.deepEqual(await page.locator('[data-hier-unbound]').evaluateAll(rows=>rows.map(row=>row.dataset.hierUnbound)),
+   unbound.shot_routing.shots.map(row=>row.shot_uuid));
+ checks+=2;
  await page.locator('[data-hier-slot]').selectOption('image_bash');
  assert.equal(await page.locator('[data-hier-add]').isVisible(),false);
  if(report)await page.screenshot({path:path.join(report,'bash-confirm-zero-shots-before-synthetic.png')});

@@ -5027,6 +5027,27 @@ class HMBColorLUTLibrary(DataNode):
             self._hmb_initial_shot_preferred_uuid = str(shot_uuid or "")
 
     @hmb_binding_mutation
+    def _hmb_assert_shots_retirable(self, channel_uuid, shot_uuids):
+        with self._lock:
+            shot = self._hmb_color_lut_state["shot"]
+            if (shot["channel_uuid"] == channel_uuid and shot["shot_uuid"] in shot_uuids
+                    and any(worker is not None and worker.is_alive() for worker in (self._worker, self._web_upload_worker))):
+                raise ValueError("LUT 출력이나 업로드가 끝난 뒤 샷을 변경하세요.")
+
+    @hmb_binding_mutation
+    def _hmb_retire_shots(self, channel_uuid, shot_uuids):
+        # _switch remembers a disconnected selection for reattachment.
+        # Confirmed removal retires that preference, not its graded media.
+        with self._lock:
+            state = self._hmb_color_lut_state
+            preferred = state.get("binding_shot") or {}
+            if preferred.get("channel_uuid") != channel_uuid or preferred.get("shot_uuid") not in shot_uuids:
+                return
+            state.pop("binding_shot", None)
+            state["revision"] += 1
+        self._publish()
+
+    @hmb_binding_mutation
     def _hmb_reconcile_shot_routing(self, snapshot: Any) -> None:
         catalog = _normalize_shot_catalog(snapshot, strict=True)
         with self._lock:

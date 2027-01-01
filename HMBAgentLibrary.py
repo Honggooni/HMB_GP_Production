@@ -2950,6 +2950,36 @@ class HMBAgentLibrary(_BaseAgent):
     def _hmb_slot_key(channel_uuid="", shot_uuid=""):
         return f"{channel_uuid}\x1f{shot_uuid}" if channel_uuid and shot_uuid else "__hmb_only__"
 
+    def _hmb_assert_shots_retirable(self, channel_uuid, shot_uuids):
+        keys = {self._hmb_slot_key(channel_uuid, uid) for uid in shot_uuids}
+        with self._hmb_shot_result_lock:
+            if (any(key in self._hmb_shot_workers or self._hmb_shot_run_status.get(key) in {"preparing", "running"}
+                    or key in self._hmb_shot_execution_locks and self._hmb_shot_execution_locks[key].locked()
+                    for key in keys)
+                    or any(ticket["key"] in keys for ticket in self._hmb_shot_request_records.values())):
+                raise ValueError("Agent가 샷을 처리 중입니다. 작업이 끝난 뒤 샷을 변경하세요.")
+
+    def _hmb_retire_shots(self, channel_uuid, shot_uuids):
+        """Archive native results without leaving a callable slot for a deleted Shot."""
+        keys = {self._hmb_slot_key(channel_uuid, uid) for uid in shot_uuids}
+        with self._hmb_shot_result_lock:
+            changed = False
+            if self._hmb_edit.last_bound_slot in keys:
+                self._hmb_edit.last_bound_slot = ""
+                changed = True
+            for key in keys:
+                if key in self._hmb_shot_slots or key in self._hmb_shot_results:
+                    self._hmb_agent_migration_archives["retired:" + key] = {
+                        "native_slot": self._hmb_shot_slots.pop(key, {}),
+                        "result": self._hmb_shot_results.pop(key, {}),
+                    }
+                    changed = True
+                for cache in (self._hmb_shot_run_status, self._hmb_verified_shot_inputs, self._hmb_stage_revisions,
+                              self._hmb_completed_stage_revisions, self._hmb_stage_receivers):
+                    cache.pop(key, None)
+        if changed:
+            self._hmb_persist_shot_store(emit_change=False, preserve_warnings=True)
+
     def _hmb_binding_page(self, catalog):
         """Resolve a dormant page by identity against the current catalog only."""
         channel = catalog.get("channel_uuid")

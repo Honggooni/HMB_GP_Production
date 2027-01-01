@@ -470,8 +470,10 @@ function hmbNativeUiImplementation(container, props) {
         // checks the proposed destination against the authenticated catalog.
         if (!request.project_identity) {
           const edit = source.hierarchy_request, binding = edit?.binding;
-          if (source.bind_only || edit?.expected_structure?.project_identity !== "" || !cgtProjectId
-              || !clean(binding?.project_identity) || binding.cgt_scope?.project_id !== cgtProjectId) {
+          const local = edit?.version === 2 && binding?.project_identity === "" && !binding.cgt_scope
+            && Array.isArray(binding.members) && binding.members.every(row => row?.origin === "manual");
+          if (source.bind_only || edit?.expected_structure?.project_identity !== "" || (!local && (!cgtProjectId
+              || !clean(binding?.project_identity) || binding.cgt_scope?.project_id !== cgtProjectId))) {
             throw new Error("Invalid CGT project selection.");
           }
         }

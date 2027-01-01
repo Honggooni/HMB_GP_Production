@@ -226,7 +226,7 @@ export function variants(row,task){
     const extra=[];
     const add=(name,match,value={},flags={})=>extra.push({name,match,value:{...(list[1]?.value||raw),...value},...flags});
     if(row.parameter==="HMB_IMAGE_ASSET_STATE"){
-      add("compact","compact-shot|shot-add|shot-tab|shot-rename|shot-delete",{},{compact:true});
+      add("compact","compact-shot|shot-add|shot-tab",{},{compact:true});
       const items=Array.from({length:101},(_,i)=>({...assetList[0],asset_library_id:"item-"+i,asset_id:"id-"+i,source_uid:"source-"+i,
         import_index:i+1,image_name:"Fixture "+i,path:"C:/fixture/sample-"+i+".png",selected:false,selection_order:0}));
       add("many-images","assets-more|assets-previous",{assets:items});

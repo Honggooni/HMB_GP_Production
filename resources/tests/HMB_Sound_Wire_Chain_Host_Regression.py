@@ -13,6 +13,7 @@ from copy import deepcopy
 import hashlib
 import importlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -437,7 +438,8 @@ async def exercise(engine, phase, out):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--phase", choices=("create", "reopen"))
-    parser.add_argument("--out", type=Path, default=ROOT / "reports/sound-wire-chain-20261103")
+    parser.add_argument("--out", type=Path, default=(Path(os.environ["HMB_RUN_TEMP"]) / "sound-wire-chain" if os.environ.get("HMB_RUN_TEMP")
+            else ROOT / "reports/sound-wire-chain-20261103"))
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     if args.phase:

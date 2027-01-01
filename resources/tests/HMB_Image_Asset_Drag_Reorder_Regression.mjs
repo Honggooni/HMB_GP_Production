@@ -200,6 +200,7 @@ function initialState() {
       publisher_instance_uuid: "44444444-4444-4444-8444-444444444444",
       channel_uuid: "33333333-3333-4333-8333-333333333333",
       active_shot_uuid: shotOneUuid,
+      generation: 1,
       revision: 1,
       shots: [
         {
@@ -429,7 +430,15 @@ class CompactContainer extends FakeContainer {
   const source = trays[0].children[0], target = trays[0].children[1];
   container.dispatch("dragstart", fakeEvent(source, dataTransfer()));
   container.dispatch("dragover", fakeEvent(target, dataTransfer()));
-  assert.equal(widget.hmbDeleteImageAssetShot(state, shotOneUuid), true);
+  const routing = state.shot_routing;
+  Object.assign(state, widget.hmbApplyShotHierarchyEdit(state, {
+    schema: "hmb-shot-hierarchy-edit", version: 2, expected_generation: routing.generation,
+    expected_structure: widget.hmbShotHierarchyEditStructure(state), expected_binding_revision: 0,
+    removed_member_ids: [], removed_shot_uuids: [shotOneUuid],
+    removed_shot_revisions: { [shotOneUuid]: routing.shots[0].revision },
+    binding: { schema: "hmb-shot-hierarchy", version: 1, binding_id: routing.publisher_instance_uuid,
+      revision: 1, project_identity: "", channel_uuid: routing.channel_uuid, cgt_account_id: null, members: [] },
+  }));
   container.dispatch("drop", fakeEvent(target));
   container.dispatch("dragend", fakeEvent(source));
   assert.equal(commits, 2);

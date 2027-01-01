@@ -49,6 +49,151 @@ for row in native.SHOTS:
 exercise_native = native.exercise
 binding_id = str(uuid4())
 
+async def redistribute(engine, source):
+    """A real retained bridge with no downstream nodes and a synthetic CGT read."""
+    import HMBImageAssetLibrary as image
+    import _hmb_cgt as cgt
+    from griptape_nodes.retained_mode.events.parameter_events import SetParameterValueRequest
+    from griptape_nodes.retained_mode.events.node_events import SerializeNodeToCommandsRequest
+    from griptape_nodes.serialization.values import decode_value
+
+    state = source._with_verified_cgt_path(source._current_state())
+    prior = state["shot_hierarchy"]
+    shots = state["shot_routing"]["shots"]
+    survivors = [dict(prior["members"][index], selection_order=i, parent_id=None)
+                 for i, index in enumerate((0, 1, 3), 1)]
+    deleted = {shots[i]["shot_uuid"]: shots[i]["revision"] for i in (2, 4)}
+    command = dict(schema=routing.SHOT_HIERARCHY_REQUEST_SCHEMA, version=2,
+        expected_generation=state["shot_routing"]["generation"],
+        expected_binding_revision=prior["revision"], expected_structure=routing.shot_hierarchy_edit_structure(state),
+        removed_shot_uuids=list(deleted), removed_shot_revisions=deleted,
+        removed_member_ids=[prior["members"][i]["member_id"] for i in (2, 4)],
+        binding=dict(prior, revision=prior["revision"] + 1, members=survivors))
+    replies, observations = [], []
+    respond, ack = source._set_thumbnail_bridge_value, source._hmb_shot_routing_reconcile_finished
+    publish_view = source._publish_widget_authority_view
+    def view(current):
+        wire = publish_view(current)
+        if len(current["shot_routing"]["shots"]) == 3:
+            assert json.loads(wire)["shot_routing"]["shots"] == current["shot_routing"]["shots"]
+            observations.append(("view", source._hmb_last_reconciled_shot_catalog_identity))
+        return wire
+    def bridge(value):
+        if value.get("operation") == "cgt_confirm" and value.get("phase") == "result":
+            replies.append(value)
+            if value["outcome"] == "committed":
+                observations.append(("committed", source._hmb_last_reconciled_shot_catalog_identity))
+        return respond(value)
+    def finished(value):
+        if ((source._hmb_shot_retirement or source._hmb_redistribution_reply)
+                and value.get("completed") and value["code"] == "ready"):
+            if source._hmb_shot_retirement:
+                assert source._hmb_shot_retirement == (native.CHANNEL, frozenset(deleted))
+            observations.append(("ready", value["owner_token"]))
+        return ack(value)
+    async def send(edit):
+        request = dict(schema=image.THUMBNAIL_BRIDGE_SCHEMA, version=image.THUMBNAIL_BRIDGE_VERSION,
+            operation="cgt_confirm", phase="request", session_id=str(uuid4()), request_id=str(uuid4()),
+            runtime_instance_id=source._thumbnail_runtime_id(state), project_identity=routing.hierarchy_project_key(state),
+            widget_runtime_lease=source._hmb_widget_runtime_lease, hierarchy_request=edit)
+        submitted = engine.handle_request(SetParameterValueRequest(node_name=source.name,
+            parameter_name=image.THUMBNAIL_PATCH_PARAMETER, value=request))
+        assert submitted.succeeded(), submitted.result_details
+        for _ in range(300):
+            matching = [reply for reply in replies if reply["request_id"] == request["request_id"]]
+            if matching:
+                assert len(matching) == 1
+                return matching[0]
+            await asyncio.sleep(.01)
+        raise AssertionError(f"Shot bridge did not settle. Observations={observations!r}")
+    def blocked(channel, affected):
+        assert channel == native.CHANNEL and shots[3]["shot_uuid"] in affected
+        raise ValueError("Shifted survivor is busy")
+    with mock.patch.object(source, "_set_thumbnail_bridge_value", side_effect=bridge), \
+         mock.patch.object(source, "_hmb_shot_routing_reconcile_finished", side_effect=finished), \
+         mock.patch.object(source, "_publish_widget_authority_view", side_effect=view), \
+         mock.patch.object(source, "_queue_cgt_work_start") as start:
+        stale = deepcopy(command)
+        stale["removed_shot_revisions"][shots[2]["shot_uuid"]] += 1
+        assert (await send(stale))["state"]["status"] == "SHOT_STRUCTURE_CHANGED"
+        legacy = dict(command, version=1)
+        legacy.pop("removed_shot_uuids")
+        legacy.pop("removed_shot_revisions")
+        assert (await send(legacy))["state"]["status"] == "SHOT_STRUCTURE_CHANGED"
+        with mock.patch.object(source, "_hmb_assert_shots_retirable", side_effect=blocked, create=True) as guard:
+            assert (await send(command))["state"]["status"] == "EDIT_LOCKED"
+            guard.assert_called_once()
+        assert source._current_state()["shot_routing"]["shots"] == shots
+        reply = await send(command)
+        assert reply["outcome"] == "committed", (reply, observations)
+        assert [kind for kind, _ in observations] == ["ready", "view", "committed"], observations
+        assert len({token for _, token in observations}) == 1 and not source._hmb_shot_retirement
+        assert (await send(command))["state"]["status"] == "SHOT_STRUCTURE_CHANGED"
+        # Move 03 to 01, retaining the three independent media owners. A
+        # pure order edit must work even when CGT cannot be contacted.
+        previous = source._current_state()
+        bound = previous["shot_hierarchy"]
+        order = [shots[i]["shot_uuid"] for i in (3, 0, 1)]
+        moved = [dict(bound["members"][index], selection_order=i) for i, index in enumerate((2, 0, 1), 1)]
+        reorder = dict(command, expected_generation=previous["shot_routing"]["generation"],
+            expected_structure=routing.shot_hierarchy_edit_structure(previous), expected_binding_revision=bound["revision"],
+            ordered_shot_uuids=order, removed_shot_uuids=[], removed_shot_revisions={}, removed_member_ids=[],
+            binding=dict(bound, revision=bound["revision"]+1, members=moved))
+        with mock.patch.object(cgt, "catalog", side_effect=AssertionError("Reorder contacted CGT")) as read, \
+             mock.patch.object(cgt, "verify_binding", side_effect=AssertionError("Reorder verified CGT")) as verify:
+            malformed = dict(reorder, ordered_shot_uuids=order[:-1])
+            assert (await send(malformed))["state"]["status"] == "SHOT_STRUCTURE_CHANGED"
+            with mock.patch.object(source, "_hmb_assert_shots_retirable", create=True,
+                                   side_effect=[None, ValueError("Shot acquired during confirmation")]) as guard:
+                assert (await send(reorder))["state"]["status"] == "EDIT_LOCKED"
+                assert guard.call_args_list == [mock.call(native.CHANNEL, frozenset(order))] * 2
+            assert source._current_state()["shot_routing"] == previous["shot_routing"]
+            observations.clear()
+            reply = await send(reorder)
+            assert reply["outcome"] == "committed", (reply, observations)
+            assert [kind for kind, _ in observations] == ["ready", "view", "committed"], observations
+            assert len({token for _, token in observations}) == 1
+            assert not source._hmb_shot_retirement and not source._hmb_redistribution_reply
+            assert source._current_state()["shot_routing"]["active_shot_uuid"] == previous["shot_routing"]["active_shot_uuid"]
+            assert (await send(reorder))["state"]["status"] == "SHOT_STRUCTURE_CHANGED"
+            read.assert_not_called()
+            verify.assert_not_called()
+        start.assert_not_called()
+    pool = {}
+    saved = engine.handle_request(SerializeNodeToCommandsRequest(node_name=source.name,
+        unique_parameter_uuid_to_values=pool, serialize_all_parameter_values=True))
+    assert saved.succeeded(), saved.result_details
+    entry = next(item for item in saved.set_parameter_value_commands
+                 if item.set_parameter_value_command.parameter_name == image.WIDGET_STATE_PARAMETER)
+    restored = image._normalize_state(decode_value(deepcopy(pool[entry.unique_value_uuid])))
+    expected = [(i, shots[index]["shot_uuid"], shots[index]["selected_source_uids"])
+                for i, index in enumerate((3, 0, 1), 1)]
+    assert [(r["number"], r["shot_uuid"], r["selected_source_uids"]) for r in restored["shot_routing"]["shots"]] == expected
+    assert restored["shot_hierarchy"]["members"] == moved
+    if not is_cgt_fixture:
+        # If scheduling fails after a commit, the user receives a terminal
+        # error. The next successful publication must still retire the owner.
+        latest = source._current_state()
+        last = latest["shot_routing"]["shots"][-1]
+        bound = latest["shot_hierarchy"]
+        remove_last = dict(command, expected_generation=latest["shot_routing"]["generation"],
+            expected_structure=routing.shot_hierarchy_edit_structure(latest), expected_binding_revision=bound["revision"],
+            removed_shot_uuids=[last["shot_uuid"]], removed_shot_revisions={last["shot_uuid"]:last["revision"]},
+            removed_member_ids=[bound["members"][-1]["member_id"]],
+            binding=dict(bound, revision=bound["revision"]+1, members=bound["members"][:-1]))
+        with mock.patch.object(source, "_set_thumbnail_bridge_value", side_effect=bridge), \
+             mock.patch.object(routing, "schedule_post_hydration_reconcile", return_value=False):
+            failed = await send(remove_last)
+            assert failed["outcome"] == "rejected" and failed["state"]["status"] == "REDISTRIBUTION_FAILED"
+            assert source._hmb_shot_retirement == (native.CHANNEL, frozenset([last["shot_uuid"]]))
+        source._reconcile_hmb_shot_routing()
+        for _ in range(200):
+            if not source._hmb_shot_retirement:
+                break
+            await asyncio.sleep(.01)
+        assert not source._hmb_shot_retirement and not source._hmb_redistribution_reply
+    print("PASS native manager 3+5 removal, 4→3→1 by UUID, stale replay and shifted lock rejected, ready + view before ACK, persisted selection, offline reorder, no CGT writes")
+
 async def exercise(engine):
     import HMBImageAssetLibrary as image
     import HMBSeedanceGeneration as seedance
@@ -203,6 +348,10 @@ async def exercise(engine):
                 assert after['cgt_work_start_notice'] == loaded['cgt_work_start_notice']
                 assert restored_node._catalog_page_projection(after)['cgt_restored_project_identity'] == new_root.casefold()
                 print('PASS native cold reopen asynchronously verifies the CGT path; five slots and stored status unchanged')
+            await redistribute(engine, restored_node)
+            if is_cgt_fixture:
+                assert read.call_count == 2
+                write.assert_not_called()
     assert json.dumps(receipts, sort_keys=True) == before
     # The same SDK property setter used by the desktop +Shot dialog must
     # admit another shot while the first Generator owns its render lock.
@@ -219,6 +368,8 @@ async def exercise(engine):
         packet = next(json.loads(call.args[2]) for call in events.call_args_list if call.args[0] is source)
         assert packet['document']['shot_edit_locks'] == [scope]
         assert packet['document']['shot_routing']['active_shot_uuid'] == locked_shot
+        assert packet['shot_status_revision'] == packet['document']['shot_status_revision'] > 0
+        assert source._catalog_page_projection(source._current_state())['shot_status_revision'] == packet['shot_status_revision']
     def submit(state, edits):
         wire = dict(schema=image.IMAGE_ASSET_EDIT_SCHEMA, version=1,
                     widget_runtime_lease=source._hmb_widget_runtime_lease,
@@ -267,6 +418,10 @@ async def exercise(engine):
         assert source._current_state()['shot_routing']['shots'][0]==original
     finally:
         routing.set_shot_edit_lock(owner,None)
+    released = source._catalog_page_projection(source._current_state())
+    assert released['shot_edit_locks'] == [] and released['shot_status_revision'] > packet['shot_status_revision']
+    assert 'shot_status_revision' not in source._current_state(), 'Live clocks must not be stored in a save'
+    assert source._catalog_page_projection(dict(source._current_state(), shot_status_revision=10**6))['shot_status_revision'] == released['shot_status_revision']
     print("PASS Desktop SDK +Shot creates/edits an independent Shot with Shot 1 locked; immutable source and recovery data")
     print('HMB_SHOT_HIERARCHY_HOST=PASS (five independent native Prompt/Agent/Generator executions; split identity; exact naming; save/reopen; immutable recovery and public title; no paid calls)')
 

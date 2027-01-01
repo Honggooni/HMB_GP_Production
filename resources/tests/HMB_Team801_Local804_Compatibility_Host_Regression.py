@@ -27,7 +27,8 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[2]
 ARCHIVE = Path(os.environ.get("HMB_LEGACY_TEAM801_ARCHIVE") or ROOT / ".test-cache/release-v801-local-v802-20261015/published/HMB_GP_Production_v0.8.01_Runtime.zip")
 ARCHIVE_SHA = "c48448f86090eabfbdab909c16b3f63a3e2c612246bcf1ae7994927e114f5b46"
-OUT = ROOT / "reports/release-readiness-local804-20261016/team-compatibility"
+OUT = (Path(os.environ["HMB_RUN_TEMP"]) / "team-compatibility" if os.environ.get("HMB_RUN_TEMP")
+       else ROOT / "reports/release-readiness-local804-20261016/team-compatibility")
 KINDS = ("HMBImageAssetLibrary", "HMBVideoPickerLibrary", "HMBPromptLibrary",
          "HMBAgentLibrary", "HMBFinishLookLibrary", "HMBSeedanceGeneration")
 CHANNEL = "11111111-1111-4111-8111-111111111111"

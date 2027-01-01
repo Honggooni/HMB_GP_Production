@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 from copy import deepcopy
 import json
+import os
 from pathlib import Path
 import sys
 import threading
@@ -141,7 +142,8 @@ async def main(engine):
         "publication_on_owner_loop":True,"stale_query_publications":0,"full_retained_catalog_unchanged":True,
         "native_output_pair_unchanged":True,"legacy_client_full_property_preserved":True,
         "owned_default_and_linked_only":True,"paid_calls":0}
-    out=ROOT/"reports/feature123-local804-20261016/search"
+    out=(Path(os.environ["HMB_RUN_TEMP"]) / "search" if os.environ.get("HMB_RUN_TEMP")
+            else ROOT/"reports/feature123-local804-20261016/search")
     out.mkdir(parents=True,exist_ok=True)
     (out/"native-sdk-result.json").write_text(json.dumps(result,indent=2),encoding="utf-8")
     print(json.dumps(result))

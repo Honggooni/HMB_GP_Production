@@ -126,6 +126,19 @@ def capture(node):
     return deepcopy(values)
 
 
+_KLING_SHOT_DEFAULTS = {n: f"kling_omni_video_shot_{n:02d}.mov" for n in range(1, routing.MAX_SHOTS + 1)}
+
+
+def kling_shot_output(node, value, number):
+    """Renumber only bare defaults minted by fresh(), never a path or a wired output."""
+    if not number or not isinstance(value, str) or value not in _KLING_SHOT_DEFAULTS.values():
+        return value
+    current = _KLING_SHOT_DEFAULTS[number]
+    if value == current or node._has_incoming_parameter_connection("kling_output_file"):
+        return value
+    return current
+
+
 def fresh(node, shot_number=0):
     values = deepcopy(node._hmb_row_defaults)
     values[RECOVERY] = {**values[RECOVERY], "journal_id": str(uuid4())}
@@ -133,7 +146,7 @@ def fresh(node, shot_number=0):
     if shot_number:
         values["output_file"] = node._default_output_filename(values["output_format"], shot_number)
         values["last_frame_file"] = node._default_last_frame_filename(shot_number)
-        values["kling_output_file"] = f"kling_omni_video_shot_{shot_number:02d}.mov"
+        values["kling_output_file"] = _KLING_SHOT_DEFAULTS[shot_number]
     return values
 
 
@@ -149,6 +162,8 @@ def values_for(node, target):
     number = target.get("shot_number", 0)
     values = {**fresh(node, number), **deepcopy({a: saved[a] for a in FIELDS if a in saved})}
     node._normalize_shot_output(values, number)
+    if "kling_output_file" in values:
+        values["kling_output_file"] = kling_shot_output(node, values["kling_output_file"], number)
     return values
 
 
@@ -372,7 +387,7 @@ def _display_page(node, record, number):
             page[name] = value
     if page.get("model_id") == "Kling 4.0":
         output = "kling_output_file"
-        filename = record.get(output, f"kling_omni_video_shot_{number:02d}.mov")
+        filename = kling_shot_output(node, record.get(output, _KLING_SHOT_DEFAULTS[number]), number)
     elif page.get("model_id") in ("Seedance 2.5", "Seedance 2.6"):
         output = "output_file"
         node._normalize_shot_output(page, number)

@@ -372,18 +372,26 @@ def check_picker_read_intent():
         stack.enter_context(patch.object(module, "get_site_settings", return_value={}))
         stack.enter_context(patch.object(module, "site_profiles", return_value=[]))
         stack.enter_context(patch.object(routing, "schedule_post_hydration_reconcile", return_value=True))
-        node = module.HMBImageAssetLibrary(name="image_picker_read_intent")
-        stack.enter_context(patch.object(routing, "_same_flow_nodes",
-            return_value=("flow", [node, picker("deleted", deleted=True), picker("picker")])))
-        node._schedule_cgt_path_restore = lambda: None
-        node._publish_widget_authority_view = lambda *_: None
-        node._queue_cgt_work_start = lambda *_: None
-        node._sync_output = lambda state, **_: state
-        node._cache_shot_routing_snapshot = lambda *_args, **_kwargs: None
         responses = []
-        node._set_thumbnail_bridge_value = responses.append
-        initial[module.WIDGET_RUNTIME_LEASE_KEY] = node._hmb_widget_runtime_lease
-        node.set_parameter_value(module.WIDGET_STATE_PARAMETER, json.dumps(initial), initial_setup=True)
+        pickers = [picker("deleted", deleted=True), picker("picker")]
+        stack.enter_context(patch.object(routing, "_same_flow_nodes",
+            side_effect=lambda owner: ("flow", [owner, *pickers])))
+
+        def reopen(snapshot):
+            # Each cold reopen gets its own SDK object and runtime lease.
+            # The synthetic Picker only records delivery and never reads a scene.
+            fresh = module.HMBImageAssetLibrary(name="image_picker_read_intent")
+            fresh._schedule_cgt_path_restore = lambda: None
+            fresh._publish_widget_authority_view = lambda *_: None
+            fresh._queue_cgt_work_start = lambda *_: None
+            fresh._sync_output = lambda state, **_: state
+            fresh._cache_shot_routing_snapshot = lambda *_args, **_kwargs: None
+            fresh._set_thumbnail_bridge_value = responses.append
+            wire = {**snapshot, module.WIDGET_RUNTIME_LEASE_KEY: fresh._hmb_widget_runtime_lease}
+            fresh.set_parameter_value(module.WIDGET_STATE_PARAMETER, json.dumps(wire), initial_setup=True)
+            return fresh
+
+        node = reopen(initial)
         finish()
         command = dict(schema=routing.SHOT_HIERARCHY_REQUEST_SCHEMA, version=1,
             expected_generation=routes["generation"], expected_binding_revision=0, removed_member_ids=[], binding=binding)
@@ -439,10 +447,20 @@ def check_picker_read_intent():
         # Reopening an already named catalog or changing tabs must be silent.
         reads.clear()
         saved = node._current_state()
-        node.set_parameter_value(module.WIDGET_STATE_PARAMETER, json.dumps(initial), initial_setup=True)
+        if module.ParameterMode is not None:
+            # A direct initial_setup flag cannot overwrite an authored live
+            # hierarchy, even with a valid lease on the same SDK object.
+            stale = {**initial, module.WIDGET_RUNTIME_LEASE_KEY: node._hmb_widget_runtime_lease}
+            try:
+                node.set_parameter_value(module.WIDGET_STATE_PARAMETER, json.dumps(stale), initial_setup=True)
+            except ValueError:
+                assert node._current_state()["shot_hierarchy"] == saved["shot_hierarchy"]
+            else:
+                raise AssertionError("SDK allowed a stale initial value to replace the confirmed catalog")
+        node = reopen(saved)
         finish()
-        node.set_parameter_value(module.WIDGET_STATE_PARAMETER, json.dumps(saved), initial_setup=True)
-        finish()
+        assert node._current_state()["shot_hierarchy"] == saved["shot_hierarchy"]
+        saved = node._current_state()
         switched = copy.deepcopy(saved["shot_routing"])
         switched["active_shot_uuid"] = slots[2]
         locked(lambda: edit(shot_routing=switched))
@@ -465,7 +483,7 @@ def check_picker_read_intent():
         edit(shot_routing=switched)
         finish()
         assert not reads
-        node.set_parameter_value(module.WIDGET_STATE_PARAMETER, json.dumps(initial), initial_setup=True)
+        node = reopen(initial)
         finish()
         renamed = node._current_state()["shot_routing"]
         renamed["shots"][0].update(name="e205s109c001__", name_is_custom=True,
@@ -497,7 +515,8 @@ def check_picker_read_intent():
         renamed["generation"] += 1
         edit(shot_routing=renamed)
         pending_state = node._current_state()
-        node.set_parameter_value(module.WIDGET_STATE_PARAMETER, json.dumps(pending_state), initial_setup=True)
+        assert node._hmb_pending_named_shots
+        node = reopen(pending_state)
         finish()
         assert not reads
 
@@ -538,12 +557,16 @@ def check_picker_read_intent():
         # slot has a previous source, even though both roots can be read.
         retarget = copy.deepcopy(initial)
         retarget["shot_routing"]["shots"][0].update(name="e201s099c001__", name_is_custom=True)
-        node.set_parameter_value(module.WIDGET_STATE_PARAMETER, json.dumps(retarget), initial_setup=True)
+        node = reopen(retarget)
         finish()
         rebindings.clear()
         live = node._current_state()
-        request.update(runtime_instance_id=node._thumbnail_runtime_id(live),
+        node._hmb_cgt_lock = threading.RLock()
+        node._hmb_cgt_generation = 1
+        request.update(runtime_instance_id=node._thumbnail_runtime_id(live), _deadline=time.monotonic() + 30,
+                       request_id=str(uuid4()), session_id=str(uuid4()),
                        hierarchy_request=dict(command, expected_generation=live["shot_routing"]["generation"]))
+        node._hmb_cgt_session = request["session_id"]
         node._hmb_cgt_ready = (node._hmb_cgt_generation, request, "superwings12", reply)
         node._consume_cgt_result()
         assert responses[-1]["outcome"] == "committed"

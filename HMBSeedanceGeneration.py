@@ -8339,6 +8339,83 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
             catalog = getattr(self, "_hmb_shot_catalog_snapshot", None) or {}
             _shot_routing.assert_shot_editable(self, catalog.get("channel_uuid", ""), requested_uuid)
 
+    def _hmb_assert_shots_retirable(self, channel_uuid: str, shot_uuids: frozenset[str]) -> None:
+        """Check active and background pages without resetting any task or journal."""
+        active = _rows.active(self)
+        pages = _rows.state(self)["pages"]
+        catalog = self._hmb_shot_catalog_snapshot or {}
+        for uid in shot_uuids:
+            key = _rows.key({"channel_uuid": channel_uuid, "shot_uuid": uid})
+            if key in self._hmb_row_runs:
+                raise ValueError("Generator에서 작업 중인 샷을 변경할 수 없습니다.")
+            if key == active:
+                preflight = self._hmb_preflight_task
+                if (self._render_edit_operation_active() or self._hmb_model_reset_request
+                        or getattr(self, "_hmb_row_opening", False) or self._hmb_row_runs
+                        or getattr(self, "_hmb_web_rerender_active_claim", None)
+                        or preflight is not None and not preflight.done()):
+                    raise ValueError("Generator 작업이 끝난 뒤 샷을 변경하세요.")
+                page = self
+            elif key in pages:
+                row = self._hmb_seedance_catalog_shot(catalog, channel_uuid, uid)
+                if not row:
+                    continue
+                page = _rows.read_page(self, _rows.identity(catalog, row))
+            else:
+                continue
+            if page._model_reset_job_unresolved():
+                raise ValueError("Generator 작업 결과를 확인한 뒤 샷을 변경하세요.")
+
+    @hmb_binding_mutation
+    def _hmb_retire_shots(self, channel_uuid: str, shot_uuids: frozenset[str], *, catalog) -> None:
+        """A confirmed deletion ends the binding. A disconnected publisher still waits."""
+        if not channel_uuid or catalog.get("channel_uuid") != channel_uuid:
+            return
+        catalog = self._validate_shot_catalog_snapshot(catalog)
+        keys = {_rows.key({"channel_uuid": channel_uuid, "shot_uuid": uid}) for uid in shot_uuids}
+        intent = self._hmb_seedance_mode_intent()
+        active = _rows.active(self)
+        if active in keys:
+            # The first automatic Binding has no intent yet. Opening a page
+            # records its owner in the store. Basket creation binds directly.
+            # A legacy individual pin has only its exact UUID, even if it is
+            # the last remaining Generator on this channel.
+            previous = self._shot_identity()
+            basket = (self.metadata or {}).get("hmb_shot_basket_v1")
+            managed = (_rows.state(self).get("last") == active
+                       or not intent and self.get_parameter_value(SHOT_AUTOCLAIM_ENABLED_PARAMETER) is True
+                       or isinstance(basket, dict) and basket.get("kind") == "generator"
+                       and self._shot_uuid(basket.get("workspace_id")))
+            known = {row["shot_uuid"]: row["number"] for row in (getattr(self, "_hmb_row_view", {}) or {}).get("rows", ())}
+            if (managed and _rows.key(previous) == active and previous["shot_uuid"] in known
+                    and not self._hmb_other_seedance_shot_claims(channel_uuid)):
+                survivors = [row for row in catalog["shots"] if row["shot_uuid"] in known]
+                # Match ImageAsset's fallback in the pre-edit order, even
+                # when the same confirmation also drags surviving rows. A
+                # complete replacement starts on the first new, empty page.
+                survivors.sort(key=lambda row: known[row["shot_uuid"]])
+                target = next((row for row in survivors if known[row["shot_uuid"]] > previous["shot_number"]),
+                              survivors[-1] if survivors else catalog["shots"][0])
+                self._hmb_commit_seedance_mode(target["shot_uuid"], available_catalog=catalog)
+                self._hmb_carry_only_prompt_stamp(intent)
+            else:
+                draft = self._hmb_only_prompt_before_switch(retiring=True)
+                self._hmb_commit_seedance_mode()
+                self._hmb_retired_prompt = (self._hmb_seedance_mode_intent(), draft)
+            self._hmb_suspended_shot_identity = None
+            self._set_hidden_control_value(SHOT_AUTOCLAIM_ENABLED_PARAMETER, False)
+        saved = _rows.state(self)
+        pages = dict(saved["pages"])
+        removed = {key: pages.pop(key) for key in keys.intersection(pages)}
+        if removed or saved.get("last") in keys:
+            # Keep paid tasks, Draft provenance and completed media out of the
+            # selectable pages without deleting their original receipts.
+            _rows.persist(self, pages=pages, retired_pages={**saved.get("retired_pages", {}), **removed},
+                          last="" if saved.get("last") in keys else saved.get("last", ""))
+        for key in keys:
+            self._hmb_row_runtime.pop(key, None)
+            self._hmb_row_checks.pop(key, None)
+
     def _hmb_prompt_owner_for_mode_change(self) -> str:
         """An unknown connection index cannot authorize a write to the native prompt."""
         if not self._runtime_node_is_live(require_registered=True) or hasattr(self, "_web_owner"):
@@ -8388,8 +8465,12 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                 and draft == self._hmb_only_prompt_stamp(previous, text)):
             self.metadata[_HMB_ONLY_PROMPT_DRAFT_METADATA] = self._hmb_only_prompt_stamp(current, text)
 
-    def _hmb_only_prompt_before_switch(self) -> str | None:
+    def _hmb_only_prompt_before_switch(self, *, retiring=False) -> str | None:
         owner = self._hmb_prompt_owner_for_mode_change()
+        if not owner and retiring and self._hmb_managed_prompt_projection() is not None:
+            # Agent has already dropped the old UUID. The retained manager
+            # edge still proves the old text was a projection, not an Only draft.
+            owner = "shot"
         if not owner:
             return None
         if owner == "legacy_projection":
@@ -8663,6 +8744,12 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                 self._hmb_remote_prompt_route = current_route
             else:
                 self._hmb_remote_prompt_route = discovered_route
+            # Restore the independent draft only after the managed Agent edge is gone.
+            pending = getattr(self, "_hmb_retired_prompt", None)
+            if pending and value.get("code") == "only" and value.get("ok"):
+                self._hmb_retired_prompt = None
+                if pending[0] == self._hmb_seedance_mode_intent():
+                    self._hmb_only_prompt_after_switch(pending[1])
             self._hmb_refresh_managed_prompt_projection()
             self._sync_seedance_shot_widget(emit_change=True)
 
@@ -9063,6 +9150,13 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         )
         if isinstance(selected, dict) and selected not in available_shots:
             selected = None
+        if (selected and intent.get("mode") == "shot"
+                and (selected["number"], selected["name"]) != (intent["shot_number"], intent["shot_name"])):
+            # Refresh only the verified UUID's selector after reorder, rename or
+            # deletion. Existing task origins and the selection revision stay intact.
+            self.metadata = {**self.metadata, SEEDANCE_EXECUTION_MODE_METADATA: {
+                **self.metadata[SEEDANCE_EXECUTION_MODE_METADATA],
+                "shot_number": selected["number"], "shot_name": selected["name"]}}
         if (not intent and identity.get("channel_uuid") and identity.get("shot_uuid")
                 and selected is None):
             # Legacy auto-bound workflows have no explicit mode metadata yet.
@@ -10337,7 +10431,7 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
                 self._hmb_my_box_controller().schedule_local_restore()
         if param_name == "output_format" and not initial_setup:
             self._sync_output_filename(str(value))
-        if param_name in {"output_file", "last_frame_file"}:
+        if param_name in {"output_file", "last_frame_file"} or (param_name == "kling_output_file" and initial_setup):
             # Serialized legacy defaults can arrive before or after the hidden
             # Shot quartet. Re-evaluate both managed names after either value
             # is hydrated. Keep custom folders and stems on format migration.
@@ -11359,6 +11453,13 @@ class HMBSeedanceGeneration(SuccessFailureNode, _managed_seedance.SeedanceGenera
         ).strip().lower()
         self._sync_output_filename(requested)
         self._sync_last_frame_filename()
+        kling = self.get_parameter_value("kling_output_file")
+        if isinstance(kling, str):
+            updated = _rows.kling_shot_output(self, kling, self._bound_output_shot_number())
+            if updated != kling:
+                super().set_parameter_value("kling_output_file", updated)
+                with suppress(Exception):
+                    self.publish_update_to_parameter("kling_output_file", updated)
 
     def _synchronize_model_output_contract(
         self,

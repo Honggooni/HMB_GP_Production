@@ -11,6 +11,7 @@ import asyncio
 from contextlib import ExitStack
 from copy import deepcopy
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -320,7 +321,8 @@ async def exercise(engine, phase, out):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--out", type=Path, default=ROOT / "reports/sound-automatic-chain-20261104")
+    parser.add_argument("--out", type=Path, default=(Path(os.environ["HMB_RUN_TEMP"]) / "sound-automatic-chain" if os.environ.get("HMB_RUN_TEMP")
+            else ROOT / "reports/sound-automatic-chain-20261104"))
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     harness.exercise = exercise

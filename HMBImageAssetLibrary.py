@@ -7549,6 +7549,25 @@ def _read_cgt_image_project(target):
     return catalog, facts
 
 
+def _is_local_shot_confirmation(stored_binding, command):
+    """A pure reorder grants no new CGT access and changes no task or group."""
+    if command["version"] != 2:
+        return False
+    binding = command["binding"]
+    if not binding.get("cgt_scope"):
+        return True
+    if ("ordered_shot_uuids" not in command or command["removed_shot_uuids"]
+            or command["removed_member_ids"] or not stored_binding):
+        return False
+    # Compare the persisted project, before any path-restoration projection.
+    # Rebase has already restored current statuses on surviving task IDs.
+    def unordered(value):
+        return dict(value, revision=0, members={
+            row["member_id"]: dict(row, selection_order=0) for row in value["members"]
+        })
+    return unordered(binding) == unordered(stored_binding)
+
+
 def _apply_cgt_project_edit(current, command, target, catalog_read=None):
     """Rebase against the original project first. Publish only the final combined state."""
     if not target:
@@ -7569,18 +7588,24 @@ def _apply_cgt_project_edit(current, command, target, catalog_read=None):
                  "project_uid": target["project_uid"]}
     if prior:
         projected["shot_hierarchy"] = dict(prior, project_identity=_cgt_project_identity(target))
-    prepared = _hmb_shot_routing.apply_shot_hierarchy_edit(
-        projected, {key: value for key, value in command.items() if key != "expected_structure"})
+    if command.get("version") == 2:
+        # The original owner was checked before resolving the target. Rebase
+        # the validated command only onto the server's projected project.
+        command = dict(command, expected_structure=_hmb_shot_routing.shot_hierarchy_edit_structure(projected),
+                       expected_generation=projected["shot_routing"]["generation"])
+    else:
+        command = {key: value for key, value in command.items() if key != "expected_structure"}
+    prepared = _hmb_shot_routing.apply_shot_hierarchy_edit(projected, command)
     if catalog_read is None:
         return prepared
     catalog, facts = catalog_read
     # Merge neutral filesystem facts into the *latest* node, not the worker's
     # starting snapshot, so a concurrent user import cannot disappear.
+    expected_media = {row["shot_uuid"]: row["selected_source_uids"] for row in prepared["shot_routing"]["shots"]}
     prepared = _merge_scan_with_state(facts, {**current, "shot_routing": prepared["shot_routing"],
-                                               "shot_hierarchy": prepared["shot_hierarchy"]})
+                                               "assets": prepared["assets"], "shot_hierarchy": prepared["shot_hierarchy"]})
     retained = {row["source_uid"] for row in prepared["assets"]}
-    if (any(row["selected_source_uids"] != prepared["shot_routing"]["shots"][i]["selected_source_uids"]
-            for i, row in enumerate(rows))
+    if (expected_media != {row["shot_uuid"]: row["selected_source_uids"] for row in prepared["shot_routing"]["shots"]}
             or any(a.get("source_kind") == "user" and a.get("source_uid") not in retained
                    for a in current["assets"])):
         raise _CgtProjectInUse("연결된 이미지를 유지할 수 없습니다.")
@@ -11506,6 +11531,7 @@ class HMBImageAssetLibrary(DataNode):
 
     def __init__(self, **kwargs: Any):
         self._hmb_widget_runtime_lease = str(uuid.uuid4())
+        self._hmb_shot_status_lock = threading.RLock()
         self._hmb_image_bash_mutation_receipts: OrderedDict[str, Dict[str, Any]] = OrderedDict()
         self._hmb_workspace_local_assignment = contextvars.ContextVar("hmb_asset_workspace_local", default=None)
         self._hmb_widget_constructing = True
@@ -11650,6 +11676,9 @@ class HMBImageAssetLibrary(DataNode):
         self._hmb_last_reconciled_shot_catalog_identity = ""
         self._hmb_reserved_shot_catalog_identity = ""
         self._hmb_pending_named_shots = None
+        self._hmb_shot_retirement = None
+        self._hmb_redistribution_reply = None
+        self._hmb_redistribution_token = None
         self._ensure_parameters()
         self._accept_widget_state_baseline(
             _get_parameter_raw(self, WIDGET_STATE_PARAMETER)
@@ -11959,7 +11988,9 @@ class HMBImageAssetLibrary(DataNode):
             getattr(self, "_hmb_widget_constructing", False) or getattr(self, "_hmb_state_syncing", False)
             or getattr(self, "_hmb_restoring_widget_state", False)
         ):
-            with self._workspace_assignment_scope():
+            with self._workspace_assignment_scope() as lease:
+                if initial_setup and ParameterMode is None:
+                    lease["legacy_restore"] = True
                 return self._set_parameter_value_guarded(param_name, value, initial_setup=initial_setup,
                     emit_change=emit_change, skip_before_value_set=skip_before_value_set)
         return self._set_parameter_value_guarded(param_name, value, initial_setup=initial_setup,
@@ -12308,6 +12339,19 @@ class HMBImageAssetLibrary(DataNode):
             if before != after or edits_selected:
                 _hmb_shot_routing.assert_shot_editable(self, channel, shot)
 
+    def _assert_shot_confirmation_allowed(self, current, prepared, command):
+        self._assert_locked_sources_preserved(current, prepared, confirming=True)
+        if command["version"] != 2:
+            return
+        channel = current["shot_routing"]["channel_uuid"]
+        scopes = [(channel, row["shot_uuid"]) for row in current["shot_routing"]["shots"]]
+        before = self._hmb_source_shot_keys(current, scopes)
+        after = self._hmb_source_shot_keys(prepared, scopes)
+        # A survivor can also be working. Its number, parent or ownership
+        # must not change while an asynchronous consumer owns that Shot.
+        affected = frozenset(uid for _, uid in scopes if before[channel, uid] != after[channel, uid])
+        _hmb_shot_routing.assert_shots_retirable(self, channel, affected)
+
     def _hmb_shot_edit_locks_changed(self):
         if getattr(self, "workflow", None) and not getattr(self, "_hmb_node_deleted", False):
             state = getattr(self, "_hmb_catalog_search_authority", None)
@@ -12330,8 +12374,23 @@ class HMBImageAssetLibrary(DataNode):
                 self._hmb_picker_view = (busy, revision)
             return {"picker_read_busy": busy, "picker_read_revision": revision}
 
+    def _shot_status_view(self, state, *, committed=False):
+        # A render can both start and finish within one UI edit. Order page
+        # snapshots and status events by the live node's own observations,
+        # independent of scans, picker reads and clocks in a restored save.
+        if not hasattr(self, "_hmb_shot_status_lock"):
+            self._hmb_shot_status_lock = threading.RLock()
+        with self._hmb_shot_status_lock:
+            fields = _hmb_shot_routing.source_shot_status_fields(self, state, committed=committed, require_render=True)
+            previous, revision = getattr(self, "_hmb_shot_status_view", (None, 0))
+            if fields != previous:
+                if previous is not None or any(fields.values()):
+                    revision += 1
+                self._hmb_shot_status_view = (fields, revision)
+            return {**fields, "shot_status_revision": revision}
+
     def _publish_source_status_if_changed(self, state, *, committed=False):
-        view = _hmb_shot_routing.source_shot_status_fields(self, state, committed=committed, require_render=True)
+        view = self._shot_status_view(state, committed=committed)
         view.update(self._picker_read_view(state))
         previous = getattr(self, "_hmb_last_shot_status", None)
         if view == previous or (previous is None and not any(view.values())):
@@ -13216,7 +13275,8 @@ class HMBImageAssetLibrary(DataNode):
                 ) == identity
             ):
                 self._hmb_reserved_shot_catalog_identity = ""
-                self._hmb_pending_named_shots = None
+                if not getattr(self, "_hmb_shot_retirement", None):
+                    self._hmb_pending_named_shots = None
         except Exception as exc:
             if _clean(
                 getattr(
@@ -13226,7 +13286,8 @@ class HMBImageAssetLibrary(DataNode):
                 )
             ) == identity:
                 self._hmb_reserved_shot_catalog_identity = ""
-                self._hmb_pending_named_shots = None
+                if not getattr(self, "_hmb_shot_retirement", None):
+                    self._hmb_pending_named_shots = None
             _diagnostic_exception("Shot routing reconciliation failed", exc)
 
     def _queue_named_shots(self, state: dict, shot_uuids: tuple[str, ...], *,
@@ -13235,8 +13296,10 @@ class HMBImageAssetLibrary(DataNode):
         if not shot_uuids or not state or getattr(self, "_hmb_node_deleted", False):
             return
         token = _shot_routing_catalog_identity(state, normalized=True)
-        ready = token == getattr(self, "_hmb_last_reconciled_shot_catalog_identity", "")
+        ready = token in (getattr(self, "_hmb_last_reconciled_shot_catalog_identity", ""),
+                          getattr(self, "_hmb_redistribution_token", None))
         if not (ready or token == getattr(self, "_hmb_reserved_shot_catalog_identity", "")
+                or getattr(self, "_hmb_shot_retirement", None)
                 or state.get("scan_busy") or state.get("thumbnail_busy")
                 or (getattr(self, "_hmb_selection_resolution_work", None) or {}).get("active")):
             return
@@ -13285,6 +13348,15 @@ class HMBImageAssetLibrary(DataNode):
         except Exception as exc:
             _diagnostic_warning("Could not locate Pickers in this flow", exc)
 
+    def _hmb_redistribution_matches(self, snapshot):
+        """Verify the exact source before any consumer archives an outgoing page."""
+        routing = _catalog_read_view(self)["shot_routing"]
+        document = {"channel_uuid": routing["channel_uuid"], "generation": routing["generation"],
+                    "shots": _catalog_shot_rows(routing)}
+        return (snapshot.get("publisher_instance_uuid") == routing["publisher_instance_uuid"]
+                and all(snapshot.get(key) == value for key, value in document.items())
+                and snapshot.get("metadata_sha256") == _sha256_canonical(document))
+
     def _hmb_shot_routing_reconcile_finished(
         self,
         acknowledgement: Any,
@@ -13306,19 +13378,92 @@ class HMBImageAssetLibrary(DataNode):
         ):
             return
         self._hmb_reserved_shot_catalog_identity = ""
-        if (
-            acknowledgement.get("completed") is not True
-            or _clean(acknowledgement.get("code")) != "ready"
-        ):
-            self._hmb_pending_named_shots = None
+        ready = acknowledgement.get("completed") is True and _clean(acknowledgement.get("code")) == "ready"
+        retiring = getattr(self, "_hmb_shot_retirement", None)
+        confirming = getattr(self, "_hmb_redistribution_token", None) is not None
+        catalog_only = ((retiring or confirming) and acknowledgement.get("completed") is False
+                        and acknowledgement.get("code") == "catalog_delivered")
+        if not ready and not catalog_only:
+            if not retiring:
+                self._hmb_pending_named_shots = None
+            if getattr(self, "_hmb_redistribution_reply", None):
+                self._finish_shot_redistribution(False)
             return
         state = _catalog_read_view(self)
         current_identity = _shot_routing_catalog_identity(state, normalized=True)
         if current_identity == token:
-            self._hmb_last_reconciled_shot_catalog_identity = token
-            self._deliver_named_shots(state)
-            from _hmb_analysis_delivery import schedule_analysis_refresh
-            schedule_analysis_refresh(self)
+            if ready:
+                self._hmb_last_reconciled_shot_catalog_identity = token
+            elif confirming:
+                # This receipt is local to the edit. Leave normal route retry
+                # and the missing Prompt notice active for the Agent.
+                self._hmb_redistribution_token = token
+            self._hmb_shot_retirement = None
+            if getattr(self, "_hmb_pending_named_shots", None):
+                self._deliver_named_shots(state)
+            if getattr(self, "_hmb_redistribution_reply", None):
+                self._finish_shot_redistribution(True)
+            if ready:
+                from _hmb_analysis_delivery import schedule_analysis_refresh
+                schedule_analysis_refresh(self)
+        elif getattr(self, "_hmb_redistribution_reply", None):
+            self._finish_shot_redistribution(False)
+
+    def _await_shot_redistribution(self, request, response, committed):
+        """Only an exact, hydrated router pass can acknowledge an applied edit."""
+        token = _shot_routing_catalog_identity(committed, normalized=True)
+        self._hmb_redistribution_reply = (response, _hmb_shot_routing.shot_hierarchy_edit_structure(committed))
+        if token in (getattr(self, "_hmb_last_reconciled_shot_catalog_identity", ""),
+                     getattr(self, "_hmb_redistribution_token", None)):
+            self._hmb_shot_retirement = None
+            self._finish_shot_redistribution(True)
+            return
+        if not (getattr(self, "_hmb_reserved_shot_catalog_identity", "") or committed.get("scan_busy")
+                or committed.get("thumbnail_busy") or (getattr(self, "_hmb_selection_resolution_work", None) or {}).get("active")):
+            self._finish_shot_redistribution(False)
+            return
+        # A lookup, scan or superseding media update can consume the pending
+        # generation. Never leave an editor waiting indefinitely for a callback.
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = getattr(getattr(getattr(self, "engine", None), "event_manager", None), "event_loop", None)
+        if loop is None or loop.is_closed():
+            self._finish_shot_redistribution(False)
+            return
+        delay = max(0, request["_deadline"] - time.monotonic())
+        try:
+            self._hmb_redistribution_timeout = loop.call_later(delay, self._finish_shot_redistribution, False, response)
+        except RuntimeError:
+            self._finish_shot_redistribution(False, response)
+
+    def _finish_shot_redistribution(self, ready, expected=None):
+        pending = getattr(self, "_hmb_redistribution_reply", None)
+        if not pending or (expected is not None and pending[0] is not expected):
+            return
+        self._hmb_redistribution_reply = None
+        self._hmb_redistribution_token = None
+        timer = getattr(self, "_hmb_redistribution_timeout", None)
+        if timer:
+            timer.cancel()
+            self._hmb_redistribution_timeout = None
+        if not self._scan_owner_is_current():
+            return
+        response, structure = pending
+        try:
+            current = self._current_state()
+            ready = ready and structure == _hmb_shot_routing.shot_hierarchy_edit_structure(current)
+            # Deliver the authoritative screen before the bridge closes the
+            # modal, including the case where the source committed but a
+            # downstream owner failed to accept the new catalog.
+            if self._publish_widget_authority_view(current) == "":
+                ready = False
+        except Exception:
+            ready = False
+            _LOGGER.exception("Could not publish the redistributed Shot catalog.")
+        if not ready:
+            response.update(outcome="rejected", state={"status": "REDISTRIBUTION_FAILED"})
+        self._set_thumbnail_bridge_value(response)
 
     def _publish_completed_catalog_scan(
         self,
@@ -13482,6 +13627,11 @@ class HMBImageAssetLibrary(DataNode):
             retained = base.get("shot_hierarchy") or {}
             # Full widget writes must obey the same rule as explicit edits.
             # Preserve an unchanged legacy binding on unrelated media changes.
+            if retained and raw.get("shot_hierarchy") != retained:
+                lease = self._workspace_assignment() or {}
+                if (not lease.get("legacy_restore") and not lease.get("shot_hierarchy_edit")
+                        and _hmb_shot_routing.hierarchy_project_key(raw) == _hmb_shot_routing.hierarchy_project_key(base)):
+                    raise ValueError("샷 구성이 변경되었습니다. 샷 관리기에서 다시 확인하세요.")
             if raw.get("shot_hierarchy") and raw["shot_hierarchy"] != retained:
                 _hmb_shot_routing.normalize_shot_hierarchy(raw["shot_hierarchy"], for_edit=True)
             if (retained.get("cgt_account_id") and raw.get("shot_hierarchy") != retained
@@ -13562,7 +13712,7 @@ class HMBImageAssetLibrary(DataNode):
         if edits.get("shot_hierarchy_request"):
             return self._prepare_shot_hierarchy_edit(raw, edits["shot_hierarchy_request"])
         if edits.get("shot_hierarchy", base.get("shot_hierarchy", {})) != base.get("shot_hierarchy", {}):
-            raise ValueError("샷 구성은 연필 창에서 확정해야 합니다.")
+            raise ValueError("샷 구성은 샷 관리기에서 확정해야 합니다.")
         if (not isinstance(selected, list) or len(selected) > MAX_SELECTED_IMAGES
                 or any(not isinstance(uid, str) or not uid for uid in selected)
                 or len(set(selected)) != len(selected)):
@@ -13587,6 +13737,10 @@ class HMBImageAssetLibrary(DataNode):
         old_generation = _non_negative_int(current_routing.get("generation"))
         current_ids = list(old_rows)
         submitted_ids = [row["shot_uuid"] for row in rows]
+        if base.get("shot_hierarchy") and (submitted_ids != current_ids or any(
+                row.get(field) != old_rows[row["shot_uuid"]].get(field)
+                for row in rows for field in ("number", "name", "name_is_custom"))):
+            raise ValueError("샷 구성은 샷 관리기에서 확정해야 합니다.")
         if new_generation < old_generation:
             # File verification can advance its publication cursor before the
             # browser receives that acknowledgement. A newer click may carry
@@ -13746,6 +13900,8 @@ class HMBImageAssetLibrary(DataNode):
         base = dict(_parse_mapping(getattr(self, "_hmb_last_accepted_widget_state", "")))
         if not base or base.get("schema") != STATE_SCHEMA or self._widget_state_is_stale(raw):
             raise ValueError("샷 라이브러리를 새로 확인한 뒤 다시 구성하세요.")
+        if not isinstance(request, dict) or request.get("version") != 1 or request.get("removed_member_ids"):
+            raise ValueError("샷 삭제는 최신 샷 관리기에서 확인하세요.")
         prepared = _hmb_shot_routing.apply_shot_hierarchy_edit(base, request)
         edited = prepared.get("shot_hierarchy", {})
         if any(row.get("origin") == "cgt" for row in edited.get("members", [])):
@@ -15017,7 +15173,7 @@ class HMBImageAssetLibrary(DataNode):
         projected = self._cgt_binding_for_active_path(state, binding)
         if projected is not binding:
             dto["cgt_restored_project_identity"] = projected["project_identity"]
-        dto.update(shot_status if shot_status is not None else _hmb_shot_routing.source_shot_status_fields(self, state, require_render=True))
+        dto.update(shot_status if shot_status is not None else self._shot_status_view(state))
         if shot_status is None or "picker_read_busy" not in shot_status:
             dto.update(self._picker_read_view(state))
         cached = page.get("cached_thumbnails", {})
@@ -17583,9 +17739,15 @@ class HMBImageAssetLibrary(DataNode):
                 self._hmb_cgt_restore_attempt = None
             command = request.get("hierarchy_request")
             if request["operation"] == "cgt_confirm":
+                stored_binding = current.get("shot_hierarchy")
                 current = self._with_verified_cgt_path(current)
                 failure = "EDIT_LOCKED"
                 try:
+                    if getattr(self, "_hmb_redistribution_reply", None):
+                        raise ValueError("샷 재분배가 끝난 뒤 다시 시도하세요.")
+                    if getattr(self, "_hmb_shot_retirement", None):
+                        self._reconcile_hmb_shot_routing()
+                        raise ValueError("이전 샷 삭제를 동기화한 뒤 다시 시도하세요.")
                     if bool(getattr(self, "lock", False)) or str(getattr(self, "state", "")).casefold() == "resolving":
                         raise ValueError("Griptape 편집 잠금")
                     failure = "SOURCE_CHANGED"
@@ -17598,10 +17760,14 @@ class HMBImageAssetLibrary(DataNode):
                     failure = "SHOT_STRUCTURE_CHANGED"
                     # A media/status refresh is not an edit of the Shot forest.
                     command = _hmb_shot_routing.rebase_shot_hierarchy_edit(current, command)
+                    if (command["version"] == 1 and command["removed_member_ids"]
+                            or command["version"] == 2 and request.get("bind_only")):
+                        raise ValueError("샷 삭제는 최신 샷 관리기에서 확인하세요.")
                     binding = command.get("binding") or {}
                     scope_id = (binding.get("cgt_scope") or {}).get("project_id")
                     target = None
-                    if binding.get("project_identity") != request["project_identity"] or not request["project_identity"]:
+                    local = _is_local_shot_confirmation(stored_binding, command)
+                    if binding.get("project_identity") != request["project_identity"] or (not request["project_identity"] and not local):
                         failure = "PROJECT_UNAVAILABLE"
                         # Only a target resolved for this dialog may cross project
                         # scopes. No path from a widget becomes a scan root.
@@ -17615,14 +17781,14 @@ class HMBImageAssetLibrary(DataNode):
                     failure = "SHOT_STRUCTURE_CHANGED"
                     prepared = _apply_cgt_project_edit(current, command, target)
                     failure = "EDIT_LOCKED"
-                    self._assert_locked_sources_preserved(current, prepared, confirming=True)
+                    self._assert_shot_confirmation_allowed(current, prepared, command)
                     failure = "SOURCE_CHANGED"
                     if (request.get("cgt_project_id") and scope_id
                             and request["cgt_project_id"].lower() != scope_id.lower()):
                         raise ValueError("확정할 CGT 프로젝트가 선택한 샷 범위와 다릅니다.")
-                    request = dict(request, hierarchy_request=command,
+                    request = dict(request, hierarchy_request=command, _local_confirm=local,
                                    cgt_project_id=scope_id or request.get("cgt_project_id", ""))
-                except (ValueError, TypeError, KeyError) as exc:
+                except (ValueError, TypeError, KeyError, RuntimeError) as exc:
                     # The editor must receive a terminal response, not a native
                     # SetParameterValue failure followed by a 30-second wait.
                     if isinstance(exc, _PickerReadBusy):
@@ -17694,7 +17860,11 @@ class HMBImageAssetLibrary(DataNode):
                     try:
                         prepared_reader = intent.get("_prepared_reader")
                         restore = intent.get("_path_restore")
-                        if restore is not None:
+                        if intent.get("_local_confirm"):
+                            # Manual-only selections and unchanged task rosters
+                            # being reordered need no CGT SDK request.
+                            result = {"status": "ready", "tasks": []}
+                        elif restore is not None:
                             result = _hmb_cgt.catalog(restore[1][1], binding=restore[1][2],
                                 cancel=cancel, restore_path=True)
                         elif callable(prepared_reader) and binding is None:
@@ -17783,7 +17953,9 @@ class HMBImageAssetLibrary(DataNode):
                 except Exception as exc:
                     _diagnostic_exception("CGT path restore view invalidation failed", exc)
         outcome = "ready" if result.get("status") == "ready" else "rejected"
+        redistribute = False
         if request["operation"] == "cgt_confirm" and outcome == "ready":
+            stored_binding = current.get("shot_hierarchy")
             current = self._with_verified_cgt_path(current)
             failure = "SHOT_STRUCTURE_CHANGED"
             try:
@@ -17798,28 +17970,46 @@ class HMBImageAssetLibrary(DataNode):
                                or result.get("tls_verified") is not True or result.get("hostname_verified") is not True
                                or not request.get("_catalog_read")):
                     raise ValueError("CGT 프로젝트를 다시 확인하세요.")
-                _hmb_cgt.verify_binding(command["binding"], target["project_id"] if target else project_id,
-                                        result, refresh_status=True)
+                if request.get("_local_confirm"):
+                    if target or not _is_local_shot_confirmation(stored_binding, command):
+                        raise ValueError("샷 구성이 변경되었습니다. 현재 구성을 다시 확인하세요.")
+                else:
+                    _hmb_cgt.verify_binding(command["binding"], target["project_id"] if target else project_id,
+                                            result, refresh_status=True)
                 failure = "SHOT_STRUCTURE_CHANGED"
                 prepared = _apply_cgt_project_edit(current, command, target, request.get("_catalog_read"))
                 failure = "EDIT_LOCKED"
                 # Status belongs to the authenticated read. The local structural
                 # rebase above may carry the previous Wait/Work value forward.
-                statuses = {task["task_id"]: task["status"] for task in result["tasks"]}
-                for member in prepared["shot_hierarchy"]["members"]:
-                    if member["origin"] == "cgt":
-                        member["status"] = statuses[member["cgt_task_id"]]
+                if not request.get("_local_confirm"):
+                    statuses = {task["task_id"]: task["status"] for task in result["tasks"]}
+                    for member in prepared["shot_hierarchy"]["members"]:
+                        if member["origin"] == "cgt":
+                            member["status"] = statuses[member["cgt_task_id"]]
                 # A Picker READ can start during the authenticated CGT lookup.
-                self._assert_locked_sources_preserved(current, prepared, confirming=True)
+                self._assert_shot_confirmation_allowed(current, prepared, command)
                 with lock:
                     if serial != self._hmb_cgt_generation or getattr(self, "_hmb_node_deleted", False):
                         return
                 failure = "APPLY_FAILED"
+                redistribute = command["version"] == 2
+                if redistribute:
+                    self._hmb_redistribution_token = ""
+                    removed = frozenset(command["removed_shot_uuids"])
+                    if removed:
+                        self._hmb_shot_retirement = (current["shot_routing"]["channel_uuid"], removed)
+                    prepared[UI_EDIT_REVISION_KEY] = min(MAX_UI_EDIT_REVISION, current[UI_EDIT_REVISION_KEY] + 1)
+                    self._hmb_hydration_adopted = True
                 try:
                     committed = self._publish_state(prepared)
+                    if redistribute:
+                        self._hmb_widget_live_authored = True
                 except Exception:
                     # A local publication failure must not strand a partially
                     # accepted name/binding snapshot or trigger another CGT read.
+                    if redistribute:
+                        self._hmb_shot_retirement = None
+                        self._hmb_redistribution_token = None
                     self._publish_state(current)
                     raise
                 outcome = "committed"
@@ -17830,12 +18020,19 @@ class HMBImageAssetLibrary(DataNode):
                             and self._hmb_cgt_session == request["session_id"]):
                         self._hmb_cgt_session = None
                         self._hmb_cgt_image_choice = None
+                previous_sources = _authored_picker_sources(current)
+                sources = _authored_picker_sources(committed)
                 self._queue_named_shots(committed, tuple(
                     member["gp_shot_uuid"] for member in prepared["shot_hierarchy"]["members"]
                     if member["parent_id"] is None
-                ), previous_sources=_authored_picker_sources(current))
+                    and (not redistribute or previous_sources.get(member["gp_shot_uuid"]) != sources.get(member["gp_shot_uuid"]))
+                ), previous_sources=previous_sources)
                 try:
-                    if not request.get("bind_only"):
+                    old_tasks = {m["cgt_task_id"] for m in (current.get("shot_hierarchy") or {}).get("members", [])
+                                 if m["origin"] == "cgt"}
+                    added_task = any(m["origin"] == "cgt" and m["cgt_task_id"] not in old_tasks
+                                     for m in prepared["shot_hierarchy"]["members"])
+                    if not request.get("bind_only") and (not redistribute or added_task):
                         self._queue_cgt_work_start(request, current, prepared)
                 except Exception:
                     # The accepted Shot commit is not rolled back because its
@@ -17853,10 +18050,11 @@ class HMBImageAssetLibrary(DataNode):
                 # but Editor 0.130 does not deliver that event as a widget value.
                 # Publish the bounded canonical view before acknowledging the
                 # commit, without writing a presentation page into saved state.
-                try:
-                    self._publish_widget_authority_view(self._current_state())
-                except Exception:
-                    _LOGGER.exception("CGT Shot commit was saved but its widget view could not be published.")
+                if not redistribute:
+                    try:
+                        self._publish_widget_authority_view(self._current_state())
+                    except Exception:
+                        _LOGGER.exception("CGT Shot commit was saved but its widget view could not be published.")
                 result = {"status": "committed"}
             except Exception as exc:
                 outcome = "rejected"
@@ -17889,7 +18087,10 @@ class HMBImageAssetLibrary(DataNode):
                                                       result["account_id"], target)
                         result.update(can_bind=True, target_project_identity=_cgt_project_identity(target))
         response.update(phase="result", outcome=outcome, state=result)
-        self._set_thumbnail_bridge_value(response)
+        if outcome == "committed" and redistribute:
+            self._await_shot_redistribution(request, response, committed)
+        else:
+            self._set_thumbnail_bridge_value(response)
 
     def _publish_widget_authority_view(self, state: Dict[str, Any]) -> str:
         """Public view event only; never write a property/output storage slot."""
@@ -18589,6 +18790,12 @@ class HMBImageAssetLibrary(DataNode):
             _release_import_child_removal_observers(self)
             self._hmb_reserved_shot_catalog_identity = ""
             self._hmb_pending_named_shots = None
+            self._hmb_shot_retirement = None
+            self._hmb_redistribution_reply = None
+            self._hmb_redistribution_token = None
+            timer = getattr(self, "_hmb_redistribution_timeout", None)
+            if timer:
+                timer.cancel()
             self._hmb_fresh_registration_scan_key = ""
             release = getattr(
                 _hmb_shot_routing,

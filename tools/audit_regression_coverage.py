@@ -97,6 +97,9 @@ def classify_result(row: dict[str, Any], returncode: int, output: str) -> tuple[
 _LEGACY_OUTPUTS = (
     "HMB_AUTHORITY_TIMEOUT_REPORT_DIR", "HMB_BASH_COLD_GAP_REPORT_DIR",
     "HMB_BASH_COLD_WRAPPER_REPORT_DIR", "HMB_CONTINUE_ART_REPORT",
+    "HMB_BASH_APPLY_READINESS_REPORT_DIR", "HMB_BASH_APPLY_WORKER_REPORT_DIR",
+    "HMB_BASH_COLD_ADMISSION_REPORT_DIR", "HMB_BASH_COLD_RESTORE_REPORT_DIR",
+    "HMB_QUEUE_HOST_REPORT_DIR", "HMB_WORKSPACE_INTENT_REPORT_DIR",
     "HMB_INSTANCE_EDIT_REPORT_DIR", "HMB_LIFECYCLE_REPORT_DIR",
     "HMB_POPUP_REPORT_DIR", "HMB_PREFLIGHT_REPORT_DIR", "HMB_PROMPT_ACK_REPORT_DIR",
     "HMB_QUEUE_REPORT_DIR", "HMB_RETRY_REPORT_DIR", "HMB_RUNTIME_LEASE_REPORT_DIR",
@@ -105,6 +108,8 @@ _LEGACY_OUTPUTS = (
 
 
 def redirect_test_outputs(env: dict[str, str], folder: Path) -> None:
+    # Desktop preflight builds a fresh environment for each isolated test.
+    env.setdefault("HMB_RUN_TEMP", str(folder))
     inherited = env.get("HMB_TEST_REPORT_DIR")
     env["HMB_TEST_REPORT_DIR"] = str(folder)
     for name in _LEGACY_OUTPUTS:

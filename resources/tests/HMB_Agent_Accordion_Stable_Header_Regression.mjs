@@ -41,14 +41,28 @@ try{
   window.snapshot=()=>({title:originalLabel.textContent,theme:originalHeader.getAttribute('data-shot-number'),accent:getComputedStyle(originalHeader).getPropertyValue('--hmb-shot-accent').trim(),header_top:originalHeader.getBoundingClientRect().top,header_height:originalHeader.getBoundingClientRect().height,node_height:sdk.getBoundingClientRect().height,other_theme:otherHeader.querySelector('.hmb-agent-dashboard').getAttribute('data-shot-number')});
  },source);
  const initial=await page.evaluate(()=>{window.initialRow=rowProps(1);return snapshot();});
+ // A new header catalog can arrive before the SDK updates its fixed row parameters.
+ const headerFirst=()=>page.evaluate(()=>{
+  const props=headerProps(4);
+  props.value.shot_catalog.shots=[1,4,2,3,5].map((id,i)=>({...catalog.shots[id-1],number:i+1}));
+  props.value.shot_catalog.generation++;
+  props.value.shot.number=2;
+  headerHandle.update(props);
+  const {theme,accent,other_theme}=snapshot();
+  headerHandle.update(headerProps(selected));
+  return {theme,accent,other_theme};
+ });
  const immediate=await page.evaluate(()=>{rows[3].querySelector('.agent-shot-tab').click();return snapshot();});
  assert.equal(immediate.theme,'4');assert.equal(immediate.accent,'#8B5CF6');assert.equal(immediate.title,initial.title);assert.equal(immediate.header_top,initial.header_top);assert.equal(immediate.header_height,64);assert.equal(immediate.node_height,initial.node_height);assert.equal(immediate.other_theme,'5');
  await page.waitForFunction(()=>calls.length===1);
+ assert.deepEqual(await headerFirst(),{theme:'2',accent:'#3B82F6',other_theme:'5'});
  await page.evaluate(()=>{headerHandle.update({...headerProps(1),disabled:true});otherHandle.update(headerProps(5));});
  assert.deepEqual(await page.evaluate(()=>rows.flatMap((row,i)=>row.querySelector('[aria-pressed=true]')?[i+1]:[])),[4]);
  assert.equal(await page.evaluate(()=>snapshot().theme),'4');
  receipt.cases.push('Selecting Shot 4 immediately changes only the fixed AG header color; stale header props and a different node with the same channel cannot undo or adopt it');
  await page.evaluate(()=>ack(0));
+ assert.deepEqual(await headerFirst(),{theme:'2',accent:'#3B82F6',other_theme:'5'});
+ receipt.cases.push('Pending and confirmed Shot 4 use the blue slot 2 accent on a header-first reorder without changing another Agent');
  const ordered=await page.evaluate(()=>({ids:Array.from(sdk.children).map(item=>item.id),snapshot:snapshot(),header:header.querySelector('.hmb-agent-dashboard')===originalHeader,input:document.querySelector('#native-input')===originalInput}));
  assert.deepEqual(ordered.ids,['header','row1','row2','row3','row4',...Array.from({length:22},(_,i)=>`native-${i}`),'row5']);assert.equal(ordered.header,true);assert.equal(ordered.input,true);assert.equal(ordered.snapshot.node_height,initial.node_height);
  const initialReplay=await page.evaluate(async()=>{

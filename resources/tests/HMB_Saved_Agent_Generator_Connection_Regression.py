@@ -367,7 +367,8 @@ async def registered_stage(engine, modules, callback):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--out", type=Path, default=ROOT / "reports/saved-agent-generator-disconnect-audit-20261102/agent-review")
+    parser.add_argument("--out", type=Path, default=(Path(os.environ["HMB_RUN_TEMP"]) / "agent-connection" if os.environ.get("HMB_RUN_TEMP")
+            else ROOT / "reports/saved-agent-generator-disconnect-audit-20261102/agent-review"))
     args = parser.parse_args()
     out = args.out.resolve(); out.mkdir(parents=True, exist_ok=True)
     before = {name: hashlib.sha256((ROOT / name).read_bytes()).hexdigest() for name in PRODUCTS}

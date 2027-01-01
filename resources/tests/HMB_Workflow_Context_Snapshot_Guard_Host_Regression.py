@@ -12,6 +12,7 @@ import contextvars
 import hashlib
 import importlib
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -325,7 +326,8 @@ async def exercise(engine,_phase,out):
 
 
 def main():
-    parser=argparse.ArgumentParser();parser.add_argument("--out",type=Path,default=ROOT/"reports/generator-create-context-20261020/guard-native-sdk")
+    parser=argparse.ArgumentParser();parser.add_argument("--out",type=Path,default=(Path(os.environ["HMB_RUN_TEMP"]) / "guard-native-sdk" if os.environ.get("HMB_RUN_TEMP")
+            else ROOT/"reports/generator-create-context-20261020/guard-native-sdk"))
     out=parser.parse_args().out.resolve();out.mkdir(parents=True,exist_ok=True)
     harness.PRODUCTS=("_hmb_library_bootstrap.py", "HMBImageAssetLibrary.py")
     harness.exercise=exercise

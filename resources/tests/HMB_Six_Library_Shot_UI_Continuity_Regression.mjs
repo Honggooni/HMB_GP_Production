@@ -24,6 +24,7 @@ const modules = await Promise.all(files.map(async ([file, root]) => {
   return import(url);
 }));
 const [image, picker, prompt, agent, seedance, finish] = modules;
+const fixedColors = ['#F472B6', '#3B82F6', '#10B981', '#8B5CF6', '#EAB308'];
 const publisher = '10000000-0000-4000-8000-000000000001';
 const channel = '20000000-0000-4000-8000-000000000002';
 const ids = Array.from({length: 5}, (_, i) => `30000000-0000-4000-8000-${String(i + 1).padStart(12, '0')}`);
@@ -75,6 +76,16 @@ function inspect(state, requestedUuid, previousPicker = {}) {
     const workspace = pickerState.picker_shots.find(row => row.bound_shot_uuid === requestedUuid);
     pickerState = picker.hmbSwitchLocalPickerShot(pickerState, workspace.workspace_uuid);
     assert.equal(pickerState.shot_uuid, requestedUuid);
+    const index = expected.indexOf(requestedUuid);
+    const accents = [
+      image.hmbImageAssetCompactShotRows(state)[index].palette.accent,
+      picker.hmbPickerShotPalette(workspace.number).accent,
+      prompt.hmbPromptShotAccent(promptState),
+      agent.hmbAgentShotAccent(values[0][0]),
+      seedance.hmbSeedanceShotAccent(values[1][0]),
+      finish.hmbFinishLookShotAccent(values[2][0]),
+    ];
+    assert.deepEqual(accents, Array(6).fill(fixedColors[index]), 'Slot colour must not travel with the UUID');
   }
   else {
     // Picker retains the established adjacent-workspace fallback on deletion;
@@ -85,12 +96,33 @@ function inspect(state, requestedUuid, previousPicker = {}) {
   checks++;
   return pickerState;
 }
+// Exercise the same confirmed manager command as the browser, including
+// legacy rows without CGT members. Each line retains its own assets.
+function redistribute(state, order, removed = []) {
+  const prior = state.shot_hierarchy || {schema: 'hmb-shot-hierarchy', version: 1, binding_id: publisher,
+    revision: 0, project_identity: '', channel_uuid: channel, cgt_account_id: null, members: []};
+  const result = image.hmbApplyShotHierarchyEdit(state, {
+    schema: 'hmb-shot-hierarchy-edit', version: 2, expected_generation: state.shot_routing.generation,
+    expected_binding_revision: prior.revision, expected_structure: image.hmbShotHierarchyEditStructure(state),
+    removed_member_ids: [], removed_shot_uuids: removed, ordered_shot_uuids: order,
+    removed_shot_revisions: Object.fromEntries(state.shot_routing.shots.filter(row => removed.includes(row.shot_uuid))
+      .map(row => [row.shot_uuid, row.revision])), binding: {...prior, revision: prior.revision + 1},
+  });
+  assert.deepEqual(result.shot_routing.shots.map(row => row.shot_uuid), order);
+  for (const shot of result.shot_routing.shots) {
+    assert.deepEqual(shot.selected_source_uids, state.shot_routing.shots.find(s => s.shot_uuid === shot.shot_uuid).selected_source_uids);
+  }
+  return result;
+}
 let deletions = 0, additions = 0;
 for (const order of permutations(ids)) {
-  const state = makeState();
+  let state = makeState();
   let pickerState = inspect(state, order[0]);
+  const arranged = redistribute(state, order);
+  assert.equal(arranged.shot_routing.active_shot_uuid, ids[0]);
+  for (const id of ids) inspect(arranged, id, pickerState);
   for (const id of order.slice(0, 4)) {
-    assert.equal(image.hmbDeleteImageAssetShot(state, id), true);
+    state = redistribute(state, state.shot_routing.shots.map(row => row.shot_uuid).filter(uid => uid !== id), [id]);
     pickerState = inspect(state, id, pickerState);
     deletions++;
   }

@@ -4,6 +4,7 @@ All names/media/account IDs are synthetic. No CGT/Broker/provider calls.
 """
 from __future__ import annotations
 import copy
+from itertools import combinations, permutations
 import json
 from pathlib import Path
 import sys
@@ -166,6 +167,250 @@ assert released['shot_hierarchy']['members'] == []
 assert [row['name'] for row in released['shot_routing']['shots']] == [row['canonical_name'] for row in members]
 checks += 5
 
+# A v2 manager command identifies the execution slots separately from the
+# members. Old workflows can have unbound slots with images of their own.
+def manager_request(state, remove=(), additions=()):
+    prior = state['shot_hierarchy']
+    shots = state['shot_routing']['shots']
+    removed = [shots[number - 1] for number in remove]
+    revisions = {row['shot_uuid']: row['revision'] for row in removed}
+    remaining = [row for row in prior['members'] if row['gp_shot_uuid'] not in revisions]
+    chosen = [dict(row, selection_order=i) for i, row in enumerate([*remaining, *additions], 1)]
+    edit = request(state, chosen)
+    if prior['version'] == 2:
+        scope = prior['cgt_scope'] if any(row['origin'] == 'cgt' for row in chosen) else None
+        edit['binding'].update(version=2, cgt_scope=copy.deepcopy(scope),
+                               cgt_account_id=scope['account_id'] if scope else None)
+    return dict(edit, version=2, expected_structure=routing.shot_hierarchy_edit_structure(state),
+                removed_shot_uuids=list(revisions), removed_shot_revisions=revisions)
+
+
+def manager_fixture():
+    state = copy.deepcopy(unparented)
+    scope = dict(origin='https://fixture.invalid', project_id=str(uuid4()), project_db='fixture',
+                 module='shot', module_type='task', pipeline_id=str(uuid4()), account_id=str(uuid4()))
+    state['shot_hierarchy'].update(version=2, cgt_scope=scope, cgt_account_id=scope['account_id'])
+    for i, row in enumerate(state['shot_hierarchy']['members'], 1):
+        row['cgt_identity'] = None
+        if i in (2, 4):
+            task = str(uuid4())
+            row.update(origin='cgt', member_id='cgt:' + task, cgt_task_id=task, artist='Fixture', status='Wait',
+                       cgt_identity=dict(task_id=task, pipeline_id=scope['pipeline_id'], entity_id=str(uuid4())))
+    for i, row in enumerate(state['shot_routing']['shots'], 1):
+        selected = [f'own-{i}']
+        if i in (3, 5):
+            selected.insert(0, 'shared')
+        if i == 3:
+            selected.append('bash')
+        row.update(revision=i, selected_source_uids=selected, media_count=len(selected),
+                   metadata_sha256=str(i) * 64, media_sha256=str(9 - i) * 64,
+                   dismissed_image_link_uids=[f'dismissed-{i}'], image_link_notices=[{'uid': f'notice-{i}'}])
+    # Selection order intentionally differs from asset storage and shot order.
+    ordered = ['own-5', 'bash', 'own-2', 'shared', 'own-3', 'own-1', 'own-4', 'unrelated']
+    state['assets'] = list(reversed([dict(source_uid=uid, selected=True, selection_order=i)
+                                     for i, uid in enumerate(ordered, 1)]))
+    state['status'] = dict(selected_count=len(ordered))
+    state['image_bash_workspace'] = dict(workspace_id=str(uuid4()), revision=2,
+        instances=[dict(instance_id=str(uuid4()), source_uid='bash')])
+    return state
+
+
+full = manager_fixture()
+ids = [row['shot_uuid'] for row in full['shot_routing']['shots']]
+assert routing.apply_shot_hierarchy_edit(full, manager_request(full)) == full
+matrix_cases = 0
+for count in range(1, 5):
+    for removed in combinations(range(1, 6), count):
+        kept = [i for i in range(1, 6) if i not in removed]
+        command_v2 = manager_request(full, removed)
+        for active in range(1, 6):
+            state = copy.deepcopy(full)
+            state['shot_routing']['active_shot_uuid'] = ids[active - 1]
+            before = copy.deepcopy(state)
+            after = routing.apply_shot_hierarchy_edit(state, command_v2)
+            assert state == before, (removed, active, 'mutated source')
+            target = next((i for i in kept if i >= active), kept[-1])
+            result_route = after['shot_routing']
+            assert result_route['active_shot_uuid'] == ids[target - 1], (removed, active)
+            assert result_route['generation'] == before['shot_routing']['generation'] + 1
+            assert after['shot_hierarchy'] == command_v2['binding']
+            assert [m['gp_shot_uuid'] for m in after['shot_hierarchy']['members']] == [ids[i - 1] for i in kept]
+            assert len(result_route['shots']) == len(kept)
+            for new_number, old_number in enumerate(kept, 1):
+                old = before['shot_routing']['shots'][old_number - 1]
+                expected_row = dict(old)
+                if new_number != old_number:
+                    expected_row.update(number=new_number, revision=old['revision'] + 1,
+                                        media_count=0, metadata_sha256='', media_sha256='')
+                assert result_route['shots'][new_number - 1] == expected_row, (removed, active, old_number)
+            deselected = {f'own-{i}' for i in removed}
+            if {3, 5}.issubset(removed):
+                deselected.add('shared')
+            expected_order = [a['source_uid'] for a in reversed(before['assets']) if a['source_uid'] not in deselected]
+            assert after['status']['selected_count'] == len(expected_order)
+            assert [a['source_uid'] for a in after['assets']] == [a['source_uid'] for a in before['assets']]
+            for asset in after['assets']:
+                uid = asset['source_uid']
+                assert asset['selected'] is (uid in expected_order)
+                assert asset['selection_order'] == (expected_order.index(uid) + 1 if uid in expected_order else 0)
+            assert after['image_bash_workspace'] == before['image_bash_workspace']
+            assert after['historical_unknown_task'] == before['historical_unknown_task']
+            matrix_cases += 1
+assert matrix_cases == 150
+checks += matrix_cases
+
+# Every drag permutation retains the same execution, hierarchy and media
+# owners. The one unchanged permutation must not advance any revision.
+ordered_fixture = copy.deepcopy(full)
+ordered_fixture['shot_routing']['active_shot_uuid'] = ids[2]
+prior_members = {row['gp_shot_uuid']: row for row in ordered_fixture['shot_hierarchy']['members']}
+order_cases = 0
+for order in permutations(ids):
+    edit = dict(manager_request(ordered_fixture), ordered_shot_uuids=list(order))
+    before = copy.deepcopy(edit)
+    reordered = routing.apply_shot_hierarchy_edit(ordered_fixture, edit)
+    assert edit == before
+    assert image._is_local_shot_confirmation(ordered_fixture['shot_hierarchy'], edit)
+    assert reordered['shot_routing']['active_shot_uuid'] == ids[2]
+    assert reordered['shot_routing']['generation'] == full['shot_routing']['generation'] + (list(order) != ids)
+    assert reordered['shot_hierarchy']['revision'] == full['shot_hierarchy']['revision'] + (list(order) != ids)
+    assert reordered['assets'] == full['assets'] and reordered['image_bash_workspace'] == full['image_bash_workspace']
+    assert reordered['historical_unknown_task'] == full['historical_unknown_task']
+    for number, uid in enumerate(order, 1):
+        old = full['shot_routing']['shots'][ids.index(uid)]
+        expected_row = old if number == old['number'] else dict(
+            old, number=number, revision=old['revision'] + 1, metadata_sha256='', media_sha256='', media_count=0)
+        assert reordered['shot_routing']['shots'][number - 1] == expected_row
+        assert reordered['shot_hierarchy']['members'][number - 1] == dict(prior_members[uid], selection_order=number)
+    order_cases += 1
+assert order_cases == 120
+checks += order_cases
+rejects(lambda: routing.apply_shot_hierarchy_edit(reordered, edit))
+rejects(lambda: routing.apply_shot_hierarchy_edit(updated, dict(request(updated, members), ordered_shot_uuids=ids)))
+for invalid_order in (None, {}, [], ids[:-1], ids + [ids[0]], ids[:-1] + [ids[0]],
+                      ids[:-1] + [str(uuid4())], ids[:-1] + [[]], ids[:-1] + [True]):
+    rejects(lambda: routing.apply_shot_hierarchy_edit(full, dict(manager_request(full), ordered_shot_uuids=invalid_order)))
+rejects(lambda: routing.apply_shot_hierarchy_edit(full, dict(manager_request(full, (3,)), ordered_shot_uuids=ids)))
+for change in ({'artist': 'Another'}, {'manual_uuid': str(uuid4())}, {'parent_id': prior_members[ids[0]]['member_id']}):
+    modified = copy.deepcopy(edit)
+    modified['binding']['members'][1].update(change)
+    assert not image._is_local_shot_confirmation(full['shot_hierarchy'], modified)
+assert not image._is_local_shot_confirmation(dict(full['shot_hierarchy'], project_identity='other'), edit)
+assert not image._is_local_shot_confirmation(full['shot_hierarchy'], manager_request(full))
+checks += 5
+
+# At capacity, removals make room in the same transaction. Adding the same
+# CGT code again after confirmation must not restore the old slot's inputs.
+fresh = [dict(member(i), cgt_identity=None) for i in (6, 7)]
+refilled = routing.apply_shot_hierarchy_edit(full, manager_request(full, (5, 3), fresh))
+kept_ids = [ids[0], ids[1], ids[3]]
+assert [s['shot_uuid'] for s in refilled['shot_routing']['shots']] == kept_ids + [m['gp_shot_uuid'] for m in fresh]
+assert all(not s['selected_source_uids'] and s['revision'] == 0 for s in refilled['shot_routing']['shots'][3:])
+combined_order = [fresh[1]['gp_shot_uuid'], ids[3], ids[1], fresh[0]['gp_shot_uuid'], ids[0]]
+combined = dict(manager_request(full, (3, 5), fresh), ordered_shot_uuids=combined_order)
+assert not image._is_local_shot_confirmation(full['shot_hierarchy'], combined)
+arranged = routing.apply_shot_hierarchy_edit(full, combined)
+assert [s['shot_uuid'] for s in arranged['shot_routing']['shots']] == combined_order
+assert [m['gp_shot_uuid'] for m in arranged['shot_hierarchy']['members']] == combined_order
+assert [s['revision'] for s in arranged['shot_routing']['shots']] == [0, 5, 3, 0, 2]
+assert arranged['shot_routing']['shots'][1]['selected_source_uids'] == ['own-4']
+checks += 5
+cut = manager_request(full, (4,))
+reduced = routing.apply_shot_hierarchy_edit(full, cut)
+returning = dict(full['shot_hierarchy']['members'][3], gp_shot_uuid=str(uuid4()), manual_uuid=str(uuid4()))
+restored_cut = routing.apply_shot_hierarchy_edit(reduced, manager_request(reduced, additions=[returning]))
+last = restored_cut['shot_routing']['shots'][-1]
+assert last['shot_uuid'] == returning['gp_shot_uuid'] and last['shot_uuid'] not in ids
+assert last['name'] == returning['canonical_name'] and not last['selected_source_uids']
+assert restored_cut['shot_hierarchy']['members'][-1]['cgt_identity'] == returning['cgt_identity']
+checks += 5
+
+# Unbound legacy slots remain individually manageable. Only default display
+# names follow their new position. Do not discard a custom name on compaction.
+legacy = copy.deepcopy(released)
+legacy['shot_routing']['shots'][3].update(name='Shot 4', name_is_custom=False)
+trimmed = routing.apply_shot_hierarchy_edit(legacy, manager_request(legacy, (3,)))
+assert [s['name'] for s in trimmed['shot_routing']['shots']][-2:] == ['Shot 3', 'e201s005c001__']
+assert trimmed['shot_hierarchy']['members'] == []
+unbound_moved = routing.apply_shot_hierarchy_edit(legacy, dict(manager_request(legacy),
+    ordered_shot_uuids=[ids[3], ids[1], ids[2], ids[0], ids[4]]))
+assert unbound_moved['shot_hierarchy']['members'] == []
+assert unbound_moved['shot_routing']['shots'][0]['name'] == 'Shot 1'
+assert unbound_moved['shot_routing']['shots'][3]['name'] == 'e201s001c001__'
+assert unbound_moved['shot_routing']['generation'] == legacy['shot_routing']['generation'] + 1
+# A representative may appear after its children. Keep parent IDs, and
+# derive the group name from the newly selected child order.
+reversed_group = routing.apply_shot_hierarchy_edit(corrected, dict(manager_request(corrected),
+    ordered_shot_uuids=ids[::-1]))
+assert reversed_group['shot_routing']['shots'][-1]['name'] == 'e201_s001c001-s005c001-s004c001-s003c001-s002c001__'
+assert all(child['parent_id'] == members[0]['member_id'] for child in reversed_group['shot_hierarchy']['members'][:-1])
+assert reversed_group['shot_routing']['shots'][-1]['revision'] == corrected['shot_routing']['shots'][0]['revision'] + 1
+checks += 7
+rejects(lambda: routing.apply_shot_hierarchy_edit(legacy, manager_request(legacy, additions=[member(6)])))
+
+# Removing a parent requires an explicit reassignment. Renaming and moving
+# the surviving representative together must increment its revision once.
+regroup = manager_request(updated, (1,))
+rejects(lambda: routing.apply_shot_hierarchy_edit(updated, regroup))
+regroup['binding']['members'][0]['parent_id'] = members[2]['member_id']
+grouped = routing.apply_shot_hierarchy_edit(updated, regroup)
+representative = grouped['shot_routing']['shots'][1]
+assert representative['shot_uuid'] == ids[2] and representative['name'] == 'e201_s003c001-s002c001-s004c001__'
+assert representative['revision'] == updated['shot_routing']['shots'][2]['revision'] + 1
+assert grouped['shot_hierarchy']['members'][0]['parent_id'] == members[2]['member_id']
+checks += 5
+
+# Confirmation is single-use. Reject stale deletions and conflicting intent
+# without accepting a partial removal, even when the hierarchy was unchanged.
+snapshot = copy.deepcopy(full)
+rejects(lambda: routing.apply_shot_hierarchy_edit(reduced, cut))
+changed = copy.deepcopy(full)
+changed['shot_routing']['shots'][3]['revision'] += 1
+rejects(lambda: routing.apply_shot_hierarchy_edit(changed, cut))
+forged_owner = copy.deepcopy(cut)
+forged_owner['binding']['members'][1]['cgt_identity']['entity_id'] = str(uuid4())
+rejects(lambda: routing.apply_shot_hierarchy_edit(full, forged_owner))
+forged_slot = copy.deepcopy(cut)
+forged_slot['binding']['members'][0]['gp_shot_uuid'] = str(uuid4())
+rejects(lambda: routing.apply_shot_hierarchy_edit(full, forged_slot))
+
+# Status refreshes during an open dialog must be retained on surviving cuts.
+refreshed = copy.deepcopy(full)
+refreshed['shot_routing']['generation'] += 1
+refreshed['shot_hierarchy']['revision'] += 1
+refreshed['shot_hierarchy']['members'][1]['status'] = 'Work'
+rebased = routing.apply_shot_hierarchy_edit(refreshed, cut)
+assert rebased['shot_hierarchy']['members'][1]['status'] == 'Work'
+assert rebased['shot_hierarchy']['revision'] == refreshed['shot_hierarchy']['revision'] + 1
+assert rebased['shot_routing']['generation'] == refreshed['shot_routing']['generation'] + 1
+assert cut['binding']['members'][1]['status'] == 'Wait'
+checks += 4
+
+invalid_v2 = manager_request(full, (1,))
+unknown = str(uuid4())
+for bad in (
+    {k: v for k, v in invalid_v2.items() if k != 'expected_structure'},
+    dict(invalid_v2, removed_member_ids=[]),
+    dict(invalid_v2, removed_shot_uuids=[], removed_shot_revisions={}),
+    dict(invalid_v2, removed_shot_uuids=[ids[0], ids[0]]),
+    dict(invalid_v2, removed_shot_uuids=[unknown], removed_shot_revisions={unknown: 1}),
+    dict(invalid_v2, removed_shot_revisions={ids[0]: True}),
+    dict(invalid_v2, removed_shot_revisions={ids[0]: 1, ids[1]: 2}),
+    dict(invalid_v2, removed_shot_uuids=ids[:2], removed_shot_revisions={ids[0]: 1, ids[1]: 2}),
+    dict(invalid_v2, unexpected_field=str(uuid4())),
+):
+    rejects(lambda: routing.apply_shot_hierarchy_edit(full, bad))
+
+# Neither bulk removal nor a direct request for the sole survivor may
+# silently replace the final shot or discard its inputs.
+rejects(lambda: routing.apply_shot_hierarchy_edit(full, manager_request(full, range(1, 6))))
+assert full == snapshot
+sole = routing.apply_shot_hierarchy_edit(full, manager_request(full, (1, 2, 3, 5)))
+sole_before = copy.deepcopy(sole)
+rejects(lambda: routing.apply_shot_hierarchy_edit(sole, manager_request(sole, (1,))))
+assert sole == sole_before and sole['shot_routing']['active_shot_uuid'] == ids[3]
+checks += 2
+
 # Exact source context is distinct from the execution name; s identifies a
 # shot, c identifies its split. Parsing a name never manufactures a CGT Task.
 for text in ['e201/e201s001c001__', 'e201s001c002__', '수동_이름__']:
@@ -250,4 +495,6 @@ after_selection = routing.apply_shot_hierarchy_edit(selected_project, request(se
 assert after_selection['shot_routing']['shots'][0]['name'] == 'second_local_name'
 assert renamed['shot_hierarchy']['project_identity'] == '', 'Project adoption mutated the prior saved state'
 checks += 13
-print(json.dumps({'status':'PASS', 'checks': checks, 'independent_slots':5, 'paid_requests':0, 'cgt_writes':0}))
+print(json.dumps({'status':'PASS', 'checks': checks, 'independent_slots':5,
+                  'manager_removal_cases':matrix_cases, 'manager_order_cases':order_cases,
+                  'paid_requests':0, 'cgt_writes':0}))

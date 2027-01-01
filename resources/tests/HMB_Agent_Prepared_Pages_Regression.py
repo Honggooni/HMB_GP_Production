@@ -29,6 +29,8 @@ class PreparedPages(unittest.TestCase):
 
     def test_analysis_pages_are_uuid_scoped_public_and_not_durable(self):
         node = analysis_fixture.AnalysisNodeRegression.make_node()
+        retired = {'channel\x1fold-shot': {'guidance': 'Private archived analysis'}}
+        node._retired_slots = copy.deepcopy(retired)
         node._active = ('channel', 'shot-1')
         node._catalog = {'shots': [{'number': n, 'shot_uuid': f'shot-{n}', 'name': f'Shot {n}'} for n in range(1, 6)]}
         node._sources_key = node._active
@@ -49,6 +51,8 @@ class PreparedPages(unittest.TestCase):
             self.assertEqual(pages[f'shot-{n}']['slot']['guidance'],f'Guide {n}')
             self.assertNotIn('path',pages[f'shot-{n}']['slot'])
         self.assertNotIn('display_pages',published[analysis.STATE])
+        self.assertEqual(published[analysis.STATE]['retired_slots'], retired)
+        self.assertNotIn('Private archived analysis', str(published[analysis.UI]))
         self.assertEqual(published[analysis.STATE]['slots'],before)
         self.assertEqual(node._slots,before)
 

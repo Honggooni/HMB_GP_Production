@@ -1125,6 +1125,34 @@ try {
   await el("[data-cut-play]").click();
   await el(".ct-in").first().press("ArrowRight");
   assert.equal((await timeline())[0].b,2);
+  // Catalog-only renumbering must repaint every take and its timeline
+  // occurrence without replacing media, interrupting playback or losing undo.
+  const recolor = await page.evaluate(() => {
+    const row=window.last.shot_catalog.shots[0];
+    const reorder = order => {
+      const shots=order.map((id,i)=>({...row,shot_uuid:id===4?row.shot_uuid:"other-"+id,number:i+1}));
+      window.echo({shot_catalog:{...window.last.shot_catalog,generation:window.last.shot_catalog.generation+1,shots}});
+    };
+    const items=[...document.querySelectorAll(".ct-source,.ct-item")];
+    const colors=()=>items.map(el=>el.style.getPropertyValue("--ct-color"));
+    const original=JSON.stringify([window.last.source,window.last.gallery,window.last.timeline]);
+    reorder([1,2,3,4,5]);
+    const before=colors();
+    document.querySelector(".ct-clip").click();
+    const position=document.querySelector(".ct-position").textContent;
+    reorder([1,4,2,3,5]);
+    return {before,after:colors(),retained:items.every(el=>el.isConnected),
+      playing:!!document.querySelector("[data-hmb-cut-playing]"),
+      samePosition:document.querySelector(".ct-position").textContent===position,
+      unchanged:JSON.stringify([window.last.source,window.last.gallery,window.last.timeline])===original};
+  });
+  assert.deepEqual(recolor,{before:Array(3).fill("#8B5CF6"),after:Array(3).fill("#3B82F6"),
+    retained:true,playing:true,samePosition:true,unchanged:true});
+  await page.keyboard.press("Space");
+  await undo();
+  assert.equal((await timeline())[0].b,1);
+  await page.keyboard.press("Control+Shift+z");
+  assert.equal((await timeline())[0].b,2);
   await el(".ct-source").nth(1).dblclick();
   assert.deepEqual((await timeline()).map(c=>[c.id,c.b,c.e]),[["clip0",2,48],["clip1",1,48]]);
   await el("[data-adjust=contrast]").press("ArrowRight");

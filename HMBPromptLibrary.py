@@ -11525,6 +11525,7 @@ class HMBPromptLibrary(DataNode):
         self._hmb_ui_syncing = False
         # Prepared display pages are independent of execution snapshots.
         self._hmb_completed_prompt_shots = set()
+        self._hmb_retired_shot_keys = set()
         self._hmb_agent_ack_documents = {}
         self._hmb_prompt_receivers = {}
         self._hmb_prompt_view_warmup_pending = False
@@ -14198,6 +14199,14 @@ class HMBPromptLibrary(DataNode):
                     else current_state())
         if state.get("multi_shot_enabled"):
             state["shot_documents"] = {**_normalize_prompt_shot_documents(baseline.get("shot_documents")), **state["shot_documents"]}
+        # A late UI edit can legitimately win one revision axis. Keep that
+        # edit, but never import retired pages through either document merge.
+        retired = getattr(self, "_hmb_retired_shot_keys", set())
+        removed = retired.intersection(state["shot_documents"])
+        for key in removed:
+            del state["shot_documents"][key]
+        if retired and _prompt_document_key(state.get("shot")) in retired:
+            return _normalize_state(read(self._hmb_last_accepted_widget_state) or baseline)
         current = _normalize_shot_selection(baseline.get("shot"))
         image_asset = (
             state.get("image_asset")
@@ -14208,7 +14217,7 @@ class HMBPromptLibrary(DataNode):
             image_asset.get("shot_catalog")
         )
         if not source_catalog:
-            return None
+            return state if removed else None
         available_catalog = self._hmb_available_prompt_shot_catalog(
             source_catalog,
             current,
@@ -14431,6 +14440,26 @@ class HMBPromptLibrary(DataNode):
             self._sync_prompt_output_from_state(publish_shot_media=True)
             self._hmb_schedule_analysis_catalog_refresh()
             return self._hmb_shot_channel_subscription()
+
+    @hmb_binding_mutation
+    def _hmb_retire_shots(self, channel_uuid, shot_uuids):
+        # The catalog callback has already captured the outgoing editor and
+        # restored the survivor. Never project the deleted page onto that UUID.
+        keys = {f"{channel_uuid}/{uid}" for uid in shot_uuids}
+        with self._hmb_sync_lock:
+            state = self._current_state()
+            docs = state.get("shot_documents", {})
+            self._hmb_retired_shot_keys.update(keys)
+            for key in keys:
+                self._hmb_prompt_shot_views.pop(key, None)
+            self._hmb_set_prompt_completion(keys, False)
+            if not keys.intersection(docs):
+                return
+            state["shot_documents"] = {key: doc for key, doc in docs.items() if key not in keys}
+            state[SOURCE_SYNC_REVISION_KEY] = min(MAX_SOURCE_SYNC_REVISION, state[SOURCE_SYNC_REVISION_KEY] + 1)
+            raw = _json_dumps(state)
+            self._hmb_write_merged_prompt_state(raw)
+            self.publish_update_to_parameter(WIDGET_PARAMETER_NAME, raw)
 
     @hmb_binding_mutation
     def _hmb_reconcile_shot_routing(
@@ -14807,6 +14836,8 @@ class HMBPromptLibrary(DataNode):
         # Keep its decoded document private to this one synchronous setter.
         hydrated = None
         if is_widget_write and initial_setup:
+            # An older workflow may intentionally restore its original UUIDs.
+            self._hmb_retired_shot_keys = set()
             self._hmb_verified_prompt_inputs = None
             self._hmb_refresh_media_preview_sources()
             self._hmb_initial_shot_autoclaim_pending = False
